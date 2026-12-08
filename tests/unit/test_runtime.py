@@ -141,6 +141,105 @@ def test_real_transport_success_and_request_evidence(tmp_path, monkeypatch, prov
     assert "do-not-inherit" not in log
 
 
+@pytest.mark.parametrize(
+    "mode,accepted",
+    [
+        ("review-continuation", True),
+        ("review-continuation-failed", False),
+        ("success", False),
+    ],
+)
+def test_one_native_thread_amends_a_completed_review(
+    tmp_path, monkeypatch, mode, accepted
+):
+    schema = {"type": "object", "properties": {"corrected": {"type": "string"}}}
+    received = []
+
+    def correct(first, thread, turn):
+        assert first["summary"] == "ok"
+        received.append((thread, turn))
+        return "correct the binding", schema
+
+    adapter, config, capture = setup(
+        tmp_path, monkeypatch, "codex", mode, codex_continuation=correct
+    )
+    _, result = asyncio.run(collect(adapter, config))
+    wire = [json.loads(line) for line in capture.read_text().splitlines()]
+    methods = [row["message"] for row in wire if row["kind"] == "request"]
+    threads = [msg for msg in methods if msg.get("method") == "thread/start"]
+    turns = [msg["params"] for msg in methods if msg.get("method") == "turn/start"]
+    assert len(threads) == len(received) == 1 and len(turns) == 2
+    assert received[0][0] == turns[0]["threadId"] == turns[1]["threadId"]
+    assert turns[1] == {
+        **turns[0],
+        "input": [{"type": "text", "text": "correct the binding"}],
+        "outputSchema": schema,
+    }
+    supplement = adapter.codex_continuation_receipt
+    assert supplement["first_turn_id"] == received[0][1] == "turn-1"
+    if accepted:
+        assert isinstance(result.terminal, Completed)
+        assert supplement["result"]["summary"] == "ok" and not supplement["error"]
+        assert supplement["second_turn_id"] == "amendment-2"
+    else:
+        assert supplement["error"] and supplement["result"] is None
+        if mode == "success":
+            assert (
+                isinstance(result.terminal, Error)
+                and "reused" in result.terminal.detail
+            )
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_native_correction_observes_original_provider_budget(
+    tmp_path, monkeypatch, limit
+):
+    import sqlite3
+
+    from multi_agent.adapters.provider_limits import budget_for_provider
+    from multi_agent.store.provider_limits import ProviderLedger, ProviderLimits
+
+    def correct(*_):
+        return "correct the binding", {"type": "object"}
+
+    ledger = ProviderLedger(tmp_path)
+    adapter, config, capture = setup(
+        tmp_path,
+        monkeypatch,
+        "codex",
+        "review-continuation",
+        codex_continuation=correct,
+        timeout=8,
+    )
+    token = budget_for_provider.set(
+        lambda _: (ledger, ProviderLimits(max_calls_per_day=limit, max_concurrent=1))
+    )
+    try:
+        asyncio.run(collect(adapter, config))
+    finally:
+        budget_for_provider.reset(token)
+    with sqlite3.connect(ledger.path) as db:
+        rows = db.execute(
+            "SELECT started,active,process_group FROM provider_reservations"
+        ).fetchall()
+    assert len(rows) == limit and all(
+        (started, active) == (1, 0) for started, active, _ in rows
+    )
+    assert len({group for _, _, group in rows}) == 1
+    requests = [json.loads(line) for line in capture.read_text().splitlines()]
+    assert (
+        sum(row.get("message", {}).get("method") == "turn/start" for row in requests)
+        == limit
+    )
+    record = adapter.codex_continuation_receipt
+    if limit == 1:
+        assert (
+            "max_calls_per_day" in record["error"] and record["second_turn_id"] is None
+        )
+    else:
+        assert record["second_turn_id"] == "amendment-2" and record["error"] is None
+
+
 def test_nonplanning_claude_preserves_declared_schema_on_wire(tmp_path, monkeypatch):
     schema = {
         "$schema": "https://json-schema.org/draft/2020-12/schema",

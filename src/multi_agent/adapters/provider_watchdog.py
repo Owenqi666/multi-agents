@@ -123,11 +123,12 @@ def _watch(
                 frame.clear()
                 if not math.isfinite(bound):
                     break
-                if operation == _ARM and deadline is None:
+                if operation == _ARM and not cleaning and force_at is None:
                     try:
                         channel.sendall(_ARMED)
                     except BrokenPipeError:
                         break
+                    # Each arm follows a new admitted native turn on the same server.
                     deadline = bound
                 elif (
                     operation == _CLEANUP

@@ -32,6 +32,7 @@ class LostController(BaseException):
 def interrupted_review(project, tmp_path, capsys, monkeypatch, request):
     stop = getattr(request, "param", "lost-controller")
     repo, baseline, data, _, _ = project
+    project[3][0].write_text(">>> cap(12)\n10\n")
     gid = projects._confirm(capsys, project)["goal_id"]
     policy = tmp_path / "public-policy.json"
     policy.write_text(
@@ -154,6 +155,17 @@ def interrupted_review(project, tmp_path, capsys, monkeypatch, request):
                 None,
                 {},
             )
+        if folder.name == "review-3" and stop == "lost-controller":
+            ref = "reviewer/review-2/counterexample/upper"
+            return (
+                {
+                    **APPROVAL,
+                    "finding_dispositions": [gate.direct(ref)],
+                    "red_attributions": [gate.product_red(ref)],
+                },
+                None,
+                {},
+            )
         return APPROVAL, None, {}
 
     monkeypatch.setattr(owner_selected_tests, "run_selected_tests", measure)
@@ -238,7 +250,7 @@ def test_interrupted_reviewer_reuses_published_failure_before_new_sha(
     )
     assert (
         json.loads(Path(observed["review"]["receipt"]).read_bytes())["result"]
-        == APPROVAL
+        == observed["review"]["reviewer_response"]
     )
     assert [(m["candidate"], m["exit_code"]) for m in case.measurements] == [
         (case.candidate, 1)

@@ -54,7 +54,11 @@ def test_reviewer_requests_and_reads_frozen_candidate_check(
                 }
             )
         )
-    (repo / "allocation.py").write_text("def remaining(n):\n    return n\n")
+    (repo / "allocation.py").write_text(
+        'def remaining(n):\n    """Two allocated units with one already used leave one available.\n\n'
+        "    >>> remaining(2)\n    1\n"
+        '    """\n    return n\n'
+    )
     (repo / "test_contract.py").write_text(
         "from allocation import remaining\ndef test_zero(): assert remaining(0) == 0\n"
     )
@@ -132,7 +136,11 @@ def test_reviewer_requests_and_reads_frozen_candidate_check(
         assert observed["candidate"] == task["candidate"] and observed["exit_code"] == 1
         assert observed["checks"][0]["actual"] == 2 and observed["finding"] == FINDING
         assert "runtime" not in observed
-        report = {"outcome":"needs_work","summary":"Read actual remaining: 2","findings":[FINDING]}
+        ref = "reviewer/review-2/partial/partial"
+        report = {"outcome":"needs_work","summary":"Read actual remaining: 2","findings":[FINDING],
+                  "finding_dispositions":[{"finding":1,"kind":"direct","rationale":"remaining(2) returned 2 instead of the specified 1.","evidence":[ref],"contrasts":[]}],
+                  "red_attributions":[{"red":ref,"kind":"product","replacement":"","corroboration":"",
+                  "contract":"baseline:allocation.py#L4-L5","rationale":"The frozen allocation contract specifies one remaining unit for this input."}]}
     """.replace("FINDING", repr(finding))
         .replace("DESIGN", repr(behavior))
         .replace("DB_PARENT", repr(str(data)))

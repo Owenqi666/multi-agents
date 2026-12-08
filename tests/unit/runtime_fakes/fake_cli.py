@@ -584,6 +584,11 @@ for line in sys.stdin:
                 }
             )
     elif method == "turn/start":
+        if (
+            mode in ("review-continuation", "review-continuation-failed")
+            and params["input"][0]["text"] == "correct the binding"
+        ):
+            turn_id = "amendment-2"
         assert params["effort"] == "high"
         assert "sandbox" not in params and "sandboxPolicy" not in params
         assert params["approvalPolicy"] == "never"
@@ -641,7 +646,9 @@ for line in sys.stdin:
             "status": "completed",
             "items": [{"type": "agentMessage", "phase": "final_answer", "text": text}],
         }
-        if mode == "model-error":
+        if mode == "model-error" or (
+            mode == "review-continuation-failed" and turn_id == "amendment-2"
+        ):
             turn.update(
                 status="failed",
                 items=[],

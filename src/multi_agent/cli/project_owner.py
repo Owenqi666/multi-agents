@@ -8,7 +8,7 @@ import hashlib
 import json
 import os
 import time
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
 from contextlib import AbstractContextManager, closing, nullcontext
 from dataclasses import asdict
 from pathlib import Path
@@ -31,11 +31,21 @@ from multi_agent.core.project_plan import ConfirmedGoal
 from multi_agent.core.review_input import IntegrationReviewInput
 from multi_agent.core.whole_task_flow import (
     OWNER_HANDOFF_GUIDANCE,
+    reviewer_correction_pending,
     selected_evidence_key,
 )
 from multi_agent.core.workspaces import WorkspaceRecord
 from multi_agent.store.project_store import ProjectStore
 
+from .owner_binding_correction import (
+    BINDING_SCHEMA,
+    binding_issues,
+    correct_review,
+    frozen_review,
+    quarantine_review,
+    recover_binding,
+    review_transition,
+)
 from .owner_finding_dispositions import (
     DISPOSITION_SCHEMA,
     FINDING_INSTRUCTIONS,
@@ -43,6 +53,12 @@ from .owner_finding_dispositions import (
     assess_findings,
     finding_obligations,
 )
+from .owner_red_evidence import (
+    RED_ATTRIBUTION_SCHEMA,
+    RED_INSTRUCTIONS,
+    qualify_red_evidence,
+)
+from .owner_repair_input import REPAIR_INSTRUCTIONS, owner_repair_packet
 from .owner_review_evidence import review_evidence_index
 from .owner_selected_review import (
     current_reviewer_records,
@@ -52,6 +68,7 @@ from .owner_selected_review import (
     review_selected_tests,
     reviewer_counterexamples,
     reviewer_feedback,
+    reviewer_red_requires_audit,
     reviewer_selections,
     selected_requests,
 )
@@ -97,6 +114,16 @@ REVISION_SCHEMA = project_planner._object(
     {
         **REVIEW_SCHEMA["properties"],
         "finding_dispositions": {"type": "array", "items": DISPOSITION_SCHEMA},
+        "red_attributions": {"type": "array", "items": RED_ATTRIBUTION_SCHEMA},
+    }
+)
+
+
+CORRECTION_SCHEMA = project_planner._object(
+    {
+        "summary": _TEXT,
+        "bindings": {"type": "array", "items": BINDING_SCHEMA},
+        "red_attributions": {"type": "array", "items": RED_ATTRIBUTION_SCHEMA},
     }
 )
 
@@ -208,6 +235,9 @@ def owner_view(store: ProjectStore, version_id: str, data_dir: Path) -> dict[str
                     raise ValueError(
                         "whole-task receipt differs from the reserved attempt"
                     )
+                if "untrusted_review_evidence" in transition["entry"]:
+                    # The fallback deliberately removed provisional grants from this reservation.
+                    entry.clear()
                 entry.update(
                     transition["entry"], receipt_sha256=hashlib.sha256(raw).hexdigest()
                 )
@@ -313,7 +343,10 @@ def _reserved_feedback(
         raw = (folder / "receipt.json").read_bytes()
         if hashlib.sha256(raw).hexdigest() != prior["receipt_sha256"]:
             raise ValueError("previous owner receipt differs from its recorded digest")
-        feedback = json.loads(raw)["inputs"]["public_feedback"]
+        sealed = json.loads(raw)
+        feedback = (
+            sealed.get("reserved_feedback") or sealed["inputs"]["public_feedback"]
+        )
     if (
         feedback["candidate"] != request["candidate"]
         or feedback["sha256"] != digest
@@ -426,7 +459,11 @@ def _turn(
         # Keep a well-formed verdict and its raw dispositions even when individual
         # evidence claims are incomplete. The host settles those as unverified.
         if schema is REVISION_SCHEMA and isinstance(value, dict):
-            primary = {k: v for k, v in value.items() if k != "finding_dispositions"}
+            primary = {
+                k: v
+                for k, v in value.items()
+                if k not in ("finding_dispositions", "red_attributions")
+            }
             error = next(Draft202012Validator(REVIEW_SCHEMA).iter_errors(primary), None)
         else:
             error = next(Draft202012Validator(schema).iter_errors(value), None)
@@ -439,6 +476,17 @@ def _turn(
         return value
 
     bridge = getattr(args, "_public_test_bridge", None)
+    followup = getattr(args, "_review_continuation", None)
+
+    def validated(
+        value: object, thread_id: str, turn_id: str
+    ) -> tuple[str, dict[str, Any]] | None:
+        assert followup is not None
+        return cast(
+            tuple[str, dict[str, Any]] | None,
+            followup(parse(value), thread_id, turn_id),
+        )
+
     return asyncio.run(
         project_planner._run_project_turn(
             PlanningRequest(provider, role["model"], role["effort"]),
@@ -455,6 +503,7 @@ def _turn(
             else "independent whole-task reviewer",
             workspace=workspace,
             public_tests=bridge,
+            **({"codex_continuation": validated} if followup else {}),
         )
     )
 
@@ -471,6 +520,7 @@ def dispatch_owner(
     if args.owner_action == "show":
         return owner_view(store, args.version_id, database.parent)
     _validate_timing(args)
+    review_deadline = time.time() + args.timeout
     goal, plan = _coordinates(store, args.version_id)
     repo, common = _repository(Path(goal.repository), database.parent)
     if str(common) != goal.git_common_dir:
@@ -478,6 +528,8 @@ def dispatch_owner(
     root = _root(database.parent, goal)
     with executor_lock(repo) as lease:
         view = owner_view(store, args.version_id, database.parent)
+        if recover_binding(root, view, _write):
+            view = owner_view(store, args.version_id, database.parent)
         recover_reviewer_selections(root, repo, view)
         if plan is None and view["plan_id"]:
             plan = store.show_plan(view["plan_id"])
@@ -538,6 +590,14 @@ def dispatch_owner(
             else None
         )
         prior = view["review"] if run else None
+        if (
+            prior
+            and prior.get("candidate") == candidate == tip
+            and reviewer_correction_pending(prior)
+            and not integration_feedback
+            and not support_candidate
+        ):
+            return view
         request = {
             "candidate": candidate,
             "plan_id": plan["plan_id"] if plan else None,
@@ -546,6 +606,31 @@ def dispatch_owner(
             "review": args.review if run else None,
             "owner_review": prior["review_id"] if prior else None,
         }
+        legacy = None
+        if not run:
+            reviewed = view.get("review") or {}
+            bound = getattr(args, "reassess_legacy_review", None)
+            if reviewed.get("candidate") == candidate and reviewer_red_requires_audit(
+                reviewed
+            ):
+                if bound and bound != reviewed["review_id"]:
+                    raise ValueError(
+                        "Legacy review to audit differs from the current independent assessment."
+                    )
+                if role != reviewed["seat"]:
+                    raise ValueError(
+                        "The original independent reviewer must qualify its recorded measurements."
+                    )
+                legacy = reviewed
+                request["reassess_legacy_review"] = reviewed["review_id"]
+            elif reviewed.get("request", {}).get("reassess_legacy_review"):
+                request["reassess_legacy_review"] = reviewed["request"][
+                    "reassess_legacy_review"
+                ]
+            elif bound:
+                raise ValueError(
+                    "There is no matching legacy review for this candidate."
+                )
         if support_candidate:
             request["from_checkpoint"] = selected
         if run and (config_path := getattr(args, "public_test_config", None)):
@@ -761,7 +846,21 @@ def dispatch_owner(
                             task["registered_public_commands"],
                             database,
                         )
-                    with closing(bridge) if bridge else nullcontext():
+                    if prior:
+                        instruction += " " + REPAIR_INSTRUCTIONS
+                        if feedback is not None:
+                            receipt["reserved_feedback"] = feedback
+                    with (
+                        closing(bridge) if bridge else nullcontext(),
+                        owner_repair_packet(
+                            task,
+                            prior,
+                            view["owner_id"],
+                            folder,
+                            Path(workspace.root),
+                            view,
+                        ),
+                    ):
                         args._public_test_bridge = bridge
                         if bridge:
                             instruction += "\n" + TEST_INSTRUCTIONS
@@ -821,17 +920,30 @@ def dispatch_owner(
                     tree = (
                         _git(repo, "rev-parse", candidate + "^{tree}").decode().strip()
                     )
-                    if plans or reviewer_counterexamples(view["reviews"]):
-                        started = time.monotonic()
-                        measured = review_selected_tests(
-                            root,
-                            prior_attempts,
-                            view["reviews"],
-                            repo,
-                            goal.baseline_commit,
-                            IntegrationCandidate(candidate, candidate, tree),
-                            args.timeout / 2,
+                    if legacy:
+                        archived_result, measured = frozen_review(
+                            root, legacy, candidate, tree, role
                         )
+                        entry["reused_assessment"] = {
+                            "review_id": legacy["review_id"],
+                            "receipt_sha256": legacy["receipt_sha256"],
+                        }
+                        if not revision or not revision["findings"]:
+                            raise ValueError(
+                                "The original reviewer measurements lack a bound finding source."
+                            )
+                    if legacy or plans or reviewer_counterexamples(view["reviews"]):
+                        started = time.monotonic()
+                        if not legacy:
+                            measured = review_selected_tests(
+                                root,
+                                prior_attempts,
+                                view["reviews"],
+                                repo,
+                                goal.baseline_commit,
+                                IntegrationCandidate(candidate, candidate, tree),
+                                args.timeout / 2,
+                            )
                         expose_test_assertions(repo, measured, cwd, folder)
                         name = "selected-public-tests.json"
                         digest = _write(folder / name, measured)
@@ -877,6 +989,7 @@ def dispatch_owner(
                         (cwd / name).write_bytes((folder / name).read_bytes())
                         (cwd / name).chmod(0o444)
                         task["finding_evidence"] = {"file": name, "sha256": digest}
+                    assessed = None
                     original = _tree_digest(cwd)
                     instruction = (
                         "Independently review this complete project against the original and confirmed goals. "
@@ -894,7 +1007,7 @@ def dispatch_owner(
                             "inputs and observed outcomes resolve each finding, and what remains open."
                         )
                     if revision_schema is REVISION_SCHEMA:
-                        instruction += FINDING_INSTRUCTIONS
+                        instruction += FINDING_INSTRUCTIONS + RED_INSTRUCTIONS
                     if "selected_public_tests" in task:
                         instruction += (
                             " Read selected-public-tests.json for the host reruns on this candidate. "
@@ -920,7 +1033,8 @@ def dispatch_owner(
                         nullcontext(None)
                     )
                     if (
-                        role["provider"] == "codex"
+                        not legacy
+                        and role["provider"] == "codex"
                         and revision
                         and revision["findings"]
                     ):
@@ -936,8 +1050,137 @@ def dispatch_owner(
                             IntegrationCandidate(candidate, candidate, tree),
                             revision,
                         )
+                    amend: (
+                        Generator[
+                            tuple[str, dict[str, Any]], dict[str, Any], dict[str, Any]
+                        ]
+                        | None
+                    ) = None
+                    first_answer = None
+
+                    def prepare_review(
+                        result: dict[str, Any],
+                        thread_id: str | None,
+                        turn_id: str | None,
+                    ) -> tuple[str, dict[str, Any]] | None:
+                        nonlocal assessed, amend, first_answer
+                        first_answer = result
+                        receipt.update(
+                            snapshot_id=snapshot.snapshot_id,
+                            runtime={"session_id": thread_id, "first_turn_id": turn_id},
+                        )
+                        live_checks = reviewer_selections(
+                            folder, candidate, tree, n, repo
+                        )
+                        if live_checks:
+                            entry["reviewer_public_tests"] = live_checks
+                        if revision and revision["findings"]:
+                            if live_checks:
+                                index.update(
+                                    review_evidence_index(
+                                        [],
+                                        current_reviewer_records(folder, live_checks),
+                                        candidate=candidate,
+                                        tree=tree,
+                                        repo=repo,
+                                    )
+                                )
+
+                            def settle(answer: dict[str, Any]) -> dict[str, Any]:
+                                red = qualify_red_evidence(
+                                    answer,
+                                    index,
+                                    snapshot,
+                                    revision,
+                                    view["reviews"][:-1],
+                                    measured["runs"],
+                                    live_checks,
+                                )
+                                entry["red_assessment"] = red
+                                classified = {
+                                    ref: {**proof, "status": "unverified"}
+                                    if ref in red["items"]
+                                    and red["items"][ref]["kind"] != "product"
+                                    else proof
+                                    for ref, proof in index.items()
+                                }
+                                entry["finding_assessment"] = assess_findings(
+                                    answer,
+                                    revision,
+                                    classified,
+                                    snapshot,
+                                    (live_checks or {}).get("requests", []),
+                                )
+                                qualified = apply_finding_assessment(
+                                    answer, entry["finding_assessment"]
+                                )
+                                effective = effective_review(
+                                    qualified,
+                                    live_checks,
+                                    measured["runs"],
+                                    red_assessment=red,
+                                )
+                                if red["confirmed_failure"]:
+                                    confirmed = {
+                                        row["finding"]
+                                        for row in red["items"].values()
+                                        if row["kind"] == "product"
+                                    }
+                                    pending = {
+                                        row["text"]
+                                        for row in entry["finding_assessment"]["rows"]
+                                        if row["status"] == "unverified"
+                                    }
+                                    effective = {
+                                        **effective,
+                                        "findings": [
+                                            f
+                                            for f in effective["findings"]
+                                            if f not in pending or f in confirmed
+                                        ],
+                                    }
+                                return effective
+
+                            assessed = settle(result)
+                            amend = correct_review(
+                                initial=result,
+                                assessed=assessed,
+                                issues=binding_issues(result, revision, index),
+                                index=index,
+                                revision=revision,
+                                snapshot=snapshot,
+                                entry=entry,
+                                view=view,
+                                receipt=receipt,
+                                role=role,
+                                feedback=feedback,
+                                thread_id=thread_id,
+                                turn_id=turn_id,
+                                folder=folder,
+                                deadline=review_deadline,
+                                write=_write,
+                                settle=settle,
+                                schema=CORRECTION_SCHEMA,
+                                instructions=RED_INSTRUCTIONS,
+                            )
+                            try:
+                                prompt_schema = next(amend)
+                                if review_args._public_test_bridge:
+                                    review_args._public_test_bridge.measurements_closed = True
+                                return prompt_schema
+                            except StopIteration as finished:
+                                assessed = finished.value
+                                amend = None
+                        return None
+
                     with reviewer_bridge as bridge:
                         review_args._public_test_bridge = bridge
+                        if (
+                            role["provider"] == "codex"
+                            and revision_schema is REVISION_SCHEMA
+                            and not legacy
+                        ):
+                            review_args._review_continuation = prepare_review
                         if bridge:
 
                             def bind_receipt(path: Path, digest: str) -> None:
@@ -948,38 +1191,69 @@ def dispatch_owner(
 
                             bridge.before_receipt_publish = bind_receipt
                             instruction += "\n" + review_test_instructions(n)
-                        result, error, runtime = _turn(
-                            role,
-                            review_args,
-                            cwd,
-                            folder,
-                            instruction + "\n" + planning_json(task),
-                            revision_schema,
-                        )
+                        if legacy:
+                            result, error, runtime = (
+                                archived_result,
+                                None,
+                                {"reused_assessment": entry["reused_assessment"]},
+                            )
+                        else:
+                            result, error, runtime = _turn(
+                                role,
+                                review_args,
+                                cwd,
+                                folder,
+                                instruction + "\n" + planning_json(task),
+                                revision_schema,
+                            )
                     receipt.update(runtime=runtime, snapshot_id=snapshot.snapshot_id)
                     if original != _tree_digest(cwd):
                         raise ValueError("independent review workspace changed")
-                    live_checks = reviewer_selections(folder, candidate, tree, n, repo)
-                    if live_checks:
-                        entry["reviewer_public_tests"] = live_checks
-                    if result and revision and revision["findings"]:
-                        if live_checks:
-                            index.update(
-                                review_evidence_index(
-                                    [],
-                                    current_reviewer_records(folder, live_checks),
-                                    candidate=candidate,
-                                    tree=tree,
-                                    repo=repo,
-                                )
+                    if (
+                        result
+                        and first_answer is None
+                        and revision_schema is REVISION_SCHEMA
+                    ):
+                        prepare_review(result, None, None)
+                    if amend is not None and first_answer is not None:
+                        native = runtime.get("codex_continuation") or {}
+                        if (
+                            error
+                            or not result
+                            or not all(
+                                runtime.get(k)
+                                for k in ("outputs_complete", "resources_released")
                             )
-                        entry["finding_assessment"] = assess_findings(
-                            result,
-                            revision,
-                            index,
-                            snapshot,
-                            (live_checks or {}).get("requests", []),
-                        )
+                        ):
+                            native = {
+                                **native,
+                                "error": error
+                                or "Native continuation could not be verified.",
+                            }
+                        try:
+                            amend.send(native)
+                        except StopIteration as finished:
+                            if finished.value is not None:
+                                assessed = finished.value
+                        if not legacy and (
+                            result is None
+                            or not all(
+                                runtime.get(k)
+                                for k in ("outputs_complete", "resources_released")
+                            )
+                            or (error or {}).get("raw_type")
+                            in (
+                                "adapter.isolation_failed",
+                                "adapter.cleanup_incomplete",
+                            )
+                        ):
+                            assert revision is not None
+                            assessed = quarantine_review(
+                                entry,
+                                revision["findings"],
+                                "The independent review's runtime boundary or terminal evidence could not be verified.",
+                            )
+                        result = first_answer
         except (OSError, ValueError, RuntimeError) as failure:
             result = None
             error = {"detail": str(failure)}
@@ -1029,28 +1303,15 @@ def dispatch_owner(
                 else entry["status"]
             )
         else:
-            assessed = effective_review(
-                result, entry.get("reviewer_public_tests"), measured["runs"]
-            )
-            if "finding_assessment" in entry:
-                assessed = apply_finding_assessment(
-                    assessed, entry["finding_assessment"]
+            if assessed is None:
+                assessed = effective_review(
+                    result, entry.get("reviewer_public_tests"), measured["runs"]
                 )
-            if assessed != result or "finding_dispositions" in result:
-                entry["reviewer_response"] = result
-            entry.update(
-                status=assessed["outcome"],
-                candidate=candidate,
-                review_id=folder.name,
-                seat=role,
-                **assessed,
+            publication = review_transition(
+                view, entry, candidate, role, feedback, assessed, result, folder
             )
-            view.update(
-                status=assessed["outcome"],
-                review=entry.copy(),
-                independently_reviewed=True,
-                public_evidence=feedback,
-            )
+            entry.update(publication["entry"])
+            view.update(publication["view"])
         receipt["transition"] = {
             "entry": entry.copy(),
             "view": {

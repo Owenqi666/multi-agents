@@ -187,6 +187,9 @@ def meter(path):
     session = None
     terminal = False
     submitted = False
+    codex_requests = 0
+    latest_rpc = latest_turn = None
+    latest_usage = False
     cumulative = {}
     estimate = None
     model = None
@@ -211,11 +214,17 @@ def meter(path):
                 argv[argv.index("--effort") + 1] if "--effort" in argv else None
             )
         if row["kind"] == "send" and msg.get("method") == "turn/start":
+            codex_requests += 1
+            latest_rpc = msg.get("id")
+            latest_turn = None
+            latest_usage = terminal = False
             submitted = True
             wire_effort = msg["params"].get("effort")
             wire_model = msg["params"].get("model")
         if row["kind"] != "recv":
             continue
+        if latest_rpc is not None and msg.get("id") == latest_rpc:
+            latest_turn = (msg.get("result", {}).get("turn") or {}).get("id")
         params = msg.get("params", {})
         if msg.get("method") in {"model/rerouted", "turn/modelRerouted"}:
             reroutes.append(
@@ -251,7 +260,18 @@ def meter(path):
                 "total": last_total,
             }
             usage_seq = row["seq"]
-        if msg.get("method") == "turn/completed" and params.get("threadId") == session:
+            if codex_requests <= 1 or (
+                latest_turn and params.get("turnId") == latest_turn
+            ):
+                latest_usage = True
+        if (
+            msg.get("method") == "turn/completed"
+            and params.get("threadId") == session
+            and (
+                codex_requests <= 1
+                or (latest_turn and (params.get("turn") or {}).get("id") == latest_turn)
+            )
+        ):
             terminal = True
         if msg.get("type") == "system" and msg.get("subtype") == "init":
             session = msg["session_id"]
@@ -294,7 +314,9 @@ def meter(path):
         "terminal": terminal,
         "usage_seq": usage_seq,
         "recorded_seconds": last_t - first_t if first_t is not None else None,
-        "complete_counts": cumulative if terminal and cumulative else None,
+        "complete_counts": cumulative
+        if terminal and cumulative and (codex_requests <= 1 or latest_usage)
+        else None,
         "last_reported": cumulative or None,
         "client_estimate_usd": estimate,
     }

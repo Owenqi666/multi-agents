@@ -376,6 +376,9 @@ class _Turn:
     provider_watchdog: ProviderWatchdog | None = None
 
 
+type CodexContinuation = Callable[[object, str, str], tuple[str, dict[str, Any]] | None]
+
+
 class RuntimeAdapter(Adapter):
     def __init__(
         self,
@@ -389,6 +392,7 @@ class RuntimeAdapter(Adapter):
         output_schema: dict[str, Any] | None = None,
         claude_planning_draft: bool = False,
         codex_planning_review: bool = False,
+        codex_continuation: CodexContinuation | None = None,
         reviewer_private_paths: tuple[Path, ...] = (),
     ) -> None:
         if provider not in ("codex", "claude"):
@@ -411,6 +415,12 @@ class RuntimeAdapter(Adapter):
             or grace <= 0
         ):
             raise ValueError("timeout and grace must be finite positive durations")
+        if codex_continuation is not None and provider != "codex":
+            raise ValueError(
+                "Native review continuation requires the Codex thread protocol"
+            )
+        self._codex_continuation = codex_continuation
+        self.codex_continuation_receipt: dict[str, Any] | None = None
         self.provider = provider
         self.executable = executable or provider
         self.timeout = timeout
@@ -506,6 +516,8 @@ class RuntimeAdapter(Adapter):
         config = self._sessions[session]
         if session in self._used:
             raise ValueError("review sessions accept one turn; start a fresh session")
+        if self._codex_continuation is not None and self._used:
+            raise ValueError("A correction is bound to one native review session")
         self._used.add(session)
         handle = TurnHandle(uuid4().hex, session)
         state = _Turn(config, text)
@@ -836,6 +848,16 @@ class RuntimeAdapter(Adapter):
                     terminal = replace(
                         terminal, detail=str(state.redactor.redact(terminal.detail))
                     )
+                if self.codex_continuation_receipt is not None and (
+                    isinstance(terminal, Error) or cleanup_problem
+                ):
+                    detail = (
+                        terminal if isinstance(terminal, Error) else cleanup_problem
+                    )
+                    assert detail is not None
+                    self.codex_continuation_receipt.update(
+                        result=None, error=detail.detail
+                    )
                 state.terminal = terminal
                 state.queue.put_nowait(terminal)
                 if state.exit_event is not None:
@@ -974,6 +996,107 @@ class RuntimeAdapter(Adapter):
                 schema = copy.deepcopy(schema)
                 schema["properties"]["blocking_issues"].pop("uniqueItems", None)
             params["outputSchema"] = schema
+        assert state.deadline is not None
+        host_deadline = state.deadline.when()
+        assert host_deadline is not None
+        decoder = await self._start_codex_turn(state, params, budget)
+        previous: CodexDecoder | None = None
+
+        async def events() -> AsyncIterator[AdapterEvent]:
+            while True:
+                message = (
+                    rpc.deferred.popleft() if rpc.deferred else await rpc.receive()
+                )
+                if message is None:
+                    return
+                if previous is not None and any(
+                    isinstance(event, (Completed, Error))
+                    for event in previous.decode(message)
+                ):
+                    raise ValueError(
+                        "runtime emitted multiple terminal results for the original turn"
+                    )
+                for event in decoder.decode(message):
+                    yield event
+
+        async def terminal() -> Completed | Error | None:
+            async for event in events():
+                if isinstance(event, (Completed, Error)):
+                    return event
+                self._observe(state, event)
+            return None
+
+        first = await terminal()
+        if (
+            self._codex_continuation is not None
+            and isinstance(first, Completed)
+            and not state.cancelled
+        ):
+            assert state.turn_id is not None
+            first_data = recorder.redactor.redact_secrets(thaw_json(first.result))
+            next_turn = self._codex_continuation(
+                first_data, state.thread_id, state.turn_id
+            )
+            if next_turn is not None:
+                if state.config.permission != Permission.READ_ONLY:
+                    raise ValueError(
+                        "Only an independent read-only review can amend its response"
+                    )
+                receipt = self.codex_continuation_receipt = {
+                    "thread_id": state.thread_id,
+                    "first_turn_id": state.turn_id,
+                    "second_turn_id": None,
+                    "result": None,
+                    "error": "No verified terminal response from the same review thread.",
+                }
+                if state.provider_turn is not None:
+                    # The first native turn has finished. The next needs its own
+                    # reservation, still bounded by the original host deadline.
+                    state.provider_turn.finish(
+                        asyncio.get_running_loop().time(), stopped=True
+                    )
+                    state.provider_turn = None
+                state.deadline.reschedule(host_deadline)
+                if asyncio.get_running_loop().time() >= host_deadline:
+                    raise TimeoutError("Original review deadline expired")
+                text, schema = next_turn
+                amended = {
+                    **params,
+                    "input": [{"type": "text", "text": text}],
+                    "outputSchema": schema,
+                }
+                previous = decoder
+                decoder = await self._start_codex_turn(state, amended, budget)
+                if state.turn_id == previous.turn_id:
+                    raise ValueError("Correction reused the original native turn ID")
+                receipt["second_turn_id"] = state.turn_id
+                reply = await terminal()
+                if isinstance(reply, Completed):
+                    receipt.update(
+                        result=recorder.redactor.redact_secrets(
+                            thaw_json(reply.result)
+                        ),
+                        error=None,
+                    )
+                elif isinstance(reply, Error):
+                    receipt["error"] = str(recorder.redactor.redact(reply.detail))
+        if first is not None:
+            self._observe(state, first)
+        # A duplicate terminal during shutdown invalidates the protocol even
+        # after the synchronous host assessment saw the first completed message.
+        await process.close_finished(self.grace)
+        async for event in events():
+            self._observe(state, event)
+
+    async def _start_codex_turn(
+        self, state: _Turn, params: dict[str, Any], budget: ProviderBudget | None
+    ) -> CodexDecoder:
+        assert (
+            state.process is not None
+            and state.rpc is not None
+            and state.thread_id is not None
+        )
+        process = state.process
         self._validate_turn_workspace(state)
         self._check_execution_deadline()
         turn = await self._admit_provider_turn(
@@ -990,30 +1113,15 @@ class RuntimeAdapter(Adapter):
                     Error("cancelled before turn submission", FailureCategory.CANCELLED)
                 )
             turn.start(process.child.pid)
-        response = await rpc.request("turn/start", params)
+        response = await state.rpc.request("turn/start", params)
         state.turn_id = string_value(
             object_value(response.get("turn"), "turn").get("id"), "turn.id"
         )
-        decoder = CodexDecoder(
-            state.thread_id, state.turn_id, structured=self.output_schema is not None
-        )
         if state.cancelled:
             await self._send_cancel(state)
-        while state.observed_terminal is None:
-            message = rpc.deferred.popleft() if rpc.deferred else await rpc.receive()
-            if message is None:
-                break
-            for event in decoder.decode(message):
-                self._observe(state, event)
-        # Stop after this turn, then decode the bounded final drain as well.
-        # A contradictory second terminal must not be hidden by the first one.
-        await process.close_finished(self.grace)
-        while True:
-            message = rpc.deferred.popleft() if rpc.deferred else await rpc.receive()
-            if message is None:
-                break
-            for event in decoder.decode(message):
-                self._observe(state, event)
+        return CodexDecoder(
+            state.thread_id, state.turn_id, structured="outputSchema" in params
+        )
 
     def _claude_argv(self, state: _Turn) -> list[str]:
         argv = [

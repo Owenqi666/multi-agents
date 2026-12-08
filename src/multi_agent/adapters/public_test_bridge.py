@@ -152,6 +152,7 @@ class TestBridge:
         self.deadline_epoch = deadline_epoch
         self.archive = archive
         self.before_receipt_publish: Callable[[Path, str], None] | None = None
+        self.measurements_closed = False
         self.ids: set[str] = set()
         if self.interface_files():
             os.close(self.fd)
@@ -249,7 +250,7 @@ class TestBridge:
     async def serve(
         self, adapter: RuntimeAdapter, turn: TurnHandle, done: asyncio.Event
     ) -> None:
-        while not done.is_set():
+        while not done.is_set() and not self.measurements_closed:
             token = self.read_request()
             if token and token not in self.ids:
                 self.ids.add(token)

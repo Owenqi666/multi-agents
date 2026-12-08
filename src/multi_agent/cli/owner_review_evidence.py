@@ -39,7 +39,18 @@ def review_evidence_index(
             if "review_id" in run
             else f"owner/{run['owner_attempt']}"
         )
-        records.append((f"{prefix}/{ref['request_id']}", run["result"], ref))
+        records.append(
+            (
+                f"{prefix}/{ref['request_id']}",
+                run["result"],
+                {
+                    **ref,
+                    "registered_epoch": run.get("registered_epoch")
+                    or run.get("started_epoch")
+                    or run["result"].get("started_epoch"),
+                },
+            )
+        )
     for live in live_records:
         records.append(
             (f"reviewer/{live['review_id']}/{live['request_id']}", live, live)
@@ -56,6 +67,15 @@ def review_evidence_index(
             for key in ("finding", "finding_review_id", "dispatch_condition")
             if key in origin
         }
+        binding.update(
+            candidate=candidate,
+            tree=tree,
+            registration_origin=prefix.rpartition("/")[0],
+            registered_epoch=origin.get("registered_epoch")
+            or origin.get("started_epoch"),
+        )
+        if digest := origin.get("sha256"):
+            binding["receipt_sha256"] = digest
         selection = result.get("selection") or {}
         for check in result.get("checks", []):
             obs = check.get("observation") or {}
@@ -99,6 +119,8 @@ def review_evidence_index(
                         "operation": case.split("[", 1)[0],
                         "node": case,
                         "source_sha256": sha,
+                        "original_public_source": src.get("source_kind") == "original"
+                        and commit == result.get("baseline"),
                         "inputs": phase.get("inputs"),
                         "expected": "passed",
                         "actual": executed,

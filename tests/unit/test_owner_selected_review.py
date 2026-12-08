@@ -82,9 +82,19 @@ def test_same_sha_supplement_then_repair_repeats_the_registered_check(
                 observed["request_id"] = "initial"
                 (archive / "001.json").write_text(json.dumps(observed))
             else:
-                previous = ctx["previous_selected_test_results"]
-                assert previous["candidate"] == sha
-                assert previous["runs"][0]["result"]["exit_code"] == 1
+                assert "previous_selected_test_results" not in ctx
+                descriptor = ctx["repair_evidence"]["index"]
+                raw = (cwd / descriptor["file"]).read_bytes()
+                assert hashlib.sha256(raw).hexdigest() == descriptor["sha256"]
+                index = json.loads(raw)
+                assert index["candidate"] == sha
+                record = index["records"]["owner/2/initial"]
+                measured_raw = (cwd / record["file"]).read_bytes()
+                assert hashlib.sha256(measured_raw).hexdigest() == record["sha256"]
+                measured_result = json.loads(measured_raw)
+                assert measured_result["candidate"] == sha
+                assert measured_result["selection"] == selected
+                assert measured_result["exit_code"] == 1
                 (cwd / "feature.py").write_text("value = 17\n")
             return (
                 {

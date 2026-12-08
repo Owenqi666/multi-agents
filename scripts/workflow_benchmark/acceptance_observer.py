@@ -370,7 +370,7 @@ def measure(
             initial_errors = {}
             # Hold the original objects even if the candidate reassigns an argument.
             call_args = dict(frame.f_locals)
-            if fixture_inputs:
+            if owner_options is not None:
                 # Only sample the exact site already selected by the observer.
                 # Never inspect objects through repr, properties or user encoders.
                 code = frame.f_code
@@ -415,7 +415,11 @@ def measure(
 
             def capture(frame, event, value):
                 nonlocal raised, raise_offset
-                if event == "line" and fixture_inputs and len(executed_lines) <= 128:
+                if (
+                    event == "line"
+                    and owner_options is not None
+                    and len(executed_lines) <= 128
+                ):
                     executed_lines.add(frame.f_lineno)
                 if event == "exception":
                     raised = value[1]
@@ -436,7 +440,7 @@ def measure(
                         observed[key].clear()
                         errors.pop(key, None)
                         pending_unwinds.pop(key, None)
-                    if fixture_inputs:
+                    if owner_options is not None:
                         calls = candidate_calls.setdefault(key, [])
                         if selection in ("last", "outcome"):
                             calls.clear()
@@ -526,7 +530,9 @@ def measure(
                 "select": r["select"],
                 "observations": matches_seen[key],
             }
-            if fixture_inputs and not (r["select"] == "all" and matches_seen[key] > 8):
+            if owner_options is not None and not (
+                r["select"] == "all" and matches_seen[key] > 8
+            ):
                 observation["candidate_calls"] = candidate_calls.get(key, [])
             reason = None
             if key in errors:

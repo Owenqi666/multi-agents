@@ -1,6 +1,7 @@
 """A reviewer-selected boundary follows the original owner through normal whole-task work."""
 
 import asyncio
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -28,6 +29,17 @@ def direct(ref):
         "rationale": "The cited result directly checks the reported upper limit.",
         "evidence": [ref],
         "contrasts": [],
+    }
+
+
+def product_red(ref):
+    return {
+        "red": ref,
+        "kind": "product",
+        "replacement": "",
+        "corroboration": "",
+        "contract": "contract:original#L1-L2",
+        "rationale": "The reported public input must have the value asserted at the reached boundary.",
     }
 
 
@@ -113,8 +125,9 @@ def test_owner_work_reviewer_boundary_uses_real_observer(
     )
     baseline = projects._git(repo, "rev-parse", "HEAD")
     project = (repo, baseline, data, goals, capture)
+    project[3][0].write_text(">>> cap(12)\n10\n")
     gid = projects._confirm(capsys, project)["goal_id"]
-    role = ["codex", "original-owner", "high"]
+    role = ["codex", "gpt-6.2-sol", "high"]
     approval = {
         "outcome": "approved",
         "findings": [],
@@ -123,6 +136,7 @@ def test_owner_work_reviewer_boundary_uses_real_observer(
     }
     calls = []
     observed = []
+    assigned_owner_ids = []
     selection = {
         "python": "from limit import cap\ndef exercise():\n    cap(12)",
         "observations": [
@@ -142,10 +156,11 @@ def test_owner_work_reviewer_boundary_uses_real_observer(
         task = json.loads(prompt.rsplit("\n", 1)[-1])
         calls.append(folder.name)
         if workspace:
-            assert seat["model"] == "original-owner"
+            assert (seat["model"], seat["effort"]) == (role[1], role[2])
             if folder.name == "run-1":
                 implementation = "return x"
             elif folder.name == "run-2":
+                assigned_owner_ids.append(task["repair_evidence"]["owner_id"])
                 assert task["last_independent_review"]["findings"] == [FINDING]
                 implementation = (
                     "return min(x, 10)"
@@ -153,31 +168,32 @@ def test_owner_work_reviewer_boundary_uses_real_observer(
                     else "return max(0, x)"
                 )
             else:
-                feedback = task["independent_public_observations"]
-                assert (
-                    len(feedback) == 1 and feedback[0]["candidate"] == task["candidate"]
-                )
-                if route == "unreached":
-                    assert feedback[0]["exit_code"] == 2
-                    assert feedback[0]["checks"][0]["kind"] == "unverified"
-                    assert task["last_independent_review"]["outcome"] == "unverified"
-                    return (
-                        {
-                            "status": "no_delivery",
-                            "summary": "Evidence missing.",
-                            "support_requests": [],
-                        },
-                        None,
-                        {},
-                    )
+                packet = task["repair_evidence"]
+                assert packet["review_id"] == "review-2"
+                assert assigned_owner_ids == [packet["owner_id"]]
+
+                def read_ref(ref):
+                    raw = (cwd / ref["file"]).read_bytes()
+                    assert hashlib.sha256(raw).hexdigest() == ref["sha256"]
+                    return json.loads(raw)
+
+                index = read_ref(packet["index"])["records"]
+                feedback = read_ref(index["reviewer/review-2/upper"])
+                assert feedback["candidate"] == task["candidate"]
+                assert route == "fix"
                 assert task["last_independent_review"]["outcome"] == "needs_work"
-                assert feedback[0]["boundary"] == "An input of 12 should return 10."
-                assert (
-                    feedback[0]["selection"] == selection
-                    and feedback[0]["exit_code"] == 1
-                )
-                actual = feedback[0]["checks"][0]
+                assert feedback["boundary"] == "An input of 12 should return 10."
+                assert feedback["selection"] == selection and feedback["exit_code"] == 1
+                red_id = "reviewer/review-2/upper/upper"
+                confirmed = packet["confirmed_counterexamples"][red_id]
+                record_id, check_id = red_id.rsplit("/", 1)
+                selected = read_ref(index[record_id])
+                [actual] = [
+                    check for check in selected["checks"] if check["name"] == check_id
+                ]
+                assert (confirmed["expected"], confirmed["actual"]) == (10, 12)
                 assert (actual["expected"], actual["actual"]) == (10, 12)
+                assert confirmed["contract"] == "contract:original#L1-L2"
                 implementation = "return min(10, max(0, x))"
             (cwd / "limit.py").write_text("def cap(x): " + implementation + "\n")
             return (
@@ -243,6 +259,15 @@ def test_owner_work_reviewer_boundary_uses_real_observer(
                 repeated["result"]["checks"][0]["actual"] == 10
                 and repeated["result"]["exit_code"] == 0
             )
+        if route == "fix" and folder.name == "review-2":
+            return (
+                {
+                    **approval,
+                    "red_attributions": [product_red("reviewer/review-2/upper/upper")],
+                },
+                None,
+                {},
+            )
         return approval, None, {}
 
     monkeypatch.setattr(project_owner, "_turn", turn)
@@ -276,12 +301,16 @@ def test_owner_work_reviewer_boundary_uses_real_observer(
         "open" if route == "unreached" else "checks_and_review_passed"
     )
     verdict = result["reviews"][1]
+    if route == "fix":
+        approval["red_attributions"] = [product_red("reviewer/review-2/upper/upper")]
     assert json.loads(Path(verdict["receipt"]).read_bytes())["result"] == approval
     if route == "correct-selection":
         assert verdict["reviewer_public_tests"]["superseded"] == ["absent"]
     else:
         assert verdict["reviewer_response"] == approval
         assert verdict["findings"] == [FINDING]
+    if route == "unreached":
+        assert "run-3" not in calls
     assert len(calls) == len(set(calls))
 
 
@@ -304,6 +333,11 @@ def test_owner_work_reviewer_boundary_uses_real_observer(
 )
 def test_detailed_revision_settlement(project, tmp_path, capsys, monkeypatch, route):
     repo, baseline, _, _, _ = project
+    project[3][0].write_text(
+        ">>> unit_label()\n'units/s'\n"
+        if route == "independent-defect"
+        else ">>> quantity(3, scale=2)\n6\n"
+    )
     gid = projects._confirm(capsys, project)["goal_id"]
     policy = tmp_path / "public-policy.json"
     import time
@@ -512,6 +546,13 @@ def test_detailed_revision_settlement(project, tmp_path, capsys, monkeypatch, ro
                     index[pair["control"]]["actual"] == 3
                     and index[pair["contrast"]]["actual"] == 6
                 )
+        if folder.name == "review-2" and route in ("repair", "independent-defect"):
+            red_ref = (
+                pair["contrast"]
+                if route == "repair"
+                else "reviewer/review-2/label/label"
+            )
+            approval["red_attributions"] = [product_red(red_ref)]
         signed.append(approval)
         return approval, None, {}
 
@@ -582,7 +623,16 @@ def test_detailed_revision_settlement(project, tmp_path, capsys, monkeypatch, ro
             "unverified" if route == "independent-defect" else expected
         ]
     )
-    if route in ("repair", "downgrade"):
+    if route == "downgrade":
+        # The incomplete measured pair has no eligible partner. Preserve the
+        # accepted delivery and open condition instead of dispatching the owner.
+        held = run()
+        assert (
+            held["candidate"] == delivered and held["review"]["outcome"] == "unverified"
+        )
+        assert held["review"]["finding_assessment"]["rows"][0]["requires_dispatch"]
+        assert held["review"]["binding_correction"]["dispatched"] is False
+    if route == "repair":
         assert run()["candidate"] != delivered
         third = review()["review"]
         assert third["outcome"] == ("approved" if route == "repair" else "unverified")

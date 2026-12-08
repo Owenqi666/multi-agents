@@ -57,14 +57,62 @@ def specialist_failure(
     }
 
 
-def selected_verification_passed(review: View) -> bool:
-    if review.get("reviewer_public_tests", {}).get("status", "passed") != "passed":
+def reviewer_correction_pending(review: View) -> bool:
+    """An unresolved reviewer measurement is evidence work on this delivery."""
+    if review.get("outcome") != "unverified":
         return False
-    selected = review.get("selected_public_tests") or {}
-    # An unregistered proposal adds no required execution. The reviewer still judges its coverage.
+    live = review.get("reviewer_public_tests") or {}
     return (
+        (review.get("binding_correction") or {}).get("status") == "unverified"
+        or any(
+            r["request_id"] not in live.get("superseded", ())
+            and r["observed_status"] in ("unverified", "not_registered")
+            for r in live.get("requests", ())
+        )
+        or any(
+            plan.startswith("reviewer:") and status == "unverified"
+            for plan, status in (review.get("selected_public_tests") or {})
+            .get("plan_statuses", {})
+            .items()
+        )
+    )
+
+
+def selected_verification_passed(review: View) -> bool:
+    live = review.get("reviewer_public_tests", {})
+    selected = review.get("selected_public_tests") or {}
+    ruling = review.get("red_assessment") or {}
+    corrected = ruling.get("corrected_requests", {})
+    if live.get("status", "passed") != "passed" and (
+        not corrected
+        or (ruling.get("candidate"), ruling.get("tree"))
+        != (live.get("candidate"), live.get("tree"))
+        or not live.get("requests")
+        or any(
+            r["observed_status"] != "passed"
+            and not (
+                r["observed_status"] == "failed"
+                and corrected.get(r["sha256"]) == r["plan"]
+            )
+            for r in live["requests"]
+            if r["request_id"] not in live.get("superseded", ())
+        )
+    ):
+        return False
+    if (
         selected.get("plan_statuses") == {}
         or selected.get("status", "passed") == "passed"
+    ):
+        return True
+    return bool(
+        corrected
+        and selected.get("plan_statuses")
+        and (ruling.get("candidate"), ruling.get("tree"))
+        == (selected.get("candidate"), selected.get("tree"))
+        and all(
+            status == "passed" or (status == "failed" and plan in corrected.values())
+            for plan, status in selected["plan_statuses"].items()
+        )
     )
 
 
@@ -174,7 +222,7 @@ def run_owner_flow(
         accepted, feedback = verify_review(view, answer)
         if feedback.get("candidate") != current:
             raise ValueError("Independent feedback belongs to a different candidate")
-        if accepted:
+        if accepted or feedback.get("next_actor") == "reviewer":
             return current
     if delivered is None:
         raise ValueError(

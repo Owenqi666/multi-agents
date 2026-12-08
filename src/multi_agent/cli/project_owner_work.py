@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import hashlib
 import json
 import time
 from pathlib import Path
@@ -21,6 +22,8 @@ from .integration_tests import (
     execute_integration_tests,
     inspect_integration_test_result,
 )
+from .owner_binding_correction import recover_binding
+from .owner_selected_review import reviewer_red_requires_audit
 from .project_consult import consult
 from .project_owner import (
     _coordinates,
@@ -268,10 +271,38 @@ def _suite_feedback(checked: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _reviewed_public_check(
+    root: Path, review: dict[str, Any], view: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Reuse a completed project suite only if the recorded review saw the identical receipt."""
+    check = view.get("public_verification")
+    if (
+        not isinstance(check, dict)
+        or check.get("candidate") != review["candidate"]
+        or check.get("status") not in ("passed", "failed")
+    ):
+        return None
+    raw = (root / f"review-{review['attempt']}" / "receipt.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != review["receipt_sha256"]:
+        raise ValueError(
+            "Original independent review receipt differs from its recorded digest."
+        )
+    reviewed = json.loads(raw)["inputs"].get("public_feedback")
+    if reviewed and reviewed.get("candidate") == review["candidate"]:
+        data = json.loads(reviewed["text"])
+        if isinstance(data, dict) and data.get("public_test") == check:
+            return check
+    return None
+
+
 def run_work(
     args: argparse.Namespace, store: ProjectStore, database: Path
 ) -> dict[str, Any]:
-    from multi_agent.core.whole_task_flow import run_owner_flow, specialist_failure
+    from multi_agent.core.whole_task_flow import (
+        reviewer_correction_pending,
+        run_owner_flow,
+        specialist_failure,
+    )
 
     from .project_cli import _validate_timing
 
@@ -279,6 +310,11 @@ def run_work(
     goal, _ = _coordinates(store, args.version_id)
     repo = Path(goal.repository)
     initial = owner_view(store, args.version_id, database.parent)
+    if initial["status"] == "reviewing":
+        with executor_lock(repo):
+            initial = owner_view(store, args.version_id, database.parent)
+            if recover_binding(_root(database.parent, goal), initial, _write):
+                initial = owner_view(store, args.version_id, database.parent)
     start = (
         initial.get("checkpoint_candidate")
         or initial["candidate"]
@@ -300,6 +336,23 @@ def run_work(
     owner_model = selected and selected["model"]
     if not owner_model or args.seat[1] == owner_model:
         raise ValueError("select a task owner and a different independent review model")
+    if (initial.get("review") or {}).get(
+        "candidate"
+    ) == start and reviewer_correction_pending(initial.get("review") or {}):
+        return {
+            **initial,
+            "workflow_outcome": "open",
+            "workflow_note": "Independent review still needs verified evidence for this delivery.",
+        }
+    previous = initial.get("review") or {}
+    legacy_review = (
+        previous
+        if not args.feedback
+        and start == previous.get("candidate") == initial["candidate"]
+        and (initial.get("attempts") or [{}])[-1].get("status") == "delivered"
+        and reviewer_red_requires_audit(previous)
+        else None
+    )
     deadline = time.monotonic() + float(args.timeout)
 
     def remaining() -> float:
@@ -341,7 +394,10 @@ def run_work(
                     )
                     or (
                         sha == initial["candidate"]
-                        and initial["status"] not in ("needs_work", "unverified")
+                        and (
+                            legacy_review
+                            or initial["status"] not in ("needs_work", "unverified")
+                        )
                         and initial["attempts"][-1]["status"] == "delivered"
                     )
                 )
@@ -391,12 +447,20 @@ def run_work(
         def verify_review(
             view: dict[str, Any], advice: dict[str, Any] | None
         ) -> tuple[bool, dict[str, Any]]:
+            nonlocal legacy_review
             sha = view["candidate"]
-            tested = _public_check(args, view, repo, database, remaining() * 0.5)
-            check_directory = _root(database.parent, goal) / "checks"
-            with executor_lock(repo):
-                check_directory.mkdir(exist_ok=True)
-                _write(check_directory / (sha + ".json"), tested)
+            root = _root(database.parent, goal)
+            tested = (
+                _reviewed_public_check(root, legacy_review, initial)
+                if legacy_review
+                else None
+            )
+            legacy_review = None
+            if tested is None:
+                tested = _public_check(args, view, repo, database, remaining() * 0.5)
+                with executor_lock(repo):
+                    (root / "checks").mkdir(exist_ok=True)
+                    _write(root / "checks" / (sha + ".json"), tested)
             evidence = {"candidate": sha, "public_test": tested, "specialist": advice}
             reviewed = invoke("review", sha, evidence)
             review = reviewed.get("review") or {}
@@ -411,6 +475,11 @@ def run_work(
             )
             return approved, {
                 **evidence,
+                **(
+                    {"next_actor": "reviewer"}
+                    if reviewer_correction_pending(review)
+                    else {}
+                ),
                 "review": {
                     "outcome": review["outcome"],
                     "summary": review["summary"],

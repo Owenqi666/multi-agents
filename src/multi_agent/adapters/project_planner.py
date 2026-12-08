@@ -158,6 +158,8 @@ async def _run_project_turn[Document](
     role: str,
     workspace: WorkspaceRecord | None = None,
     public_tests: TestBridge | None = None,
+    codex_continuation: Callable[[object, str, str], tuple[str, dict[str, Any]] | None]
+    | None = None,
 ) -> tuple[Document | None, dict[str, Any] | None, dict[str, Any]]:
     options: dict[str, Any] = {
         "executable": executable,
@@ -167,6 +169,8 @@ async def _run_project_turn[Document](
         "log_dir": log_dir,
         "output_schema": output_schema,
     }
+    if codex_continuation is not None:
+        options["codex_continuation"] = codex_continuation
     if workspace is None:
         if public_tests is not None:
             options["reviewer_private_paths"] = public_tests.reviewer_private_paths
@@ -275,6 +279,8 @@ async def _run_project_turn[Document](
         error = Error(str(failure), raw_type="project.runtime")
 
     receipt = adapter.ownership_receipt()
+    if codex_continuation is not None:
+        evidence["codex_continuation"] = adapter.codex_continuation_receipt
     evidence["logs"] = [asdict(log) for log in receipt.logs]
     evidence["processes_stopped"] = receipt.processes_stopped
     evidence["outputs_complete"] = receipt.outputs_complete

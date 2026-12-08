@@ -233,8 +233,10 @@ def tests_and_rework(folder, delivery, arm, finished):
             review = optional(owner_dir / "checks" / prior / "review.json")
             if not review or review["candidate"] != prior:
                 continue
-            inputs = read(Path(attempt["receipt"])).get("inputs", {})
-            feedback = inputs.get("public_feedback")
+            receipt = read(Path(attempt["receipt"]))
+            feedback = receipt.get("reserved_feedback") or receipt.get(
+                "inputs", {}
+            ).get("public_feedback")
             if feedback and feedback["candidate"] == prior:
                 answer = json.loads(feedback["text"])
                 if (

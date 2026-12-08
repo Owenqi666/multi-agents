@@ -54,9 +54,10 @@ def reply(role,args,cwd,folder,prompt,schema,workspace=None):
     assert role["model"]=="gpt-6.1-terra" and "public_test" in prompt
     success = '"status":"passed"' in prompt.replace(" ","").replace('\\\\"','"')
     if success and os.environ.get("OWNER_TEST_NO_CONTRAST"):
+        pairs = [{"condition":"flag","control":"unknown-control","contrast":"unknown-contrast"}] if os.environ["OWNER_TEST_NO_CONTRAST"]=="unbound" else []
         return {"outcome":"approved","summary":"The routine check passed","findings":[],
                 "finding_dispositions":[{"finding":1,"kind":"dispatch","rationale":"Only the routine input was exercised.",
-                "evidence":["candidate:feature.py#L1"],"contrasts":[]}]},None,{}
+                "evidence":["candidate:feature.py#L1"],"contrasts":pairs}]},None,{}
     return ({"outcome":"approved","summary":"Both clear","findings":[],
              "finding_dispositions":[{"finding":1,"kind":"direct","rationale":"The public flag is a constant read by the consumer and is now True.","evidence":["candidate:feature.py#L1"],"contrasts":[]}]} if success else
             {"outcome":"needs_work","summary":"Check the false value","findings":["Check the false value"]}),None,{}
@@ -206,11 +207,12 @@ def test_real_product_owner_and_review_cross_the_benchmark_boundary(job, support
     )
 
 
-def test_w_keeps_missing_contrast_unverified_after_passing_smoke(job):
+@pytest.mark.parametrize("binding", ["missing", "unbound"])
+def test_w_keeps_missing_contrast_unverified_after_passing_smoke(job, binding):
     from workbench import Workbench
 
     bench = Workbench(job)
-    bench.env["OWNER_TEST_NO_CONTRAST"] = "1"
+    bench.env["OWNER_TEST_NO_CONTRAST"] = binding
     candidate = bench.execute()
     reviews = [
         json.loads(Path(c["stdout"]).read_bytes())["review"]
@@ -222,6 +224,10 @@ def test_w_keeps_missing_contrast_unverified_after_passing_smoke(job):
     assert last["reviewer_response"]["outcome"] == "approved"
     assert last["finding_assessment"]["rows"][0]["status"] == "unverified"
     assert last["outcome"] == "unverified"
+    if binding == "unbound":
+        assert last["binding_correction"]["status"] == "unverified"
+        assert not last["binding_correction"]["dispatched"]
+        assert bench.calls[-1]["label"] == "owner-review"
     receipts = [
         json.loads(p.read_bytes())
         for p in (bench.root / "whole-task/publications").glob("*.json")
@@ -429,3 +435,65 @@ def test_owner_accounting_reads_only_native_slots(tmp_path, monkeypatch):
         root / "run-1/logs",
         root / "review-1/logs",
     }
+
+
+def test_same_thread_correction_does_not_reuse_first_turns_final_usage(
+    tmp_path, monkeypatch
+):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    from native_usage import meter
+
+    log = tmp_path / "codex-usage.jsonl"
+    rows = []
+
+    def append(kind, msg):
+        rows.append(json.dumps({"seq": len(rows) + 1, "kind": kind, "message": msg}))
+        log.write_text("\n".join(rows) + "\n")
+
+    def start(number):
+        append(
+            "send", {"id": number, "method": "turn/start", "params": {"threadId": "t"}}
+        )
+        append("recv", {"id": number, "result": {"turn": {"id": str(number)}}})
+
+    def usage(number, total):
+        append(
+            "recv",
+            {
+                "method": "thread/tokenUsage/updated",
+                "params": {
+                    "threadId": "t",
+                    "turnId": str(number),
+                    "tokenUsage": {
+                        "total": {
+                            "totalTokens": total,
+                            "inputTokens": total - 1,
+                            "outputTokens": 1,
+                            "cachedInputTokens": 3,
+                        }
+                    },
+                },
+            },
+        )
+
+    def finish(number):
+        append(
+            "recv",
+            {
+                "method": "turn/completed",
+                "params": {"threadId": "t", "turn": {"id": str(number)}},
+            },
+        )
+
+    append("recv", {"method": "thread/started", "params": {"thread": {"id": "t"}}})
+    start(1)
+    usage(1, 10)
+    finish(1)
+    assert meter(log)["complete_counts"]["total"] == 10
+    start(2)
+    finish(1)
+    assert meter(log)["last_reported"]["total"] == 10 and not meter(log)["terminal"]
+    finish(2)
+    assert meter(log)["terminal"] and meter(log)["complete_counts"] is None
+    usage(2, 22)
+    assert meter(log)["complete_counts"]["total"] == 22

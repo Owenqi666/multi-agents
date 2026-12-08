@@ -48,6 +48,13 @@ def selected_requests(folder: Path) -> list[dict[str, Any]]:
                 }
             )
             continue
+        if row.get("status") == "failed":
+            reference["failed_checks"] = [
+                c["name"] for c in row["checks"] if c.get("passed") is False
+            ]
+            reference["all_checks_failed"] = bool(row.get("checks")) and all(
+                c.get("passed") is False for c in row["checks"]
+            )
         plan = dict(row["selection"])
         replaces = plan.pop("replaces_unverified", None)
         key = hashlib.sha256(planning_json([plan, row["runtime"]]).encode()).hexdigest()
@@ -157,11 +164,40 @@ def _read_request(folder: Path, ref: dict[str, Any]) -> dict[str, Any]:
     return cast(dict[str, Any], json.loads(raw))
 
 
+def reviewer_red_requires_audit(review: dict[str, Any]) -> bool:
+    """Before resuming an old signed repair, qualify any reviewer red carried by this delivery."""
+    if (
+        review.get("outcome") != "needs_work"
+        or not review.get("candidate")
+        or review.get("candidate") != review.get("start_candidate", review["candidate"])
+        or "red_assessment" in review
+    ):
+        return False
+    live = review.get("reviewer_public_tests", {})
+    if live.get("candidate") == review["candidate"] and any(
+        ref["observed_status"] == "failed"
+        and ref["request_id"] not in live.get("superseded", ())
+        for ref in live["requests"]
+    ):
+        return True
+    sealed = review.get("selected_public_tests", {})
+    return sealed.get("candidate") == review["candidate"] and any(
+        plan.startswith("reviewer:") and status == "failed"
+        for plan, status in sealed.get("plan_statuses", {}).items()
+    )
+
+
 def reviewer_counterexamples(
     reviews: list[dict[str, Any]],
 ) -> dict[str, tuple[str, dict[str, Any]]]:
     """Keep the first frozen input for each reviewer-observed failure."""
     retained: dict[str, tuple[str, dict[str, Any]]] = {}
+    retired = {
+        digest
+        for review in reviews
+        for field in ("retired_requests", "deferred_requests")
+        for digest in review.get("red_assessment", {}).get(field, ())
+    }
     repeat_check = {
         ref.rsplit("/", 1)[0]
         for review in reviews
@@ -169,8 +205,18 @@ def reviewer_counterexamples(
         for pair in row["required_contrasts"]
         for ref in (pair["control"], pair["contrast"])
     }
+    # A validated replacement must follow the same repair chain even when
+    # its original selection had no dispatch condition.
+    repeat_check.update(
+        item["replacement"].rsplit("/", 1)[0]
+        for review in reviews
+        for item in review.get("red_assessment", {}).get("items", {}).values()
+        if item["kind"] == "expectation_error"
+    )
     for review in reviews:
         for ref in review.get("reviewer_public_tests", {}).get("requests", []):
+            if ref.get("sha256") in retired:
+                continue
             key = f"reviewer/review-{review['attempt']}/{ref['request_id']}"
             if ref["observed_status"] == "failed" or (
                 ref["observed_status"] == "passed"
@@ -310,7 +356,11 @@ def current_reviewer_records(
     folder: Path, checks: dict[str, Any]
 ) -> list[dict[str, Any]]:
     return [
-        {**_read_request(folder, ref), "review_id": folder.name}
+        {
+            **_read_request(folder, ref),
+            "review_id": folder.name,
+            "sha256": ref["sha256"],
+        }
         for ref in checks["requests"]
         if ref["request_id"] not in checks["superseded"]
     ]
@@ -442,6 +492,8 @@ def effective_review(
     response: dict[str, Any],
     live: dict[str, Any] | None,
     repeated: list[dict[str, Any]],
+    *,
+    red_assessment: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """An independent opinion cannot override its own executed public counterexample."""
     observations = [
@@ -454,6 +506,18 @@ def effective_review(
             (r["observed_status"], r)
             for r in live["requests"]
             if r["request_id"] not in live["superseded"]
+        )
+    if red_assessment is not None:
+        # A raw mismatch describes a measurement. Route it to the owner only
+        # after its exact oracle has been confirmed against the public contract.
+        observations = [(s, r) for s, r in observations if s != "failed"]
+        observations.extend(
+            ("unverified", ref) for ref in red_assessment["unclassified_requests"]
+        )
+        observations.extend(
+            ("failed" if row["kind"] == "product" else "unverified", row)
+            for row in red_assessment["items"].values()
+            if row["kind"] != "expectation_error"
         )
     failed = [ref for status, ref in observations if status == "failed"]
     unknown = [
@@ -472,6 +536,9 @@ def effective_review(
         if finding not in findings:
             findings.append(finding)
     unknown_findings = {ref.get("finding") for ref in unknown}
+    if red_assessment is not None and failed:
+        confirmed = {ref.get("finding") for ref in failed}
+        findings = [f for f in findings if f not in unknown_findings or f in confirmed]
     independent_findings = set(response["findings"]) - unknown_findings
     outcome = (
         "needs_work"
@@ -545,6 +612,11 @@ def review_selected_tests(
     )
     for plan, folder, source in sources:
         original = _read_request(folder, source["registered_request"])
+        source["registered_epoch"] = original.get("started_epoch")
+        if "review_id" in source and original.get("status") == "failed":
+            source["source_all_checks_failed"] = bool(original.get("checks")) and all(
+                c.get("passed") is False for c in original["checks"]
+            )
         if "review_id" in source:
             source["boundary"] = original["boundary"]
         if plan in superseded:

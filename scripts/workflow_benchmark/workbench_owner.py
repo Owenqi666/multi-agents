@@ -167,7 +167,10 @@ def _publish(
 
 
 def _review(bench, gid, identity, role, folder, test, support):
-    from multi_agent.core.whole_task_flow import selected_verification_passed
+    from multi_agent.core.whole_task_flow import (
+        reviewer_correction_pending,
+        selected_verification_passed,
+    )
 
     feedback = folder / "review-input.json"
     review_input = {**identity, "public_test": test, "specialist": support}
@@ -242,7 +245,14 @@ def _review(bench, gid, identity, role, folder, test, support):
             },
         )
     return (
-        {k: review[k] for k in ("candidate", "summary", "findings", "outcome")},
+        {
+            **{k: review[k] for k in ("candidate", "summary", "findings", "outcome")},
+            **(
+                {"next_actor": "reviewer"}
+                if reviewer_correction_pending(review)
+                else {}
+            ),
+        },
         status,
         path,
     )
@@ -382,6 +392,11 @@ def run_whole_task(bench, original):
         )
         return verdict == "signed", {
             **bound,
+            **(
+                {"next_actor": "reviewer"}
+                if review.get("next_actor") == "reviewer"
+                else {}
+            ),
             "public_test": test,
             "specialist": support,
             "independent_review": review,
