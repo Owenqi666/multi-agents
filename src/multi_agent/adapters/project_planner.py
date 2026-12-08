@@ -168,6 +168,8 @@ async def _run_project_turn[Document](
         "output_schema": output_schema,
     }
     if workspace is None:
+        if public_tests is not None:
+            options["reviewer_private_paths"] = public_tests.reviewer_private_paths
         adapter = RuntimeAdapter(request.provider, **options)
         permission = Permission.READ_ONLY
     else:

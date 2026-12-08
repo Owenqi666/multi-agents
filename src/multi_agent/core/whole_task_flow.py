@@ -58,6 +58,8 @@ def specialist_failure(
 
 
 def selected_verification_passed(review: View) -> bool:
+    if review.get("reviewer_public_tests", {}).get("status", "passed") != "passed":
+        return False
     selected = review.get("selected_public_tests") or {}
     # An unregistered proposal adds no required execution. The reviewer still judges its coverage.
     return (

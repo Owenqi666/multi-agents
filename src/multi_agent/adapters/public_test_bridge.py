@@ -33,9 +33,11 @@ CONSOLE_OUTPUT_BYTES = 24 * 1024
 TEST_INSTRUCTIONS = f"""To run the registered public test, choose a new ID such as check1. In one tool call create the file {REQUEST}check1 containing check1. Then read its own {RESPONSE}check1 for the exit code and output. Use a different ID for each test (up to 64 letters, digits, underscores or hyphens). The host runs the registered public test during this session, pauses the native process while testing and publishes the result before resuming. You may edit and test again. The host excludes these test interface files from the candidate."""
 
 
+SELECTION_FORMAT = """For existing pytest nodes use {"pytest":["path/to/test_module.py::TestClass::test_method"]} (or a test function, or an entire file). Original public test files are pinned to the goal baseline. A new test file belongs to the candidate. When selecting a candidate addition or modification within an existing test file, explicitly include "candidate_tests":["path/to/test_module.py"] to pin that version and identify its origin. Select concrete public behavior relevant to the task or reviewer; a collection error, skip or unrelated green suite leaves that behavior open.
+For public behaviors without suitable tests, submit {"python":"<fixture defining a zero-argument action>", "observations":[{"id":"case1","action":"exercise","file":"package/module.py","function":"Class.method","path":[],"select":"first","expected_json":"<JSON literal from the public contract>"}]}. The fixture may use imports, plain functions and fresh literal input data at module scope. Put runtime setup in the action, call the real public entry point, and let the host observe its result. Set file and Python function qualname to the actual candidate implementation. Use first, last, all or outcome; paths can project item:key, index:number, attr:public_name, view:len/text/type. An outcome expectation is {"returns":value} or {"raises":"ExceptionClass"} serialized as JSON text. For a mixed selection include pytest rows with select="pytest", a relative file, function name after ::, action="", path=[], expected_json='"passed"'. Use at most 80 observations. No custom commands or shell flags."""
+
 SELECTION_INSTRUCTIONS = f"""For task-specific checks, first read the public source and current review. Choose the smallest meaningful public behaviors and controls. First write a JSON object in {SELECTION}check1; after it is complete, create the usual {REQUEST}check1 marker. Read {RESPONSE}check1 before deciding on edits. Use fresh IDs for follow-up checks.
-For existing pytest nodes use {{"pytest":["path/to/test_module.py::TestClass::test_method"]}} (or a test function, or an entire file). Original public test files are pinned to the goal baseline. A new test file belongs to the candidate. When selecting a candidate addition or modification within an existing test file, explicitly include "candidate_tests":["path/to/test_module.py"] to pin that version and identify its origin. Select concrete public behavior relevant to the task or reviewer; a collection error, skip or unrelated green suite leaves that behavior open.
-For public behaviors without suitable tests, submit {{"python":"<fixture defining a zero-argument action>", "observations":[{{"id":"case1","action":"exercise","file":"package/module.py","function":"Class.method","path":[],"select":"first","expected_json":"<JSON literal from the public contract>"}}]}}. The fixture may use imports, plain functions and fresh literal input data at module scope. Put runtime setup in the action, call the real public entry point, and let the host observe its result. Set file and Python function qualname to the actual candidate implementation. Use first, last, all or outcome; paths can project item:key, index:number, attr:public_name, view:len/text/type. An outcome expectation is {{"returns":value}} or {{"raises":"ExceptionClass"}} serialized as JSON text. For a mixed selection include pytest rows with select="pytest", a relative file, function name after ::, action="", path=[], expected_json='"passed"'. Use at most 80 observations. No custom commands or shell flags. To replace an earlier unverified selection, include "replaces_unverified":{{"attempt":<owner_attempt integer>,"request_id":"<earlier ID>","reason":"<why the earlier observation could not verify this behavior and how the replacement addresses it>"}}. Keep concrete measured failures for repair. Review each check's actual value, per-node results, skips or errors. If verification alone is requested, keep the supplied candidate intact unless an actual behavior failure warrants repair."""
+{SELECTION_FORMAT} To replace an earlier unverified selection, include "replaces_unverified":{{"attempt":<owner_attempt integer>,"request_id":"<earlier ID>","reason":"<why the earlier observation could not verify this behavior and how the replacement addresses it>"}}. Keep concrete measured failures for repair. Review each check's actual value, per-node results, skips or errors. If verification alone is requested, keep the supplied candidate intact unless an actual behavior failure warrants repair."""
 
 
 def quoted(path: str | Path) -> str:
@@ -137,15 +139,19 @@ class TestBridge:
         archive: Path,
         deadline_epoch: float,
         measure: Callable[[str, float], Awaitable[dict[str, Any]]],
+        *,
+        reviewer_private_paths: tuple[Path, ...] = (),
     ):
         self.fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         self.root = root
+        self.reviewer_private_paths = reviewer_private_paths
         self.measure = measure
         self.selected_measure: (
             Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]] | None
         ) = None
         self.deadline_epoch = deadline_epoch
         self.archive = archive
+        self.before_receipt_publish: Callable[[Path, str], None] | None = None
         self.ids: set[str] = set()
         if self.interface_files():
             os.close(self.fd)
@@ -229,7 +235,13 @@ class TestBridge:
         name = ".workflow-result-" + uuid4().hex
         fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=self.fd)
         with os.fdopen(fd, "w") as f:
-            json.dump(value, f, ensure_ascii=False)
+            # The full runtime grants are sealed in the host archive for replay.
+            visible = (
+                {k: v for k, v in value.items() if k != "runtime"}
+                if self.reviewer_private_paths
+                else value
+            )
+            json.dump(visible, f, ensure_ascii=False)
         os.replace(
             name, RESPONSE + value["request_id"], src_dir_fd=self.fd, dst_dir_fd=self.fd
         )
@@ -299,9 +311,14 @@ class TestBridge:
                     self.archive.mkdir(parents=True, exist_ok=True)
                     path = self.archive / f"{len(self.ids):03d}.json"
                     temp = path.with_suffix(".tmp")
-                    temp.write_text(
+                    data = (
                         json.dumps(record, ensure_ascii=False, indent=2) + "\n"
-                    )
+                    ).encode()
+                    temp.write_bytes(data)
+                    if self.before_receipt_publish:
+                        self.before_receipt_publish(
+                            path, hashlib.sha256(data).hexdigest()
+                        )
                     temp.replace(path)
                     self.publish(record)
                 finally:

@@ -23,6 +23,7 @@ from .probe.process import Process, SpawnFailed
 from .probe.recording import Recorder, Redactor
 from .runtime_decode import RuntimeFailure
 
+REVIEW_REQUEST_DIR = "public-test-requests"
 PROFILE = "multi-agent-frozen-review"
 IMPLEMENTATION_PROFILE = "multi-agent-owned-implementation"
 VERSION = "codex-cli 0.169.0"
@@ -116,12 +117,19 @@ def _implementation_filesystem(cwd: Path, workspace: WorkspaceRecord) -> dict[st
 
 
 def policy_config(
-    cwd: Path, *, workspace: WorkspaceRecord | None = None
+    cwd: Path, *, workspace: WorkspaceRecord | None = None, reviewer_tests: bool = False
 ) -> dict[str, Any]:
     """Build the fixed review or owned-workspace policy; never infer permissions."""
     if workspace is None:
         profile = PROFILE
         filesystem = {":minimal": "read", str(cwd.resolve()): "read"}
+        if reviewer_tests:
+            requests = cwd.resolve() / REVIEW_REQUEST_DIR
+            if requests.resolve(strict=True) != requests or not requests.is_dir():
+                raise ValueError(
+                    "expected a host-created independent review request directory"
+                )
+            filesystem[str(requests)] = "write"
     else:
         profile = IMPLEMENTATION_PROFILE
         filesystem = _implementation_filesystem(cwd, workspace)
@@ -311,6 +319,7 @@ class CodexIsolation:
         *,
         log_dir: Path,
         workspace: WorkspaceRecord | None = None,
+        reviewer_private_paths: tuple[Path, ...] = (),
         ownership: OwnershipLedger | None = None,
     ) -> "CodexIsolation":
         config = None
@@ -337,7 +346,12 @@ class CodexIsolation:
         # Resolve the policy before allocating private files. From the first
         # returned root onward, even publication/resolve/construction failures
         # remain under this factory's cleanup ownership.
-        config = policy_config(cwd) if config is None else config
+        if config is None:
+            config = (
+                policy_config(cwd, reviewer_tests=True)
+                if reviewer_private_paths
+                else policy_config(cwd)
+            )
         owned_environment = dict(environment)
         acquisition = ownership.acquire("isolation") if ownership is not None else None
         root: Path | None = None
@@ -349,6 +363,12 @@ class CodexIsolation:
                 acquisition.publish(instance)
             root = root.resolve()
             instance.root = root
+            if reviewer_private_paths:
+                # macOS grants some shared temporary paths by default. Keep the source
+                # checkout, host receipts and isolated provider files explicitly private.
+                fs = config["permissions"][config["default_permissions"]]["filesystem"]
+                for private in (*reviewer_private_paths, root):
+                    fs[str(private.resolve())] = "deny"
             root.chmod(0o700)
             if not cwd.is_dir() or any(
                 _overlaps(left, right)

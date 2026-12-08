@@ -459,19 +459,17 @@ def run_work(
     }
 
 
-def enable_selected_tests(
-    bridge: TestBridge,
+def selection_runtime_for_project(
     args: argparse.Namespace,
     lease: ExecutorLease,
-    workspace: WorkspaceRecord,
-    rules: FrozenProjectRules | None,
-    commands: list[list[str]],
     database: Path,
-) -> None:
-    """Use the same owner's bridge interval and frozen runtime for a structured selection."""
-    from .owner_selected_tests import run_selected_tests, selected_runtime
+    owner_root: Path,
+    commands: list[list[str]],
+    policy: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Use the same registered runtime and read grants for owners and independent reviewers."""
+    from .owner_selected_tests import selected_runtime
 
-    policy = getattr(args, "_public_tests", {}) or {}
     runtime = selected_runtime(
         commands,
         policy.get("runtime_read_paths", getattr(args, "runtime_read_path", ())),
@@ -493,7 +491,7 @@ def enable_selected_tests(
         runtime["forbidden_runtime_paths"] = [
             str(lease.source),
             str(database),
-            str(bridge.archive.parent.parent),
+            str(owner_root),
             *(
                 str(Path.home() / n)
                 for n in (".codex", ".claude", ".ssh", ".aws", ".config")
@@ -513,7 +511,26 @@ def enable_selected_tests(
             )
             for path in paths
         ):
-            return
+            return None
+    return runtime
+
+
+def enable_selected_tests(
+    bridge: TestBridge,
+    args: argparse.Namespace,
+    lease: ExecutorLease,
+    workspace: WorkspaceRecord,
+    rules: FrozenProjectRules | None,
+    commands: list[list[str]],
+    database: Path,
+) -> None:
+    """Use the same owner's bridge interval and frozen runtime for a structured selection."""
+    from .owner_selected_tests import run_selected_tests
+
+    policy = getattr(args, "_public_tests", {}) or {}
+    runtime = selection_runtime_for_project(
+        args, lease, database, bridge.archive.parent.parent, commands, policy
+    )
     if runtime is None:
         return
 

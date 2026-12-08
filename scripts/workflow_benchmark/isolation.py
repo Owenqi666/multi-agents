@@ -299,8 +299,8 @@ def install_codex_policy(paths, forbidden):
 
     original = codex_isolation.policy_config
 
-    def build(cwd, *, workspace=None):
-        config = original(cwd, workspace=workspace)
+    def build(cwd, *, workspace=None, reviewer_tests=False):
+        config = original(cwd, workspace=workspace, reviewer_tests=reviewer_tests)
         if workspace is not None:
             files = config["permissions"][config["default_permissions"]]["filesystem"]
             for name in paths:

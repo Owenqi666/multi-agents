@@ -124,7 +124,7 @@ def grade_fields(root, row, folder, instance):
     return official, export, attempts, errors
 
 
-def _public_requests(archive, kind):
+def _public_requests(archive, kind, selected_kind="owner_selected_public_request"):
     if archive.is_symlink():
         return
     for path in sorted(archive.glob("[0-9]*.json")):
@@ -140,7 +140,7 @@ def _public_requests(archive, kind):
             if code is not None and result.get("status") != "unverified"
             else None,
             "seconds": result["finished_epoch"] - result["started_epoch"],
-            "kind": "owner_selected_public_request"
+            "kind": selected_kind
             if result.get("kind") == "selected_public_tests"
             else kind,
         }
@@ -162,7 +162,15 @@ def tests_and_rework(folder, delivery, arm, finished):
                         logs.parent / "public-tests", "owner_public_request"
                     )
                 )
-            elif (path := logs.parent / "selected-public-tests.json").is_file():
+                continue
+            tests.extend(
+                _public_requests(
+                    logs.parent / "public-tests",
+                    "reviewer_public_request",
+                    "reviewer_selected_public_request",
+                )
+            )
+            if (path := logs.parent / "selected-public-tests.json").is_file():
                 selected = read(path)
                 for run in selected["runs"]:
                     result = run["result"]
@@ -171,6 +179,8 @@ def tests_and_rework(folder, delivery, arm, finished):
                         and result["tree"] == selected["tree"],
                         "selected verification does not bind its delivery",
                     )
+                    if run.get("reused_receipt"):
+                        continue  # The original reviewer request counts this physical execution.
                     tests.append(
                         {
                             "kind": "whole_task_selected_public",

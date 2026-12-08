@@ -138,6 +138,31 @@ def owner(arm, number, sha):
     return {"owner_id": "real-owner", "owner_receipt": source, "candidate": sha}
 
 
+def test_benchmark_preserves_review_mailbox_and_runtime_denials(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(PROJECT / "scripts/workflow_benchmark"))
+    from isolation import install_codex_policy
+
+    from multi_agent.adapters import codex_isolation, test_isolation
+
+    # install_codex_policy is normally installed inside the isolated CLI subprocess.
+    monkeypatch.setattr(codex_isolation, "policy_config", codex_isolation.policy_config)
+    monkeypatch.setattr(
+        test_isolation, "test_policy_config", test_isolation.test_policy_config
+    )
+    snapshot = tmp_path / "review"
+    mailbox = snapshot / codex_isolation.REVIEW_REQUEST_DIR
+    mailbox.mkdir(parents=True)
+    forbidden = str(tmp_path / "private")
+    install_codex_policy([], [forbidden])
+    profile = codex_isolation.policy_config(snapshot, reviewer_tests=True)
+    files = profile["permissions"][profile["default_permissions"]]["filesystem"]
+    assert files[str(snapshot)] == "read"
+    assert files[forbidden] == "deny"
+    assert [root for root, access in files.items() if access == "write"] == [
+        str(mailbox)
+    ]
+
+
 def test_report_counts_implementation_and_post_delivery_tests_separately(
     tmp_path, monkeypatch
 ):
@@ -168,13 +193,24 @@ def test_report_counts_implementation_and_post_delivery_tests_separately(
             "finished_epoch": 16,
         },
     )
+    save(
+        goal / "review-1/public-tests/001.json",
+        {
+            "kind": "selected_public_tests",
+            "status": "unverified",
+            "exit_code": 2,
+            "started_epoch": 8,
+            "finished_epoch": 10,
+        },
+    )
     tests, _ = tests_and_rework(tmp_path, {}, "W", True)
     assert sorted((row["kind"], row["pass"], row["seconds"]) for row in tests) == [
         ("owner_public_request", False, 3),
         ("owner_public_request", True, 3),
+        ("reviewer_selected_public_request", None, 2),
         ("whole_task_public", True, 4),
     ]
-    assert len({row["receipt"] for row in tests}) == 3
+    assert len({row["receipt"] for row in tests}) == 4
 
 
 def test_pending_owner_candidate_is_exported_after_hard_stop(arm, monkeypatch):
@@ -350,6 +386,29 @@ def test_reassessment_publishes_separately_for_the_same_owner_attempt(arm):
         arm.delivery.publish_whole_task(
             arm.job, **params, review="signed", review_receipt=path
         )
+    # A model approval is still preserved when its executed boundary fails.
+    # Citing that approval alone cannot publish a signature for the candidate.
+    refused = {
+        "outcome": "needs_work",
+        "summary": "Boundary failed.",
+        "findings": ["Limit exceeded."],
+    }
+    arm.cohort.save(assessed, {"result": decision, "transition": {"entry": refused}})
+    proof["receipt_sha256"] = arm.cohort.digest(assessed.read_bytes())
+    arm.cohort.save(output, {**reviewed, "review": proof})
+    metadata = arm.cohort.read(path)
+    arm.cohort.save(path, {**metadata, "product_review": proof})
+    with pytest.raises(ValueError, match="does not bind this owner attempt"):
+        arm.delivery.publish_whole_task(
+            arm.job, **params, review="signed", review_receipt=path
+        )
+    proof.update(**refused, reviewer_response=decision)
+    arm.cohort.save(output, {**reviewed, "review": proof, "status": "needs_work"})
+    arm.cohort.save(path, {**metadata, "product_review": proof, "status": "rejected"})
+    rejected = arm.delivery.publish_whole_task(
+        arm.job, **params, review="rejected", review_receipt=path
+    )
+    assert arm.cohort.read(rejected)["review"] == "rejected"
 
 
 def test_legacy_stage_uses_its_original_terminal_delivery(arm):

@@ -8,6 +8,8 @@ You can plan a multi-stage project, start with a single task, or review existing
 
 ## Whole-task workflow release
 
+**This branch is the independent-review preview.** Reviewers can inspect the exact public test inputs and assertions, request another check on the frozen candidate, and return a confirmed failure to the same owner. Use this branch to evaluate those review decisions. The release tag below selects the reference workflow.
+
 The public baseline is tagged `workflow-v1.0.0-rc.1-public.1`. To use that exact version, run `git switch --detach workflow-v1.0.0-rc.1-public.1` after cloning. The tag versions the workflow independently of the Python package.
 
 From a confirmed goal, choose **Open whole-task workspace**, select an owner and an independent reviewer, then choose **Run whole-task workflow**. The owner delivers a Git commit. The host runs public checks against that commit, and review findings go back to the same owner. The workspace shows the patch, test results and review decision. For staged projects, the workbench can choose the implementation handoff format automatically or use your v1/v2 override. [Whole-task UI and CLI](docs/workbench.md#run-a-whole-task-with-an-owner) · [Handoff selection](docs/workbench.md#choose-the-first-implementation-handoff)

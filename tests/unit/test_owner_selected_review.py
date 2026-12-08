@@ -84,6 +84,30 @@ def test_same_sha_supplement_then_repair_repeats_the_registered_check(
                 {},
             )
 
+        if folder.name == "review-1":
+            assert "revision_review" not in ctx
+        else:
+            revision = ctx["revision_review"]
+            assert revision["findings"] == ["Verify the public value"]
+            receipt = (
+                folder.parent / revision["review_id"] / "receipt.json"
+            ).read_bytes()
+            assert revision["receipt_sha256"] == hashlib.sha256(receipt).hexdigest()
+            assert "previous_selected_test_results" not in ctx
+            if folder.name == "review-2":
+                assert revision["review_id"] == "review-1"
+                assert revision["candidate"] == sha
+                assert "diff" not in revision
+            else:
+                assert revision["review_id"] == "review-2"
+                assert revision["candidate"] != sha
+                delta = revision["diff"]
+                patch = (cwd / delta["file"]).read_bytes()
+                assert patch == (folder / delta["file"]).read_bytes()
+                assert hashlib.sha256(patch).hexdigest() == delta["sha256"]
+                assert b"-value = 1\n+value = 17\n" in patch
+                if folder.name == "review-3":
+                    return None, {"detail": "Reviewer transport interrupted"}, {}
         outcome = "unverified"
         if folder.name != "review-1":
             info = ctx["selected_public_tests"]
@@ -120,9 +144,17 @@ def test_same_sha_supplement_then_repair_repeats_the_registered_check(
             project, capsys, gid, "run", "--implementation", "codex", "owner", "high"
         )
 
-    def review():
+    def review(status=0):
         return owners.sh(
-            project, capsys, gid, "review", "--seat", "codex", "independent", "high"
+            project,
+            capsys,
+            gid,
+            "review",
+            "--seat",
+            "codex",
+            "independent",
+            "high",
+            status=status,
         )
 
     first = run()
@@ -138,10 +170,21 @@ def test_same_sha_supplement_then_repair_repeats_the_registered_check(
     )  # same candidate and registered evidence reuses the actual review
     repaired = run()
     assert repaired["candidate"] != sha
-    assert review()["status"] == "approved"
+    assert review(status=1)["status"] == "failed"
+    final = review()
+    assert final["status"] == "approved"
+    assert review() == final
     assert [r["candidate"] for r in receipts] == [sha, repaired["candidate"]]
     assert [r["runs"][0]["owner_attempt"] for r in receipts] == [2, 2]
-    assert calls == ["run-1", "review-1", "run-2", "review-2", "run-3", "review-3"]
+    assert calls == [
+        "run-1",
+        "review-1",
+        "run-2",
+        "review-2",
+        "run-3",
+        "review-3",
+        "review-4",
+    ]
 
 
 @pytest.mark.parametrize(

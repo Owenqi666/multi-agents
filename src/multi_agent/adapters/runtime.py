@@ -389,6 +389,7 @@ class RuntimeAdapter(Adapter):
         output_schema: dict[str, Any] | None = None,
         claude_planning_draft: bool = False,
         codex_planning_review: bool = False,
+        reviewer_private_paths: tuple[Path, ...] = (),
     ) -> None:
         if provider not in ("codex", "claude"):
             raise ValueError("provider must be codex or claude")
@@ -418,6 +419,7 @@ class RuntimeAdapter(Adapter):
         self.log_dir = log_dir.resolve()
         self._claude_planning_draft = claude_planning_draft
         self._codex_planning_review = codex_planning_review
+        self._reviewer_private_paths = reviewer_private_paths
         self.output_schema = (
             json.loads(json.dumps(output_schema, allow_nan=False))
             if output_schema is not None
@@ -857,6 +859,7 @@ class RuntimeAdapter(Adapter):
             recorder,
             self._environment(),
             log_dir=self.log_dir,
+            reviewer_private_paths=self._reviewer_private_paths,
             ownership=self._ownership,
         )
 

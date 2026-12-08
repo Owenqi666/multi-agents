@@ -357,10 +357,50 @@ def test_old_delivery_survives_partial_checkpoint_and_plan_reuses_goal(
         and revised["owner_id"] == original["owner_id"]
     )
     assert projects._git(repo, "rev-parse", revised["candidate"] + "^") == tip
+    reassessed = sh(
+        project, capsys, plan, "review", "--seat", "codex", "reviewer", "high"
+    )
+    inputs = json.loads(Path(reassessed["review"]["receipt"]).read_bytes())["inputs"]
+    assert inputs["revision_review"]["candidate"] == full
+    assert inputs["revision_review"]["findings"] == ["Wire next()"]
+    assert inputs["public_verification"] is None
     assert (
         projects._git(repo, "rev-parse", "HEAD") == baseline
         and not (repo / "answer.py").exists()
     )
+
+
+def test_revision_ignores_unbound_and_unrelated_reviews(project, tmp_path):
+    repo, baseline, *_ = project
+    other = projects._git(
+        repo,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=t@example.org",
+        "commit-tree",
+        "HEAD^{tree}",
+        "-m",
+        "separate history",
+    )
+    review = {
+        "review_id": "review-1",
+        "outcome": "unverified",
+        "summary": "Old review",
+        "findings": ["Check another input."],
+        "candidate": other,
+    }
+    for request in (
+        {},
+        {"owner_review": "review-absent"},
+        {"owner_review": "review-1"},
+    ):
+        delivery = {"request": request, "candidate": baseline}
+        assert (
+            project_owner._revision_review(repo, delivery, [review], tmp_path, tmp_path)
+            is None
+        )
+    assert not (tmp_path / "revision.patch").exists()
 
 
 def test_interrupted_attempt_reenters_on_clean_workspace(project, capsys, monkeypatch):

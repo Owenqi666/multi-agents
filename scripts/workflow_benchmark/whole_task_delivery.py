@@ -150,6 +150,14 @@ def publish_whole_task(
                     / supplied.parent.name
                     / "receipt.json"
                 )
+                sealed_review = read(origin)
+                sealed_outcome = sealed_review.get("transition", {}).get(
+                    "entry", sealed_review.get("result") or {}
+                )
+                effective = {
+                    key: assessment.get(key)
+                    for key in ("outcome", "summary", "findings")
+                }
                 if (
                     checked.get("goal_id") != record["goal_id"]
                     or checked.get("owner_id") != owner_id
@@ -162,11 +170,12 @@ def publish_whole_task(
                     or assessment.get("review_id") != supplied.parent.name
                     or Path(assessment.get("receipt", "")).resolve() != origin
                     or digest(origin.read_bytes()) != assessment.get("receipt_sha256")
-                    or read(origin).get("result")
-                    != {
-                        key: assessment.get(key)
-                        for key in ("outcome", "summary", "findings")
-                    }
+                    or sealed_review.get("result")
+                    != assessment.get("reviewer_response", effective)
+                    or any(
+                        sealed_outcome.get(key) != value
+                        for key, value in effective.items()
+                    )
                     or (value == "signed" and assessment.get("outcome") != "approved")
                 ):
                     raise ValueError(

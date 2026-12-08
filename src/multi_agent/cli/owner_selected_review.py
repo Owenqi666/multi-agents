@@ -11,6 +11,8 @@ from typing import Any, cast
 from multi_agent.core.integration import IntegrationCandidate
 from multi_agent.core.planning import planning_json
 
+from .snapshot import MAX_FILE_BYTES, _git, _path
+
 
 def selected_requests(folder: Path) -> list[dict[str, Any]]:
     """Only the host writes these receipts. Legacy fixed-command requests have no selection."""
@@ -27,6 +29,7 @@ def selected_requests(folder: Path) -> list[dict[str, Any]]:
             "file": path.name,
             "sha256": hashlib.sha256(raw).hexdigest(),
             "request_id": row["request_id"],
+            **{k: row[k] for k in ("finding_review_id", "finding") if k in row},
         }
         if row.get("kind") == "rejected_public_selection":
             rejection = planning_json([row.get("selection"), row.get("output")])
@@ -43,6 +46,20 @@ def selected_requests(folder: Path) -> list[dict[str, Any]]:
         plan = dict(row["selection"])
         replaces = plan.pop("replaces_unverified", None)
         key = hashlib.sha256(planning_json([plan, row["runtime"]]).encode()).hexdigest()
+        if "finding_review_id" in reference:
+            test_sources = {
+                file: src["file_sha256"] for file, src in row["test_sources"].items()
+            }
+            identity = [
+                key,
+                reference["finding_review_id"],
+                reference["finding"],
+                test_sources,
+            ]
+            key = (
+                "reviewer:"
+                + hashlib.sha256(planning_json(identity).encode()).hexdigest()
+            )
         refs.append(
             {
                 **reference,
@@ -126,13 +143,294 @@ def _plan_history(
     return first, superseded, decisions
 
 
-def _read_request(root: Path, attempt: int, ref: dict[str, Any]) -> dict[str, Any]:
-    raw = (root / f"run-{attempt}" / "public-tests" / ref["file"]).read_bytes()
+def _read_request(folder: Path, ref: dict[str, Any]) -> dict[str, Any]:
+    raw = (folder / "public-tests" / ref["file"]).read_bytes()
     if hashlib.sha256(raw).hexdigest() != ref["sha256"]:
         raise ValueError(
             "owner selected public test receipt differs from its registration"
         )
     return cast(dict[str, Any], json.loads(raw))
+
+
+def reviewer_counterexamples(
+    reviews: list[dict[str, Any]],
+) -> dict[str, tuple[str, dict[str, Any]]]:
+    """Keep the first frozen input for each reviewer-observed failure."""
+    retained: dict[str, tuple[str, dict[str, Any]]] = {}
+    for review in reviews:
+        for ref in review.get("reviewer_public_tests", {}).get("requests", []):
+            if ref["observed_status"] == "failed":
+                retained.setdefault(ref["plan"], (f"review-{review['attempt']}", ref))
+    return retained
+
+
+def expose_test_assertions(
+    repo: Path, measured: dict[str, Any], cwd: Path, folder: Path
+) -> None:
+    """Link executed pytest nodes to their exact read-only test source, including an older test revision."""
+    from .owner_selected_tests import _test_blob
+
+    indexed: dict[tuple[str, str], str] = {}
+    for run in measured["runs"]:
+        result = run["result"]
+        for check in result.get("checks", ()):
+            observation = check.get("observation") or {}
+            node = observation.get("public_test")
+            if not node or not any(
+                phase.get("call") in ("passed", "failed")
+                for phase in observation.get("phase_results", ())
+            ):
+                continue
+            file = _path(node.partition("::")[0])
+            source = result.get("test_sources", {}).get(file)
+            digest = observation.get("file_sha256")
+            if not source or not digest or source.get("file_sha256") != digest:
+                continue
+            key = (file, digest)
+            if key not in indexed:
+                for side in ("candidate", "baseline"):
+                    relative = Path("source", side, file)
+                    existing = cwd / relative
+                    if (
+                        existing.is_file()
+                        and hashlib.sha256(existing.read_bytes()).hexdigest() == digest
+                    ):
+                        indexed[key] = relative.as_posix()
+                        break
+                else:
+                    commit = source.get("source_commit")
+                    if not commit:
+                        continue
+                    try:
+                        data = _test_blob(repo, commit, file)
+                        if (
+                            data is None
+                            or len(data) > MAX_FILE_BYTES
+                            or b"\0" in data
+                            or hashlib.sha256(data).hexdigest() != digest
+                        ):
+                            continue
+                        data.decode("utf-8")
+                    except (ValueError, UnicodeError):
+                        continue
+                    relative = Path("selected-test-sources", digest + ".py")
+                    for destination in (folder, cwd):
+                        target = destination / relative
+                        target.parent.mkdir(exist_ok=True)
+                        if not target.exists():
+                            target.write_bytes(data)
+                            target.chmod(0o444)
+                    indexed[key] = relative.as_posix()
+            source["review_file"] = indexed[key]
+
+
+def reviewer_selections(
+    folder: Path, candidate: str, tree: str, attempt: int
+) -> dict[str, Any] | None:
+    refs = selected_requests(folder)
+    if not refs:
+        return None
+    active: dict[str, dict[str, Any]] = {}
+    superseded = []
+    for ref in refs:
+        record = _read_request(folder, ref)
+        if ref["observed_status"] != "not_registered" and (
+            record["candidate"] != candidate or record["tree"] != tree
+        ):
+            raise ValueError(
+                "reviewer public observation belongs to a different candidate"
+            )
+        if change := ref.get("replaces_unverified"):
+            old = active.get(change["request_id"])
+            if (
+                change["attempt"] == attempt
+                and old
+                and old["observed_status"] in ("unverified", "not_registered")
+                and old.get("finding")
+                and old["finding"] == ref.get("finding")
+                and old.get("finding_review_id") == ref.get("finding_review_id")
+            ):
+                del active[old["request_id"]]
+                superseded.append(old["request_id"])
+        active[ref["request_id"]] = ref
+    statuses = {r["observed_status"] for r in active.values()}
+    return {
+        "candidate": candidate,
+        "tree": tree,
+        "requests": refs,
+        "superseded": superseded,
+        "status": "failed"
+        if "failed" in statuses
+        else "passed"
+        if statuses == {"passed"}
+        else "unverified",
+    }
+
+
+def reviewer_feedback(folder: Path, checks: dict[str, Any]) -> list[dict[str, Any]]:
+    """Give the owner the public input, expected/observed values and host provenance."""
+    result: list[dict[str, Any]] = []
+    for ref in checks["requests"]:
+        if (
+            ref["request_id"] in checks["superseded"]
+            or ref["observed_status"] == "passed"
+        ):
+            continue
+        raw = _read_request(folder, ref)
+        result.append(
+            {
+                "registered_request": ref,
+                **{
+                    k: raw[k]
+                    for k in (
+                        "selection",
+                        "boundary",
+                        "candidate",
+                        "tree",
+                        "exit_code",
+                        "output",
+                    )
+                    if k in raw
+                },
+                "checks": [
+                    row
+                    for row in raw.get("checks", ())
+                    if row.get("passed") is not True
+                ],
+            }
+        )
+    return result
+
+
+def recover_reviewer_selections(root: Path, repo: Path, view: dict[str, Any]) -> None:
+    """Recover host publications before a new owner or reviewer can advance this goal."""
+    reviews = view["reviews"]
+    if not reviews:
+        return
+    review = reviews[-1]
+    pending = review["status"] == "running"
+    if not pending and (
+        review["status"] != "failed" or review.get("reviewer_public_tests")
+    ):
+        return
+    folder = root / f"review-{review['attempt']}"
+    archive = folder / "public-tests"
+    bound = review.get("reviewer_receipt_hashes", {})
+    if archive.resolve() != archive or any(
+        path.name not in bound for path in archive.glob("*.json")
+    ):
+        raise ValueError("interrupted review contains an unbound public receipt")
+    if not bound:
+        return
+
+    for name, digest in bound.items():
+        path = archive / name
+        if (
+            path.parent != archive
+            or not path.stem.isdecimal()
+            or path.suffix != ".json"
+        ):
+            raise ValueError("invalid interrupted review public receipt path")
+        # The reservation can reach disk immediately before the final rename.
+        raw = path if path.exists() or path.is_symlink() else path.with_suffix(".tmp")
+        if (
+            raw.is_symlink()
+            or not raw.is_file()
+            or raw.stat().st_nlink != 1
+            or hashlib.sha256(raw.read_bytes()).hexdigest() != digest
+        ):
+            raise ValueError(
+                "interrupted review public receipt differs from its reservation"
+            )
+        if raw != path:
+            raw.replace(path)
+
+    candidate = review["start_candidate"]
+    tree = _git(repo, "rev-parse", candidate + "^{tree}").decode().strip()
+    checks = reviewer_selections(folder, candidate, tree, review["attempt"])
+    if not checks or len(checks["requests"]) != len(bound):
+        raise ValueError("missing registered public selection in interrupted review")
+    delivery = next(
+        (
+            a
+            for a in reversed(view["attempts"])
+            if a["status"] == "delivered" and a["candidate"] == candidate
+        ),
+        None,
+    )
+    finding_id = delivery["request"].get("owner_review") if delivery else None
+    finding_source = next(
+        (r for r in reviews if finding_id and r.get("review_id") == finding_id),
+        None,
+    )
+    for ref in checks["requests"]:
+        if ref["observed_status"] == "not_registered" and not ref.get("finding"):
+            continue
+        if (
+            ref["observed_status"] != "not_registered"
+            and _read_request(folder, ref)["baseline"] != view["baseline"]
+        ):
+            raise ValueError(
+                "interrupted review observation belongs to a different baseline"
+            )
+        if (
+            not finding_source
+            or ref.get("finding_review_id") != finding_source["review_id"]
+            or ref.get("finding") not in finding_source["findings"]
+        ):
+            raise ValueError(
+                "interrupted review observation belongs to a different finding"
+            )
+    review["reviewer_public_tests"] = checks
+    if pending:
+        review.update(
+            status="interrupted",
+            summary="Recovered the host public observations from the interrupted review.",
+        )
+
+
+def effective_review(
+    response: dict[str, Any],
+    live: dict[str, Any] | None,
+    repeated: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """An independent opinion cannot override its own executed public counterexample."""
+    observations = [
+        (r["result"]["status"], r["registered_request"])
+        for r in repeated
+        if "review_id" in r
+    ]
+    if live:
+        observations.extend(
+            (r["observed_status"], r)
+            for r in live["requests"]
+            if r["request_id"] not in live["superseded"]
+        )
+    failed = [ref for status, ref in observations if status == "failed"]
+    unknown = [
+        ref
+        for status, ref in observations
+        if status in ("unverified", "not_registered")
+    ]
+    if not failed and (not unknown or response["outcome"] != "approved"):
+        return response
+    findings = list(response["findings"])
+    for ref in failed or unknown:
+        finding = (
+            ref.get("finding")
+            or f"Public selection {ref['request_id']} remains unverified."
+        )
+        if finding not in findings:
+            findings.append(finding)
+    outcome = "needs_work" if failed else "unverified"
+    if response["outcome"] == outcome and response["findings"] == findings:
+        return response
+    summary = (
+        "A reviewer-selected public check failed on this candidate."
+        if failed
+        else "A reviewer-selected public check lacks a verified result on this candidate."
+    )
+    return {"outcome": outcome, "summary": summary, "findings": findings}
 
 
 def review_selected_tests(
@@ -155,7 +453,7 @@ def review_selected_tests(
         for ref in turn.get("selected_requests", ()):
             if ref.get("kind") != "rejected_public_selection":
                 continue
-            original = _read_request(root, turn["attempt"], ref)
+            original = _read_request(root / f"run-{turn['attempt']}", ref)
             rejected.append(
                 {
                     "owner_attempt": turn["attempt"],
@@ -178,9 +476,22 @@ def review_selected_tests(
                     },
                 }
             )
-    for plan, (attempt, ref) in plans.items():
-        original = _read_request(root, attempt, ref)
-        source = {"owner_attempt": attempt, "registered_request": ref}
+    sources: list[tuple[str, Path, dict[str, Any]]] = [
+        (
+            plan,
+            root / f"run-{attempt}",
+            {"owner_attempt": attempt, "registered_request": ref},
+        )
+        for plan, (attempt, ref) in plans.items()
+    ]
+    sources.extend(
+        (plan, root / review_id, {"review_id": review_id, "registered_request": ref})
+        for plan, (review_id, ref) in reviewer_counterexamples(reviews).items()
+    )
+    for plan, folder, source in sources:
+        original = _read_request(folder, source["registered_request"])
+        if "review_id" in source:
+            source["boundary"] = original["boundary"]
         if plan in superseded:
             historical.append(
                 {
@@ -193,6 +504,16 @@ def review_selected_tests(
             continue
         left = deadline - time.monotonic()
         started = time.time()
+        if "review_id" in source and original["candidate"] == candidate.commit:
+            # This exact published candidate already has a sealed physical execution.
+            runs.append(
+                {
+                    **source,
+                    "reused_receipt": True,
+                    "result": {k: v for k, v in original.items() if k != "runtime"},
+                }
+            )
+            continue
         if left > 0:
             checked = run_selected_tests(
                 repo=repo,
