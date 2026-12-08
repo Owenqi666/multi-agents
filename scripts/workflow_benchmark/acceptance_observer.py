@@ -90,6 +90,8 @@ def pytest_measure(
     collected = {node: [] for node in ids}
     deselected = {node: [] for node in ids}
     collection_errors = []
+    parameters = {}
+    assertions = {}
 
     def selected_scopes(nodeid):
         file, _, name = nodeid.partition("::")
@@ -105,6 +107,18 @@ def pytest_measure(
 
         def pytest_collection_finish(self, session):
             for item in session.items:
+                if owner_options is not None and hasattr(item, "callspec"):
+                    values = item.callspec.params
+                    if all(
+                        type(v) in (str, bool, int, float, type(None))
+                        for v in values.values()
+                    ):
+                        try:
+                            encoded = json.dumps(values, allow_nan=False)
+                            if len(encoded) <= 1024:
+                                parameters[item.nodeid] = json.loads(encoded)
+                        except ValueError:
+                            pass
                 for node in selected_scopes(item.nodeid):
                     collected[node].append(item.nodeid)
 
@@ -121,6 +135,45 @@ def pytest_measure(
         def pytest_internalerror(self, excrepr, excinfo):
             if len(collection_errors) < 3:
                 collection_errors.append(excinfo.exconly()[-2000:])
+
+        def pytest_assertion_pass(self, item, lineno, orig, expl):
+            if owner_options is None:
+                return
+            # Attribute assertions only to the parametrized test body itself. A
+            # helper assertion can have the same line number in a different file.
+            from _pytest.assertion import rewrite
+
+            dispatch = getattr(
+                getattr(rewrite, "_call_assertion_pass", None), "__code__", None
+            )
+            frame = sys._getframe(1)
+            while frame and frame.f_code is not dispatch:
+                frame = frame.f_back
+            caller = frame.f_back if frame else None
+            if not caller or caller.f_code is not getattr(
+                getattr(item, "obj", None), "__code__", None
+            ):
+                return
+            seen = assertions.setdefault(item.nodeid, [])
+            if len(seen) < 8 and len(orig) <= 300:
+                seen.append({"line": lineno, "assertion": orig, "observed": expl[:300]})
+
+        def pytest_runtest_makereport(self, item, call):
+            if owner_options is None or call.when != "call" or not call.excinfo:
+                return
+            failure = call.excinfo
+            if failure.errisinstance(AssertionError):
+                last = failure.traceback[-1]
+                if last.frame.raw.f_code is getattr(
+                    getattr(item, "obj", None), "__code__", None
+                ):
+                    assertions.setdefault(item.nodeid, []).append(
+                        {
+                            "line": last.lineno + 1,
+                            "failed": True,
+                            "observed": failure.exconly()[:300],
+                        }
+                    )
 
         def pytest_runtest_logreport(self, report):
             if owner_options is not None and (report.failed or report.skipped):
@@ -149,6 +202,7 @@ def pytest_measure(
             options += ["-o", "addopts="]
         if owner_options is not None:
             options.extend(owner_options)
+            options += ["-o", "enable_assertion_pass_hook=true"]
         targets = [
             node
             for node in ids
@@ -221,6 +275,16 @@ def pytest_measure(
                         {
                             "nodeid": case,
                             **outcome,
+                            **(
+                                {"inputs": parameters[case]}
+                                if case in parameters
+                                else {}
+                            ),
+                            **(
+                                {"assertions": assertions[case]}
+                                if case in assertions
+                                else {}
+                            ),
                             **({"detail": details[case]} if case in details else {}),
                         }
                         for case, outcome in phases.get(node, {}).items()
@@ -258,6 +322,7 @@ def measure(
     clear_project_wide_pytest_addopts=False,
     *,
     owner_options=None,
+    fixture_inputs=None,
 ):
     import dis
     from traceback import walk_tb
@@ -279,6 +344,7 @@ def measure(
         matches_seen = dict.fromkeys(observed, 0)
         errors = {}
         pending_unwinds = {}
+        candidate_calls = {}
         sites = {}
         for r in rows:
             sites.setdefault((str(source / r["file"]), r["function"]), []).append(r)
@@ -293,6 +359,7 @@ def measure(
             observed=observed,
             errors=errors,
             pending_unwinds=pending_unwinds,
+            candidate_calls=candidate_calls,
         ):
             matches = sites.get((frame.f_code.co_filename, frame.f_code.co_qualname))
             if event != "call" or not matches:
@@ -303,6 +370,27 @@ def measure(
             initial_errors = {}
             # Hold the original objects even if the candidate reassigns an argument.
             call_args = dict(frame.f_locals)
+            if fixture_inputs:
+                # Only sample the exact site already selected by the observer.
+                # Never inspect objects through repr, properties or user encoders.
+                code = frame.f_code
+                argument_names = code.co_varnames[
+                    : code.co_argcount + code.co_kwonlyargcount
+                ]
+                scalar_args = {}
+                for name in argument_names:
+                    v = call_args[name]
+                    if (
+                        type(v) is str
+                        and len(v) <= 512
+                        or type(v) in (bool, type(None))
+                        or type(v) is int
+                        and v.bit_length() <= 256
+                        or type(v) is float
+                        and float("-inf") < v < float("inf")
+                    ):
+                        scalar_args[name] = v
+                executed_lines = set()
 
             def value_of(r, returned):
                 path = r["path"]
@@ -327,6 +415,8 @@ def measure(
 
             def capture(frame, event, value):
                 nonlocal raised, raise_offset
+                if event == "line" and fixture_inputs and len(executed_lines) <= 128:
+                    executed_lines.add(frame.f_lineno)
                 if event == "exception":
                     raised = value[1]
                     raise_offset = frame.f_lasti
@@ -346,6 +436,20 @@ def measure(
                         observed[key].clear()
                         errors.pop(key, None)
                         pending_unwinds.pop(key, None)
+                    if fixture_inputs:
+                        calls = candidate_calls.setdefault(key, [])
+                        if selection in ("last", "outcome"):
+                            calls.clear()
+                        # For a longer 'all' series the finite trace is insufficient.
+                        if len(calls) < 8:
+                            calls.append(
+                                {
+                                    "arguments": scalar_args,
+                                    "lines": sorted(executed_lines)
+                                    if len(executed_lines) <= 128
+                                    else None,
+                                }
+                            )
                     if not returned and frame.f_lasti != raise_offset:
                         # A finally block can catch another exception before reraising
                         # the original. The last exception event cannot identify this unwind.
@@ -395,7 +499,7 @@ def measure(
         failure = None
         sys.settrace(track)
         try:
-            actions[action]()
+            actions[action](**(fixture_inputs or {}))
         except Exception as exc:  # noqa: BLE001 - record exceptions raised by public fixture code.
             failure = exc
         finally:
@@ -422,6 +526,8 @@ def measure(
                 "select": r["select"],
                 "observations": matches_seen[key],
             }
+            if fixture_inputs and not (r["select"] == "all" and matches_seen[key] > 8):
+                observation["candidate_calls"] = candidate_calls.get(key, [])
             reason = None
             if key in errors:
                 observation["boundary"], reason = errors[key]

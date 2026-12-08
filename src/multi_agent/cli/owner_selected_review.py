@@ -11,6 +11,7 @@ from typing import Any, cast
 from multi_agent.core.integration import IntegrationCandidate
 from multi_agent.core.planning import planning_json
 
+from .owner_review_evidence import review_evidence_index
 from .snapshot import MAX_FILE_BYTES, _git, _path
 
 
@@ -29,7 +30,11 @@ def selected_requests(folder: Path) -> list[dict[str, Any]]:
             "file": path.name,
             "sha256": hashlib.sha256(raw).hexdigest(),
             "request_id": row["request_id"],
-            **{k: row[k] for k in ("finding_review_id", "finding") if k in row},
+            **{
+                k: row[k]
+                for k in ("finding_review_id", "finding", "dispatch_condition")
+                if k in row
+            },
         }
         if row.get("kind") == "rejected_public_selection":
             rejection = planning_json([row.get("selection"), row.get("output")])
@@ -157,9 +162,20 @@ def reviewer_counterexamples(
 ) -> dict[str, tuple[str, dict[str, Any]]]:
     """Keep the first frozen input for each reviewer-observed failure."""
     retained: dict[str, tuple[str, dict[str, Any]]] = {}
+    repeat_check = {
+        ref.rsplit("/", 1)[0]
+        for review in reviews
+        for row in review.get("finding_assessment", {}).get("rows", ())
+        for pair in row["required_contrasts"]
+        for ref in (pair["control"], pair["contrast"])
+    }
     for review in reviews:
         for ref in review.get("reviewer_public_tests", {}).get("requests", []):
-            if ref["observed_status"] == "failed":
+            key = f"reviewer/review-{review['attempt']}/{ref['request_id']}"
+            if ref["observed_status"] == "failed" or (
+                ref["observed_status"] == "passed"
+                and (ref.get("dispatch_condition") or key in repeat_check)
+            ):
                 retained.setdefault(ref["plan"], (f"review-{review['attempt']}", ref))
     return retained
 
@@ -224,8 +240,26 @@ def expose_test_assertions(
             source["review_file"] = indexed[key]
 
 
+def _reviewer_status(record: dict[str, Any], repo: Path) -> str:
+    """Separate a failed pytest process from a measured failure at the public boundary."""
+    if record["status"] == "failed" and any(
+        (check.get("observation") or {}).get("public_test")
+        for check in record.get("checks", [])
+    ):
+        index = review_evidence_index(
+            [],
+            [{**record, "review_id": "status", "request_id": "result"}],
+            candidate=record["candidate"],
+            tree=record["tree"],
+            repo=repo,
+        )
+        if not any(check["status"] == "failed" for check in index.values()):
+            return "unverified"
+    return cast(str, record["status"])
+
+
 def reviewer_selections(
-    folder: Path, candidate: str, tree: str, attempt: int
+    folder: Path, candidate: str, tree: str, attempt: int, repo: Path
 ) -> dict[str, Any] | None:
     refs = selected_requests(folder)
     if not refs:
@@ -240,6 +274,11 @@ def reviewer_selections(
             raise ValueError(
                 "reviewer public observation belongs to a different candidate"
             )
+        if (
+            ref["observed_status"] == "failed"
+            and _reviewer_status(record, repo) == "unverified"
+        ):
+            ref.update(observed_status="unverified", raw_status="failed")
         if change := ref.get("replaces_unverified"):
             old = active.get(change["request_id"])
             if (
@@ -265,6 +304,16 @@ def reviewer_selections(
         if statuses == {"passed"}
         else "unverified",
     }
+
+
+def current_reviewer_records(
+    folder: Path, checks: dict[str, Any]
+) -> list[dict[str, Any]]:
+    return [
+        {**_read_request(folder, ref), "review_id": folder.name}
+        for ref in checks["requests"]
+        if ref["request_id"] not in checks["superseded"]
+    ]
 
 
 def reviewer_feedback(folder: Path, checks: dict[str, Any]) -> list[dict[str, Any]]:
@@ -347,7 +396,7 @@ def recover_reviewer_selections(root: Path, repo: Path, view: dict[str, Any]) ->
 
     candidate = review["start_candidate"]
     tree = _git(repo, "rev-parse", candidate + "^{tree}").decode().strip()
-    checks = reviewer_selections(folder, candidate, tree, review["attempt"])
+    checks = reviewer_selections(folder, candidate, tree, review["attempt"], repo)
     if not checks or len(checks["requests"]) != len(bound):
         raise ValueError("missing registered public selection in interrupted review")
     delivery = next(
@@ -396,7 +445,7 @@ def effective_review(
 ) -> dict[str, Any]:
     """An independent opinion cannot override its own executed public counterexample."""
     observations = [
-        (r["result"]["status"], r["registered_request"])
+        (r.get("qualified_status", r["result"]["status"]), r["registered_request"])
         for r in repeated
         if "review_id" in r
     ]
@@ -412,7 +461,7 @@ def effective_review(
         for status, ref in observations
         if status in ("unverified", "not_registered")
     ]
-    if not failed and (not unknown or response["outcome"] != "approved"):
+    if not failed and not unknown:
         return response
     findings = list(response["findings"])
     for ref in failed or unknown:
@@ -422,7 +471,13 @@ def effective_review(
         )
         if finding not in findings:
             findings.append(finding)
-    outcome = "needs_work" if failed else "unverified"
+    unknown_findings = {ref.get("finding") for ref in unknown}
+    independent_findings = set(response["findings"]) - unknown_findings
+    outcome = (
+        "needs_work"
+        if failed or (response["outcome"] == "needs_work" and independent_findings)
+        else "unverified"
+    )
     if response["outcome"] == outcome and response["findings"] == findings:
         return response
     summary = (
@@ -550,7 +605,12 @@ def review_selected_tests(
                 "result": {k: v for k, v in checked.items() if k != "runtime"},
             }
         )
-    statuses = {row["result"]["status"] for row in runs}
+    for run in runs:
+        if "review_id" in run:
+            qualified = _reviewer_status(run["result"], repo)
+            if qualified != run["result"]["status"]:
+                run["qualified_status"] = qualified
+    statuses = {row.get("qualified_status", row["result"]["status"]) for row in runs}
     return {
         "candidate": candidate.commit,
         "tree": candidate.tree,

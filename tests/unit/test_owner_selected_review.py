@@ -19,6 +19,18 @@ synthetic_codex_auth_and_fake_environment = (
 )
 
 
+def measured_node(cwd, task, registration, node):
+    index = json.loads((cwd / task["finding_evidence"]["file"]).read_bytes())["checks"]
+    (ref,) = (
+        ref
+        for ref, check in index.items()
+        if ref.startswith(registration + "/")
+        and check.get("node") == node
+        and check["status"] in {"passed", "failed"}
+    )
+    return ref
+
+
 def test_same_sha_supplement_then_repair_repeats_the_registered_check(
     project, tmp_path, capsys, monkeypatch
 ):
@@ -129,6 +141,28 @@ def test_same_sha_supplement_then_repair_repeats_the_registered_check(
             {
                 "outcome": outcome,
                 "summary": outcome,
+                **(
+                    {
+                        "finding_dispositions": [
+                            {
+                                "finding": 1,
+                                "kind": "direct",
+                                "rationale": "The public assertion reads the single value from this revision.",
+                                "evidence": [
+                                    measured_node(
+                                        cwd,
+                                        ctx,
+                                        "owner/2/initial",
+                                        "test_feature.py::test_value",
+                                    )
+                                ],
+                                "contrasts": [],
+                            }
+                        ]
+                    }
+                    if folder.name != "review-1"
+                    else {}
+                ),
                 "findings": []
                 if outcome == "approved"
                 else ["Verify the public value"],
@@ -307,6 +341,32 @@ def test_replacing_a_selection_keeps_the_original_observation(
             {
                 "outcome": status,
                 "summary": status,
+                **(
+                    {
+                        "finding_dispositions": [
+                            {
+                                "finding": 1,
+                                "kind": "direct"
+                                if status == "approved"
+                                else "unverified",
+                                "rationale": "The corrected public node directly asserts the requested API result.",
+                                "evidence": [
+                                    measured_node(
+                                        cwd,
+                                        ctx,
+                                        "owner/3/correction",
+                                        "test_api.py::test_one",
+                                    )
+                                ]
+                                if status == "approved"
+                                else [],
+                                "contrasts": [],
+                            }
+                        ]
+                    }
+                    if folder.name != "review-1"
+                    else {}
+                ),
                 "findings": [] if status == "approved" else ["Audit the API behavior"],
             },
             None,

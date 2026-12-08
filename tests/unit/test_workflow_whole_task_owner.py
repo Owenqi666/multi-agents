@@ -53,7 +53,12 @@ def reply(role,args,cwd,folder,prompt,schema,workspace=None):
         return {"status":"delivered","summary":"Corrected false value","support_requests":[]},None,{}
     assert role["model"]=="gpt-6.1-terra" and "public_test" in prompt
     success = '"status":"passed"' in prompt.replace(" ","").replace('\\\\"','"')
-    return ({"outcome":"approved","summary":"Both clear","findings":[]} if success else
+    if success and os.environ.get("OWNER_TEST_NO_CONTRAST"):
+        return {"outcome":"approved","summary":"The routine check passed","findings":[],
+                "finding_dispositions":[{"finding":1,"kind":"dispatch","rationale":"Only the routine input was exercised.",
+                "evidence":["candidate:feature.py#L1"],"contrasts":[]}]},None,{}
+    return ({"outcome":"approved","summary":"Both clear","findings":[],
+             "finding_dispositions":[{"finding":1,"kind":"direct","rationale":"The public flag is a constant read by the consumer and is now True.","evidence":["candidate:feature.py#L1"],"contrasts":[]}]} if success else
             {"outcome":"needs_work","summary":"Check the false value","findings":["Check the false value"]}),None,{}
 
 project_owner._turn=reply
@@ -199,6 +204,35 @@ def test_real_product_owner_and_review_cross_the_benchmark_boundary(job, support
         json.loads(p.read_bytes())["specialist"] is None
         for p in (b.root / "whole-task/checks").glob("*/review-input.json")
     )
+
+
+def test_w_keeps_missing_contrast_unverified_after_passing_smoke(job):
+    from workbench import Workbench
+
+    bench = Workbench(job)
+    bench.env["OWNER_TEST_NO_CONTRAST"] = "1"
+    candidate = bench.execute()
+    reviews = [
+        json.loads(Path(c["stdout"]).read_bytes())["review"]
+        for c in bench.calls
+        if c["label"] == "owner-review"
+    ]
+    last = reviews[-1]
+    assert last["candidate"] == candidate
+    assert last["reviewer_response"]["outcome"] == "approved"
+    assert last["finding_assessment"]["rows"][0]["status"] == "unverified"
+    assert last["outcome"] == "unverified"
+    receipts = [
+        json.loads(p.read_bytes())
+        for p in (bench.root / "whole-task/publications").glob("*.json")
+    ]
+    assert any(
+        r["candidate"] == candidate
+        and r["verification"] == "passed"
+        and r["review"] == "unverified"
+        for r in receipts
+    )
+    assert all(r["review"] != "signed" for r in receipts)
 
 
 def test_interrupted_public_verification_retains_only_full_candidate(job, monkeypatch):

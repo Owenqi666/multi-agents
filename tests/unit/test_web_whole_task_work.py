@@ -34,6 +34,10 @@ elif "-p" in args:
     passed = Path("source/candidate/frontend/status.js").read_bytes() == {helper.FIXED_BYTES!r}
     reply = {{"outcome": "approved" if passed else "needs_work", "summary": "Checked the exposed status.",
               "findings": [] if passed else ["The caller still sees draft."]}}
+    if passed:
+        reply["finding_dispositions"] = [{{"finding": 1, "kind": "direct",
+            "rationale": "The exported status is the corrected literal in the frozen file.",
+            "evidence": ["candidate:frontend/status.js#L1"], "contrasts": []}}]
 if "-p" in args:
     os.environ["FAKE_RUNTIME_REPORT"] = json.dumps(reply)
 """

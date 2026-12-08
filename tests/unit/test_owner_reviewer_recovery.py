@@ -61,6 +61,8 @@ def interrupted_review(project, tmp_path, capsys, monkeypatch, request):
             }
         ],
     }
+    if stop == "lost-green":
+        selection["observations"][0]["expected_json"] = "12"
     calls = []
     measurements = []
     real_measure = owner_selected_tests.run_selected_tests
@@ -105,18 +107,53 @@ def interrupted_review(project, tmp_path, capsys, monkeypatch, request):
             if stop == "legacy-failed-empty":
                 raise RuntimeError("Transport failed before a public request.")
             observed = asyncio.run(
-                gate.request(args._public_test_bridge, "counterexample", selection)
+                gate.request(
+                    args._public_test_bridge,
+                    "counterexample",
+                    selection,
+                    condition="format" if stop == "lost-green" else None,
+                )
             )
-            assert observed["finding"] == gate.FINDING and observed["exit_code"] == 1
+            expected = 12 if stop == "lost-green" else 10
+            assert observed["finding"] == gate.FINDING and observed["exit_code"] == int(
+                expected != 12
+            )
             assert (
                 observed["checks"][0]["expected"],
                 observed["checks"][0]["actual"],
-            ) == (10, 12)
+            ) == (expected, 12)
             if stop == "legacy-failed-red":
                 raise RuntimeError(
                     "Transport failed after the reviewer received the counterexample."
                 )
             raise LostController()
+        if stop == "lost-green":
+            task = json.loads(prompt.rsplit("\n", 1)[-1])
+            inherited = task["revision_review"]["open_finding_evidence"][gate.FINDING]
+            assert inherited["requires_dispatch"] and inherited["conditions"] == [
+                "format"
+            ]
+            return (
+                {
+                    **APPROVAL,
+                    "finding_dispositions": [
+                        gate.direct("reviewer/review-2/counterexample/upper")
+                    ],
+                },
+                None,
+                {},
+            )
+        if folder.name == "review-4":
+            return (
+                {
+                    **APPROVAL,
+                    "finding_dispositions": [
+                        gate.direct("reviewer/review-2/counterexample/upper")
+                    ],
+                },
+                None,
+                {},
+            )
         return APPROVAL, None, {}
 
     monkeypatch.setattr(owner_selected_tests, "run_selected_tests", measure)
@@ -144,7 +181,7 @@ def interrupted_review(project, tmp_path, capsys, monkeypatch, request):
     directory = data / "project-owners" / gid
     terminal = directory / "review-2/receipt.json"
     raw = directory / "review-2/public-tests/001.json"
-    if stop == "lost-controller":
+    if stop in ("lost-controller", "lost-green"):
         with pytest.raises(LostController):
             review()
         assert not terminal.exists()
@@ -302,7 +339,19 @@ def test_legacy_failed_reviewer_checks_host_archive_before_retry(interrupted_rev
         assert not (case.directory / "review-3").exists()
     else:
         retried = case.review()
-        assert retried["status"] == "approved"
+        # A legacy outage without measurements can retry the model. Its bare
+        # approval still has no disposition for the open finding.
+        assert retried["status"] == "unverified"
         assert retried["review"]["candidate"] == case.candidate
         assert case.calls == [*calls, "review-3"] and not case.measurements
     assert terminal.read_bytes() == failed_receipt
+
+
+@pytest.mark.parametrize("interrupted_review", ["lost-green"], indirect=True)
+def test_reentry_keeps_declared_dispatch_even_after_only_control(interrupted_review):
+    case = interrupted_review
+    result = case.review()["review"]
+    assert result["outcome"] == "unverified" and result["candidate"] == case.candidate
+    assert result["finding_assessment"]["rows"][0]["requires_dispatch"]
+    assert result["reviewer_response"]["outcome"] == "approved"
+    assert len(case.measurements) == 1 and case.measurements[0]["exit_code"] == 0

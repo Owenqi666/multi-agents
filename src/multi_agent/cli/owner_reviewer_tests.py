@@ -35,9 +35,26 @@ def review_test_instructions(attempt: int) -> str:
         "connect the original finding, changed code, input and expected observable result. Follow a "
         "downstream operation when the public contract or a concrete call path links it to that change. "
         "If existing evidence already distinguishes the behavior, cite it and proceed. "
+        "For a dispatch contrast, name the single varying public input in the request envelope's "
+        "'condition' field. The control and contrast must measure the same operation and observable "
+        "on this candidate. Reuse exact refs from review-evidence.json when sufficient. For new "
+        "behavior cases submit the same fixture source, action and observation projection in both "
+        'requests with selection.inputs such as {"mode":"first"} then {"mode":"second"}. '
+        "Define the fixture action with those named parameters and pass them to the real operation. "
+        "Change only the named condition. An expected value may vary with the public contract. "
+        "For a contrast the host must observe the varied scalar value at the actual candidate call "
+        "or different executed lines at that same site. A pytest assertion supports a direct finding; "
+        "pytest parameters alone do not identify a product call for a dispatch contrast. Use "
+        "a behavior observation when that product evidence is missing. You must inspect the "
+        "fixture and source to establish that the changed input actually selects the claimed path. "
+        f"A live behavior ref is reviewer/review-{attempt}/request_id/check_id; for pytest use "
+        f"reviewer/review-{attempt}/request_id/ followed by the assertion's ref_suffix from phase_results. "
+        "Those refs identify the exact test source, inputs, node and assertion independently of collection order. "
+        "The condition must be the actual input name, "
+        "and the rationale must link the two inputs and their observed outcomes to this finding. "
         "Keep unexecuted or unreached cases unverified. The review sources are read-only. "
         f"The host reads requests in {REVIEW_REQUEST_DIR}/. Choose a fresh ID, e.g. audit1. "
-        f"Write {REVIEW_REQUEST_DIR}/{SELECTION}audit1 as JSON with three fields: "
+        f"Write {REVIEW_REQUEST_DIR}/{SELECTION}audit1 as JSON with: "
         "'finding' (one-based number in revision_review.findings), 'boundary' (your input, "
         "expected outcome, and why it distinguishes the behavior), and 'selection' (the test "
         "object below). Then create "
@@ -49,6 +66,8 @@ def review_test_instructions(attempt: int) -> str:
         "Use double quotes for JSON. Report the actual cases, skips, exceptions and observed "
         "values for each requested check, and identify the original finding in your verdict.\n"
         + SELECTION_FORMAT
+        + " When selection.inputs is present, the host calls the action with those keyword arguments "
+        "instead of calling it with zero arguments."
     )
 
 
@@ -114,16 +133,37 @@ def reviewer_test_bridge(
             request.get(k) for k in ("finding", "boundary", "selection")
         )
         findings = revision["findings"]
+        if type(index) is not int or not 1 <= index <= len(findings):
+            return rejected("Supply a finding number from revision_review.findings")
+        binding = {
+            "finding": findings[index - 1],
+            "finding_review_id": revision["review_id"],
+        }
+        condition = request.get("condition")
+        if condition is not None:
+            if (
+                not isinstance(condition, str)
+                or not condition.isidentifier()
+                or condition.startswith("_")
+            ):
+                return {
+                    **rejected(
+                        "condition must be the single public dispatch input name"
+                    ),
+                    **binding,
+                }
+            binding["dispatch_condition"] = condition
         if (
-            type(index) is not int
-            or not 1 <= index <= len(findings)
-            or not isinstance(boundary, str)
+            not isinstance(boundary, str)
             or not boundary.strip()
             or not isinstance(selection, dict)
         ):
-            return rejected(
-                "Supply a finding number from revision_review.findings, a boundary and expected outcome, and a selection object"
-            )
+            return {
+                **rejected(
+                    "Supply a boundary and expected outcome, and a selection object"
+                ),
+                **binding,
+            }
         observed = await asyncio.to_thread(
             run_selected_tests,
             repo=lease.repository,
@@ -135,8 +175,7 @@ def reviewer_test_bridge(
         )
         return {
             **observed,
-            "finding": findings[index - 1],
-            "finding_review_id": revision["review_id"],
+            **binding,
             "boundary": boundary,
         }
 

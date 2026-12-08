@@ -21,15 +21,28 @@ synthetic_codex_auth_and_fake_environment = (
 FINDING = "The upper limit must hold for values above the limit."
 
 
-async def request(bridge, token, selection, *, owner=False):
+def direct(ref):
+    return {
+        "finding": 1,
+        "kind": "direct",
+        "rationale": "The cited result directly checks the reported upper limit.",
+        "evidence": [ref],
+        "contrasts": [],
+    }
+
+
+async def request(
+    bridge, token, selection, *, owner=False, condition=None, finding_number=1
+):
     """A disposable transport writes/reads the real mailbox; the host runs the check."""
     request_body = (
         selection
         if owner
         else {
-            "finding": 1,
+            "finding": finding_number,
             "boundary": "An input of 12 should return 10.",
             "selection": selection,
+            **({"condition": condition} if condition else {}),
         }
     )
     program = """
@@ -102,7 +115,12 @@ def test_owner_work_reviewer_boundary_uses_real_observer(
     project = (repo, baseline, data, goals, capture)
     gid = projects._confirm(capsys, project)["goal_id"]
     role = ["codex", "original-owner", "high"]
-    approval = {"outcome": "approved", "findings": [], "summary": "Approved."}
+    approval = {
+        "outcome": "approved",
+        "findings": [],
+        "summary": "Approved.",
+        "finding_dispositions": [direct("reviewer/review-2/upper/upper")],
+    }
     calls = []
     observed = []
     selection = {
@@ -265,3 +283,309 @@ def test_owner_work_reviewer_boundary_uses_real_observer(
         assert verdict["reviewer_response"] == approval
         assert verdict["findings"] == [FINDING]
     assert len(calls) == len(set(calls))
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "omitted",
+        "static",
+        "source-only",
+        "unrelated",
+        "bad-fixture",
+        "corrected-fixture",
+        "independent-defect",
+        "no-source",
+        "missing-pair",
+        "downgrade",
+        "matched",
+        "repair",
+    ],
+)
+def test_detailed_revision_settlement(project, tmp_path, capsys, monkeypatch, route):
+    repo, baseline, _, _, _ = project
+    gid = projects._confirm(capsys, project)["goal_id"]
+    policy = tmp_path / "public-policy.json"
+    import time
+
+    policy.write_text(
+        json.dumps(
+            {
+                "repo": str(repo),
+                "baseline": baseline,
+                "visible_command": [sys.executable, "-V"],
+                "runtime_read_paths": [],
+                "forbidden_runtime_paths": [],
+                "protected_paths": [],
+                "deadline_epoch": time.time() + 60,
+            }
+        )
+    )
+    finding = (
+        "Publish the unit label."
+        if route == "static"
+        else "Honor the chosen quantity scale."
+    )
+    independent = "The registered output label is missing its suffix."
+    findings = [finding, independent] if route == "independent-defect" else [finding]
+    pair = {
+        "condition": "scale",
+        "control": "reviewer/review-2/ordinary/value",
+        "contrast": "reviewer/review-2/doubled/value",
+    }
+    signed = []
+    physical = []
+
+    def turn(seat, args, cwd, folder, prompt, schema, workspace=None):
+        task = json.loads(prompt.rsplit("\n", 1)[-1])
+        if workspace:
+            assert seat["model"] == "original-owner"
+            if folder.name == "run-3":
+                assert task["last_independent_review"]["findings"] == [finding]
+            expression = (
+                "x * scale" if route != "repair" or folder.name == "run-3" else "x"
+            )
+            (cwd / "units.py").write_text(
+                f'LABEL = "units"\ndef quantity(x, scale=1): return {expression}\n# {folder.name}\n'
+            )
+            if route in ("bad-fixture", "corrected-fixture", "independent-defect"):
+                with (cwd / "units.py").open("a") as f:
+                    f.write("def unit_label(): return LABEL\n")
+                (cwd / "test_units.py").write_text(
+                    "from units import quantity\ndef test_quantity():\n"
+                    "    inputs = {}\n    quantity(inputs['missing'])\n    assert False\n"
+                )
+            if route == "unrelated" and folder.name == "run-2":
+                unrelated = {
+                    "python": "from units import ping\ndef exercise():\n    ping()",
+                    "observations": [
+                        {
+                            "id": "health",
+                            "action": "exercise",
+                            "file": "units.py",
+                            "function": "ping",
+                            "select": "first",
+                            "path": [],
+                            "expected_json": "true",
+                        }
+                    ],
+                }
+                with (cwd / "units.py").open("a") as handle:
+                    handle.write("def ping(): return True\n")
+                result = asyncio.run(
+                    request(args._public_test_bridge, "ping", unrelated, owner=True)
+                )
+                assert result["status"] == "passed"
+            return (
+                {
+                    "status": "delivered",
+                    "summary": "Submitted the changed module.",
+                    "support_requests": [],
+                },
+                None,
+                {},
+            )
+        approval = {"outcome": "approved", "summary": "Ready to use.", "findings": []}
+        if folder.name == "review-1":
+            return (
+                {"outcome": "needs_work", "summary": finding, "findings": findings},
+                None,
+                {},
+            )
+        assert "finding_dispositions" in schema["required"]
+        assert task["revision_review"]["findings"] == findings
+        if route != "omitted":
+            disposition = direct("candidate:units.py#L1")
+            disposition["rationale"] = (
+                "The public label is present in this frozen module."
+            )
+            approval["finding_dispositions"] = [disposition]
+        if route in ("bad-fixture", "corrected-fixture", "independent-defect"):
+            bad = asyncio.run(
+                request(
+                    args._public_test_bridge,
+                    "invalid",
+                    {"pytest": ["test_units.py::test_quantity"]},
+                )
+            )
+            assert bad["status"] == "failed" and bad["exit_code"] == 1
+            if route != "corrected-fixture":
+                approval.update(outcome="needs_work", findings=[finding])
+                if route == "independent-defect":
+                    approval["findings"].append(independent)
+                    label = {
+                        "python": "from units import unit_label\ndef exercise(): unit_label()",
+                        "observations": [
+                            {
+                                "id": "label",
+                                "action": "exercise",
+                                "file": "units.py",
+                                "function": "unit_label",
+                                "path": [],
+                                "select": "first",
+                                "expected_json": json.dumps("units/s"),
+                            }
+                        ],
+                    }
+                    observed = asyncio.run(
+                        request(
+                            args._public_test_bridge, "label", label, finding_number=2
+                        )
+                    )
+                    assert (
+                        observed["status"] == "failed"
+                        and observed["checks"][0]["actual"] == "units"
+                    )
+                    approval["finding_dispositions"].append(
+                        {**direct("reviewer/review-2/label/label"), "finding": 2}
+                    )
+            disposition["evidence"] = ["reviewer/review-2/ordinary/value"]
+        if folder.name == "review-2" and route not in (
+            "omitted",
+            "static",
+            "bad-fixture",
+            "independent-defect",
+        ):
+            choices = [("ordinary", 1)]
+            if route in ("repair", "matched", "no-source"):
+                choices.append(("doubled", 2))
+            for tag, scale in choices:
+                selection = {
+                    "python": "from units import quantity\ndef exercise(scale, x):\n    quantity(x, scale=scale)",
+                    "inputs": {"scale": scale, "x": 3},
+                    "observations": [
+                        {
+                            "id": "value",
+                            "action": "exercise",
+                            "file": "units.py",
+                            "function": "quantity",
+                            "select": "first",
+                            "path": [],
+                            "expected_json": str(3 * scale),
+                        }
+                    ],
+                }
+                if route == "corrected-fixture":
+                    selection["replaces_unverified"] = {
+                        "attempt": 2,
+                        "request_id": "invalid",
+                        "reason": "Execute the actual public operation.",
+                    }
+                record = asyncio.run(
+                    request(
+                        args._public_test_bridge,
+                        tag,
+                        selection,
+                        condition=None
+                        if route in ("source-only", "unrelated", "corrected-fixture")
+                        else "scale",
+                    )
+                )
+                assert record["kind"] == "selected_public_tests"
+                physical.append((folder.name, tag, record["checks"][0]["actual"]))
+        if route == "unrelated":
+            disposition["evidence"].append("owner/2/ping/health")
+            check = json.loads((cwd / task["finding_evidence"]["file"]).read_text())[
+                "checks"
+            ]
+            assert check["owner/2/ping/health"]["status"] == "passed"
+        if (
+            route in ("matched", "repair", "missing-pair", "no-source")
+            or route == "downgrade"
+            and folder.name == "review-2"
+        ):
+            disposition.update(
+                kind="dispatch",
+                rationale="The same public call honors the scale argument.",
+                evidence=[] if route == "no-source" else ["candidate:units.py#L2"],
+                contrasts=[pair],
+            )
+        if folder.name == "review-3":
+            opened = task["revision_review"]["open_finding_evidence"][finding]
+            assert opened["requires_dispatch"] and opened["conditions"] == ["scale"]
+            if route == "repair":
+                assert opened["required_contrasts"] == [pair]
+                index = json.loads(
+                    (cwd / task["finding_evidence"]["file"]).read_text()
+                )["checks"]
+                assert (
+                    index[pair["control"]]["actual"] == 3
+                    and index[pair["contrast"]]["actual"] == 6
+                )
+        signed.append(approval)
+        return approval, None, {}
+
+    monkeypatch.setattr(project_owner, "_turn", turn)
+
+    def run():
+        return owners.sh(
+            project,
+            capsys,
+            gid,
+            "run",
+            "--implementation",
+            "codex",
+            "original-owner",
+            "high",
+            "--public-test-config",
+            str(policy),
+        )
+
+    def review():
+        return owners.sh(
+            project,
+            capsys,
+            gid,
+            "review",
+            "--seat",
+            "codex",
+            "independent",
+            "high",
+            "--timeout",
+            "20",
+        )
+
+    run()
+    review()
+    delivered = run()["candidate"]
+    second = review()["review"]
+    expected = {
+        "static": "approved",
+        "matched": "approved",
+        "repair": "needs_work",
+    }.get(route, "unverified")
+    if route == "corrected-fixture":
+        expected = "approved"
+    elif route == "independent-defect":
+        expected = "needs_work"
+    assert second["outcome"] == expected, second
+    if route in ("bad-fixture", "corrected-fixture", "independent-defect"):
+        tests = second["reviewer_public_tests"]
+        ref = tests["requests"][0]
+        assert (ref["observed_status"], ref["raw_status"]) == ("unverified", "failed")
+        retained = project_owner.reviewer_counterexamples([second])
+        assert [entry["request_id"] for _, entry in retained.values()] == (
+            ["label"] if route == "independent-defect" else []
+        )
+        if route == "corrected-fixture":
+            assert tests["superseded"] == ["invalid"]
+        if route == "independent-defect":
+            assert second["finding_assessment"]["rows"][0]["status"] == "unverified"
+            assert (
+                "The registered output label is missing its suffix."
+                in second["findings"]
+            )
+    assert json.loads(Path(second["receipt"]).read_bytes())["result"] == signed[-1]
+    assert (
+        second["finding_assessment"]["rows"][0]["status"]
+        == {"needs_work": "failed", "approved": "verified", "unverified": "unverified"}[
+            "unverified" if route == "independent-defect" else expected
+        ]
+    )
+    if route in ("repair", "downgrade"):
+        assert run()["candidate"] != delivered
+        third = review()["review"]
+        assert third["outcome"] == ("approved" if route == "repair" else "unverified")
+        assert third["finding_assessment"]["rows"][0]["requires_dispatch"]
+    if route == "repair":
+        assert physical == [("review-2", "ordinary", 3), ("review-2", "doubled", 3)]

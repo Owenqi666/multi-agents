@@ -36,7 +36,16 @@ from multi_agent.core.whole_task_flow import (
 from multi_agent.core.workspaces import WorkspaceRecord
 from multi_agent.store.project_store import ProjectStore
 
+from .owner_finding_dispositions import (
+    DISPOSITION_SCHEMA,
+    FINDING_INSTRUCTIONS,
+    apply_finding_assessment,
+    assess_findings,
+    finding_obligations,
+)
+from .owner_review_evidence import review_evidence_index
 from .owner_selected_review import (
+    current_reviewer_records,
     effective_review,
     expose_test_assertions,
     recover_reviewer_selections,
@@ -81,6 +90,13 @@ REVIEW_SCHEMA = project_planner._object(
         "outcome": {"type": "string", "enum": ["approved", "needs_work", "unverified"]},
         "summary": _TEXT,
         "findings": _LIST,
+    }
+)
+
+REVISION_SCHEMA = project_planner._object(
+    {
+        **REVIEW_SCHEMA["properties"],
+        "finding_dispositions": {"type": "array", "items": DISPOSITION_SCHEMA},
     }
 )
 
@@ -379,6 +395,8 @@ def _revision_review(
         )
         if key in prior
     }
+    if obligations := finding_obligations(prior, reviews):
+        context["open_finding_evidence"] = obligations
     previous, current = prior["candidate"], delivery["candidate"]
     if previous != current:
         # A review from a different branch cannot describe the origin of this revision.
@@ -405,7 +423,13 @@ def _turn(
     provider = "claude" if role["provider"] == "claude-code" else role["provider"]
 
     def parse(value: object) -> dict[str, Any]:
-        error = next(Draft202012Validator(schema).iter_errors(value), None)
+        # Keep a well-formed verdict and its raw dispositions even when individual
+        # evidence claims are incomplete. The host settles those as unverified.
+        if schema is REVISION_SCHEMA and isinstance(value, dict):
+            primary = {k: v for k, v in value.items() if k != "finding_dispositions"}
+            error = next(Draft202012Validator(REVIEW_SCHEMA).iter_errors(primary), None)
+        else:
+            error = next(Draft202012Validator(schema).iter_errors(value), None)
         if error or not isinstance(value, dict) or not value["summary"].strip():
             raise ValueError("owner report does not match the requested contract")
         if value.get("status") == "needs_support" and not value["support_requests"]:
@@ -584,6 +608,8 @@ def dispatch_owner(
             if prior
             else None,
         }
+        if prior and prior.get("finding_assessment"):
+            task["previous_finding_assessment"] = prior["finding_assessment"]
         if prior and (selected_check := prior.get("selected_public_tests")):
             raw = (root / prior["review_id"] / selected_check["file"]).read_bytes()
             if hashlib.sha256(raw).hexdigest() != selected_check["sha256"]:
@@ -816,7 +842,9 @@ def dispatch_owner(
                             "tree": tree,
                             "status": measured["status"],
                             "plan_statuses": {
-                                r["registered_request"]["plan"]: r["result"]["status"]
+                                r["registered_request"]["plan"]: r.get(
+                                    "qualified_status", r["result"]["status"]
+                                )
                                 for r in measured["runs"]
                             },
                             "file": name,
@@ -831,6 +859,24 @@ def dispatch_owner(
                         review_args = argparse.Namespace(
                             **(vars(args) | {"timeout": remaining})
                         )
+                    revision_schema = REVIEW_SCHEMA
+                    if revision and revision["findings"]:
+                        revision_schema = REVISION_SCHEMA
+                        index = review_evidence_index(
+                            measured["runs"],
+                            [],
+                            candidate=candidate,
+                            tree=tree,
+                            repo=repo,
+                        )
+                        name = "review-evidence.json"
+                        digest = _write(
+                            folder / name,
+                            {"candidate": candidate, "tree": tree, "checks": index},
+                        )
+                        (cwd / name).write_bytes((folder / name).read_bytes())
+                        (cwd / name).chmod(0o444)
+                        task["finding_evidence"] = {"file": name, "sha256": digest}
                     original = _tree_digest(cwd)
                     instruction = (
                         "Independently review this complete project against the original and confirmed goals. "
@@ -847,6 +893,8 @@ def dispatch_owner(
                             "assertions back to the relevant implementation in diff.patch. In your verdict cite which "
                             "inputs and observed outcomes resolve each finding, and what remains open."
                         )
+                    if revision_schema is REVISION_SCHEMA:
+                        instruction += FINDING_INSTRUCTIONS
                     if "selected_public_tests" in task:
                         instruction += (
                             " Read selected-public-tests.json for the host reruns on this candidate. "
@@ -906,14 +954,32 @@ def dispatch_owner(
                             cwd,
                             folder,
                             instruction + "\n" + planning_json(task),
-                            REVIEW_SCHEMA,
+                            revision_schema,
                         )
                     receipt.update(runtime=runtime, snapshot_id=snapshot.snapshot_id)
                     if original != _tree_digest(cwd):
                         raise ValueError("independent review workspace changed")
-                    live_checks = reviewer_selections(folder, candidate, tree, n)
+                    live_checks = reviewer_selections(folder, candidate, tree, n, repo)
                     if live_checks:
                         entry["reviewer_public_tests"] = live_checks
+                    if result and revision and revision["findings"]:
+                        if live_checks:
+                            index.update(
+                                review_evidence_index(
+                                    [],
+                                    current_reviewer_records(folder, live_checks),
+                                    candidate=candidate,
+                                    tree=tree,
+                                    repo=repo,
+                                )
+                            )
+                        entry["finding_assessment"] = assess_findings(
+                            result,
+                            revision,
+                            index,
+                            snapshot,
+                            (live_checks or {}).get("requests", []),
+                        )
         except (OSError, ValueError, RuntimeError) as failure:
             result = None
             error = {"detail": str(failure)}
@@ -966,7 +1032,11 @@ def dispatch_owner(
             assessed = effective_review(
                 result, entry.get("reviewer_public_tests"), measured["runs"]
             )
-            if assessed != result:
+            if "finding_assessment" in entry:
+                assessed = apply_finding_assessment(
+                    assessed, entry["finding_assessment"]
+                )
+            if assessed != result or "finding_dispositions" in result:
                 entry["reviewer_response"] = result
             entry.update(
                 status=assessed["outcome"],

@@ -17,6 +17,7 @@ from typing import Any
 
 from multi_agent.adapters.public_test_bridge import run_public_test
 from multi_agent.core.integration import IntegrationCandidate
+from multi_agent.core.planning import planning_hash
 from multi_agent.core.public_selection import validate
 
 from .behavior_evidence import MAX_BEHAVIOR_BYTES
@@ -121,6 +122,11 @@ def _test_blob(repo: Path, sha: str, file: str) -> bytes | None:
     return _git(repo, "cat-file", "blob", oid.decode())
 
 
+def pytest_case_ref(check: str, file_sha: str, phase: dict[str, Any]) -> str:
+    """A receipt-local case identity that survives reordering in a repaired candidate."""
+    return f"{check}#{planning_hash([file_sha, phase['nodeid'], phase.get('inputs')])}"
+
+
 def run_selected_tests(
     *,
     repo: Path,
@@ -159,12 +165,22 @@ def run_selected_tests(
             raise ValueError(
                 "invalid replacement reference; identify the original attempt, request_id and reason"
             )
+        inputs = selection.get("inputs", {})
+        if not isinstance(inputs, dict) or any(
+            not key.isidentifier()
+            or key.startswith("_")
+            or type(value) not in (str, int, float, bool, type(None))
+            for key, value in inputs.items()
+        ):
+            raise ValueError(
+                "inputs must be named public scalar arguments to the fixture action"
+            )
         candidate_files = selection.get("candidate_tests", [])
         design = _design(
             {
                 k: v
                 for k, v in selection.items()
-                if k not in ("candidate_tests", "replaces_unverified")
+                if k not in ("candidate_tests", "replaces_unverified", "inputs")
             }
         )
         if not isinstance(candidate_files, list) or any(
@@ -178,6 +194,8 @@ def run_selected_tests(
             raise ValueError(
                 "candidate_tests must name files used in this pytest selection"
             )
+        if inputs and not design["python"]:
+            raise ValueError("named inputs require a public behavior fixture")
         declarations = []
         sources: dict[str, dict[str, Any]] = {}
         test_bytes = {}
@@ -273,7 +291,7 @@ def run_selected_tests(
                 + "\nwith os.fdopen(os.dup(1),'w',encoding='ascii') as packet:\n"
                 + "    os.dup2(2,1)\n"
                 + f"    fixture=load_fixture({design['python']!r})\n"
-                + f"    checks=measure(fixture,{declarations!r},root,owner_options={runtime['pytest_options']!r})\n"
+                + f"    checks=measure(fixture,{declarations!r},root,owner_options={runtime['pytest_options']!r},fixture_inputs={inputs!r})\n"
                 + "    print(json.dumps(checks,allow_nan=False),file=packet)\n"
                 + "sys.exit(1 if any(c.get('passed') is False for c in checks) else 2 if any('passed' not in c for c in checks) else 0)\n"
             )
@@ -311,6 +329,15 @@ def run_selected_tests(
                     result["exit_code"]
                     == {"passed": 0, "failed": 1, "unverified": 2}[status]
                 ):
+                    for check in checks:
+                        observation = check.get("observation", {})
+                        for phase in observation.get("phase_results", ()):
+                            ref = pytest_case_ref(
+                                check["name"], observation["file_sha256"], phase
+                            )
+                            phase["ref_suffix"] = ref
+                            for assertion in phase.get("assertions", ()):
+                                assertion["ref_suffix"] = f"{ref}@L{assertion['line']}"
                     return {**record, "status": status, "checks": checks}
         raise ValueError(
             "selected public observer did not return a complete matching result"

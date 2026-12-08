@@ -243,3 +243,284 @@ def test_reviewer_requests_and_reads_frozen_candidate_check(
         measured["candidate"] == revised["candidate"] and measured["runtime"]["python"]
     )
     assert measured["checks"][0]["actual"] == 2
+
+
+def test_matched_public_inputs_require_observed_condition(tmp_path):
+    from multi_agent.cli.owner_review_evidence import (
+        contrast_evidence_error,
+        review_evidence_index,
+    )
+    from multi_agent.cli.owner_selected_tests import (
+        run_selected_tests,
+        selected_runtime,
+    )
+    from multi_agent.core.integration import IntegrationCandidate
+
+    repo = tmp_path / "source"
+    repo.mkdir()
+    (repo / "quota.py").write_text(
+        "def limit(x, *, mode):\n    if mode == 'closed': raise KeyError('closed')\n"
+        "    return x * (2 if mode == 'wide' else 1)\n"
+        "class Quota:\n"
+        "    def value(self):\n"
+        "        if self.mode == 'wide':\n            return 2\n"
+        "        return 2\n"
+    )
+    (repo / "test_public.py").write_text(
+        "import pytest\nfrom quota import limit\n"
+        "@pytest.mark.parametrize('mode', ['regular','wide'])\n"
+        "def test_limit(mode): assert limit(2, mode=mode) == 2\n"
+        "@pytest.mark.parametrize('mode', ['regular','wide'])\n"
+        "def test_other_assert(mode):\n"
+        "    assert limit(0, mode=mode) == 0\n"
+        "    if mode == 'regular': assert limit(1, mode=mode) == 1\n"
+        "    else: assert limit(2, mode=mode) == 2\n"
+        "@pytest.mark.parametrize('mode', ['regular','wide'])\n"
+        "def test_swallowed(mode): assert limit(2, mode='regular') == 2\n"
+        "@pytest.fixture\ndef cleanup():\n    yield\n    raise AssertionError('cleanup failed')\n"
+        "def test_setup(cleanup): assert limit(0,mode='regular') == 0\n"
+        "def test_fixture_fault():\n    mode = {}['absent']\n    assert limit(1,mode=mode) == 2\n"
+    )
+    projects._git(repo, "init", "-q")
+    projects._git(repo, "add", ".")
+    projects._git(
+        repo,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=t@example.org",
+        "commit",
+        "-qm",
+        "initial",
+    )
+    sha = projects._git(repo, "rev-parse", "HEAD")
+    tree = projects._git(repo, "rev-parse", "HEAD^{tree}")
+    candidate = IntegrationCandidate(sha, sha, tree)
+    runtime = selected_runtime([[sys.executable]], [])
+    assert runtime
+
+    def run(request_id, plan, **fields):
+        return dict(
+            run_selected_tests(
+                repo=repo,
+                baseline=sha,
+                candidate=candidate,
+                selection=plan,
+                runtime=runtime,
+                seconds=15,
+            ),
+            request_id=request_id,
+            **fields,
+        )
+
+    def design(mode, **changes):
+        return {
+            "python": "from quota import limit\ndef exercise(mode, n):\n    limit(n, mode=mode)",
+            "inputs": {"mode": mode, "n": 2},
+            "observations": [
+                {
+                    "id": "value",
+                    "file": "quota.py",
+                    "function": "limit",
+                    "path": [],
+                    "select": "first",
+                    "action": "exercise",
+                    "expected_json": "2",
+                }
+            ],
+            **changes,
+        }
+
+    old = run("base", design("regular"))
+    finding = "Honor the quota setting."
+    live = {
+        "review_id": "review-2",
+        "finding_review_id": "review-1",
+        "finding": finding,
+        "dispatch_condition": "mode",
+    }
+    variant = run("wide", design("wide"), **live)
+    raised = run("closed", design("closed"), **live)
+    swallowed = (
+        "from quota import limit\ndef exercise(mode,n): limit(n, mode='regular')"
+    )
+    constant = run("constant", design("regular", python=swallowed), **live)
+    ignored = run("unused", design("wide", python=swallowed), **live)
+    confounded_fixture = "from quota import limit\ndef exercise(mode,n): limit(n if mode=='regular' else n+1, mode=mode)"
+    confounded = [
+        run(mode + "_confounded", design(mode, python=confounded_fixture), **live)
+        for mode in ("regular", "wide")
+    ]
+    lost_mode = design("adjusted")
+    lost_mode["observations"][0]["expected_json"] = "4"
+    ignored_by_product = run("adjusted", lost_mode, **live)
+    state = "from quota import Quota\ndef exercise(mode,n):\n    q=Quota(); q.mode=mode; q.value()"
+    state_checks = []
+    for mode in ("regular", "wide"):
+        plan = design(mode, python=state)
+        plan["observations"][0]["function"] = "Quota.value"
+        state_checks.append(run(mode + "_state", plan, **live))
+    assert old["checks"][0]["actual"] == 2 and variant["checks"][0]["actual"] == 4
+    param = run(
+        "public",
+        {
+            "pytest": [
+                "test_public.py::test_limit",
+                "test_public.py::test_other_assert",
+                "test_public.py::test_setup",
+                "test_public.py::test_fixture_fault",
+                "test_public.py::test_swallowed",
+            ]
+        },
+    )
+    index = review_evidence_index(
+        [
+            {
+                "owner_attempt": 1,
+                "registered_request": {"request_id": r["request_id"]},
+                "result": r,
+            }
+            for r in (old, param)
+        ],
+        [
+            variant,
+            ignored,
+            raised,
+            constant,
+            ignored_by_product,
+            *state_checks,
+            *confounded,
+        ],
+        candidate=sha,
+        tree=tree,
+        repo=repo,
+    )
+    pair = {
+        "condition": "mode",
+        "control": "owner/1/base/value",
+        "contrast": "reviewer/review-2/wide/value",
+    }
+    assert contrast_evidence_error(pair, index, finding) is None
+    assert index[pair["contrast"]]["status"] == "failed"
+    swallowed_pair = {
+        **pair,
+        "control": "reviewer/review-2/constant/value",
+        "contrast": "reviewer/review-2/unused/value",
+    }
+    assert contrast_evidence_error(swallowed_pair, index, finding)
+    assert (
+        index[swallowed_pair["control"]]["candidate_calls"]
+        == index[swallowed_pair["contrast"]]["candidate_calls"]
+    )
+    ignored_pair = {**pair, "contrast": "reviewer/review-2/adjusted/value"}
+    assert contrast_evidence_error(ignored_pair, index, finding) is None
+    assert index[ignored_pair["contrast"]]["status"] == "failed"
+    assert (
+        index[ignored_pair["control"]]["candidate_calls"][0]["lines"]
+        == index[ignored_pair["contrast"]]["candidate_calls"][0]["lines"]
+    )
+    state_pair = {
+        **pair,
+        "control": "reviewer/review-2/regular_state/value",
+        "contrast": "reviewer/review-2/wide_state/value",
+    }
+    assert contrast_evidence_error(state_pair, index, finding) is None
+    assert (
+        index[state_pair["control"]]["actual"]
+        == index[state_pair["contrast"]]["actual"]
+        == 2
+    )
+    assert (
+        index[state_pair["control"]]["candidate_calls"][0]["arguments"]
+        == index[state_pair["contrast"]]["candidate_calls"][0]["arguments"]
+        == {}
+    )
+    assert contrast_evidence_error(
+        {
+            **pair,
+            "control": "reviewer/review-2/regular_confounded/value",
+            "contrast": "reviewer/review-2/wide_confounded/value",
+        },
+        index,
+        finding,
+    )
+    actual_raise = {**pair, "contrast": "reviewer/review-2/closed/value"}
+    assert contrast_evidence_error(actual_raise, index, finding) is None
+    assert index[actual_raise["contrast"]]["status"] == "failed"
+    assert index[actual_raise["contrast"]]["actual"] == {"raises": "KeyError"}
+    for changed in (
+        {"condition": "n"},
+        {"contrast": pair["control"]},
+        {"contrast": "reviewer/review-2/unused/value"},
+        {"contrast": "wrong-receipt"},
+    ):
+        assert contrast_evidence_error({**pair, **changed}, index, finding)
+    assert contrast_evidence_error(pair, index, "Another finding")
+    assert not review_evidence_index(
+        [], [variant], candidate="other", tree=tree, repo=repo
+    )
+    assert not review_evidence_index(
+        [], [variant], candidate=sha, tree="other", repo=repo
+    )
+
+    def phase_ref(check, case, assertion=None):
+        phase = param["checks"][check]["observation"]["phase_results"][case]
+        item = phase if assertion is None else phase["assertions"][assertion]
+        return "owner/1/public/" + item["ref_suffix"]
+
+    public = {
+        "condition": "mode",
+        "control": phase_ref(0, 0, 0),
+        "contrast": phase_ref(0, 1, 0),
+    }
+    assert contrast_evidence_error(public, index, finding)
+    assert contrast_evidence_error(
+        {**public, "control": phase_ref(4, 0, 0), "contrast": phase_ref(4, 1, 0)},
+        index,
+        finding,
+    )
+    assert index[public["contrast"]]["status"] == "failed"
+
+    from copy import deepcopy
+
+    missing = deepcopy(index)
+    missing[public["control"]]["assertions"].clear()
+    assert contrast_evidence_error(public, missing, finding)
+    two = deepcopy(index)
+    two[pair["contrast"]]["inputs"]["n"] = 3
+    assert contrast_evidence_error(pair, two, finding)
+
+    assert contrast_evidence_error(
+        {**public, "control": public["contrast"], "contrast": public["control"]},
+        index,
+        finding,
+    )
+    assert contrast_evidence_error(
+        {**public, "control": phase_ref(1, 0, 0), "contrast": phase_ref(1, 1, -1)},
+        index,
+        finding,
+    )
+    assert index[phase_ref(2, 0)]["status"] == "unverified"
+    assert (
+        param["checks"][3]["passed"] is False
+        and index[phase_ref(3, 0)]["status"] == "unverified"
+    )
+
+    # Reordering the actually collected calls leaves their assertion identities intact.
+    reordered = deepcopy(param)
+    reordered["checks"][0]["observation"]["phase_results"].reverse()
+    result = review_evidence_index(
+        [
+            {
+                "owner_attempt": 1,
+                "registered_request": {"request_id": "public"},
+                "result": reordered,
+            }
+        ],
+        [],
+        candidate=sha,
+        tree=tree,
+        repo=repo,
+    )
+    assert result[public["contrast"]] == index[public["contrast"]]
+    assert result[public["control"]] == index[public["control"]]

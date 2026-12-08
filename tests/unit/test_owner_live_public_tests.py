@@ -245,6 +245,23 @@ def test_owner_requests_real_checks_on_initial_and_repair_turns(
                 {
                     "outcome": "approved" if passed else "needs_work",
                     "summary": "Verified public command output",
+                    **(
+                        {
+                            "finding_dispositions": [
+                                {
+                                    "finding": 1,
+                                    "kind": "direct",
+                                    "rationale": "The registered public value check reads the requested file and expects its corrected contents.",
+                                    "evidence": [
+                                        f"owner/{host['runs'][0]['owner_attempt']}/{host['runs'][0]['registered_request']['request_id']}/live-value"
+                                    ],
+                                    "contrasts": [],
+                                }
+                            ]
+                        }
+                        if folder.name != "review-1"
+                        else {}
+                    ),
                     "findings": [] if passed else ["Fix feature.txt"],
                 },
                 None,
