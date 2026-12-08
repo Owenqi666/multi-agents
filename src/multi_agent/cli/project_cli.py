@@ -26,6 +26,7 @@ from multi_agent.store.project_store import ProjectStore
 
 from .main import data_directory
 from .project_consult import add_consult_parser, consult, reconcile_consultation
+from .project_owner import add_owner_parser, dispatch_owner
 from .project_stage import add_stage_parser, dispatch_stage
 from .runner import _tree_digest
 from .snapshot import _git, _resolve_commit, _string, freeze_repository, materialize
@@ -65,11 +66,18 @@ def add_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     )
     revise.add_argument("plan_id")
     revise.add_argument("--document", type=Path, required=True)
+    continuation = actions.add_parser(
+        "continue",
+        help="continue a saved plan in an independent copy of its repository",
+    )
+    continuation.add_argument("plan_id")
+    continuation.add_argument("--repo", type=Path, required=True)
     show = actions.add_parser(
         "show", help="read a project, consultation, confirmed goal, or plan version"
     )
     show.add_argument("version_id")
     add_stage_parser(actions)
+    add_owner_parser(actions)
 
 
 def _now() -> str:
@@ -263,16 +271,45 @@ def dispatch_project(args: argparse.Namespace) -> dict[str, Any]:
     if args.project_action == "consult":
         return consult(args, data_path)
     database = _database(data_path)
-    with ProjectStore(database) as store:
+    reading = (
+        args.project_action == "show"
+        or (args.project_action == "owner" and args.owner_action == "show")
+        or (
+            args.project_action == "stage"
+            and (
+                args.stage_action in {"show", "list", "review-delivery"}
+                or getattr(args, "revise_delivery", None) is not None
+            )
+        )
+    )
+    with (
+        ProjectStore.open_readonly(database) if reading else ProjectStore(database)
+    ) as store:
+        if args.project_action == "owner":
+            return dispatch_owner(args, store, database)
         if args.project_action == "stage":
             result = dispatch_stage(args, store, database)
-            if args.stage_action in ("start", "resume", "leaf", "integrate"):
-                if args.stage_action == "leaf":
+            if args.stage_action in (
+                "start",
+                "resume",
+                "leaf",
+                "integrate",
+                "review-delivery",
+                "review-scratch",
+            ):
+                if getattr(args, "revise_delivery", None) is not None:
+                    ready = result["verified"]
+                elif args.stage_action == "leaf":
                     ready = (
                         result["review_ready"]
                         if args.review_only
                         else result["candidate_verified"]
+                        or (result.get("scratch_delivery") or {}).get("verified")
                     )
+                elif args.stage_action == "review-scratch":
+                    ready = result["verified"]
+                elif args.stage_action == "review-delivery":
+                    ready = result["checks_passed"]
                 elif args.stage_action == "integrate":
                     ready = result["verification"] == "verified"
                 elif result["mode"] == "delegate":
@@ -292,6 +329,21 @@ def dispatch_project(args: argparse.Namespace) -> dict[str, Any]:
             return reconcile_consultation(store, data_path, args.consultation_id)
         if args.project_action == "plan":
             return _plan(args, store, data_path)
+        if args.project_action == "continue":
+            repo, common = _repository(args.repo, data_path)
+            source = store.show_plan(args.plan_id)
+            goal = source["goal"]
+            if str(common) == goal["git_common_dir"]:
+                raise ValueError("continuation requires an independent Git repository")
+            if (
+                _resolve_commit(repo, goal["baseline_commit"])
+                != goal["baseline_commit"]
+            ):
+                raise ValueError("continuation repository lacks the confirmed baseline")
+            identifier = store.continue_plan(
+                args.plan_id, str(repo), str(common), _now()
+            )
+            return store.show_plan(identifier)
         if args.project_action == "revise":
             document = parse_project_plan(
                 strict_json_loads(args.document.read_text(encoding="utf-8"))

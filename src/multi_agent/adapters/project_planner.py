@@ -20,8 +20,10 @@ from multi_agent.core.events import (
 )
 from multi_agent.core.planning import PlanningRequest
 from multi_agent.core.project_plan import ProjectPlan
+from multi_agent.core.workspaces import WorkspaceRecord
 
 from .base import Permission, SessionConfig, TurnHandle
+from .public_test_bridge import TestBridge
 from .runtime import RuntimeAdapter
 from .runtime_decode import RuntimeFailure
 
@@ -154,16 +156,27 @@ async def _run_project_turn[Document](
     output_schema: dict[str, Any],
     parse_output: Callable[[object], Document],
     role: str,
+    workspace: WorkspaceRecord | None = None,
+    public_tests: TestBridge | None = None,
 ) -> tuple[Document | None, dict[str, Any] | None, dict[str, Any]]:
-    adapter = RuntimeAdapter(
-        request.provider,
-        executable=executable,
-        timeout=timeout,
-        deadline_at=asyncio.get_running_loop().time() + timeout,
-        grace=grace,
-        log_dir=log_dir,
-        output_schema=output_schema,
-    )
+    options: dict[str, Any] = {
+        "executable": executable,
+        "timeout": timeout,
+        "deadline_at": asyncio.get_running_loop().time() + timeout,
+        "grace": grace,
+        "log_dir": log_dir,
+        "output_schema": output_schema,
+    }
+    if workspace is None:
+        adapter = RuntimeAdapter(request.provider, **options)
+        permission = Permission.READ_ONLY
+    else:
+        from .implementation_runtime import ImplementationRuntimeAdapter
+
+        adapter = ImplementationRuntimeAdapter(
+            request.provider, workspace=workspace, **options
+        )
+        permission = Permission.WORKSPACE_WRITE
     evidence: dict[str, Any] = {
         "cli_version": None,
         "session_id": None,
@@ -207,13 +220,16 @@ async def _run_project_turn[Document](
                 )
             )
         session = await adapter.start_session(
-            SessionConfig(request.model, request.effort, Permission.READ_ONLY, cwd)
+            SessionConfig(request.model, request.effort, permission, cwd)
         )
         turn = await adapter.submit_turn(session, prompt)
         consumer = asyncio.create_task(_capture_events(adapter, turn, evidence))
         cancellation_accepted = False
         try:
-            await asyncio.shield(consumer)
+            if public_tests is None:
+                await asyncio.shield(consumer)
+            else:
+                await public_tests.during(adapter, turn, consumer)
         except asyncio.CancelledError:
             try:
                 cancellation_accepted = await adapter.cancel(turn)

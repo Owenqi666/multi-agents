@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import signal
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
@@ -22,7 +22,11 @@ from multi_agent.adapters.base import (
     SessionConfig,
 )
 from multi_agent.adapters.ownership import LogOwnership
-from multi_agent.adapters.report_validation import REPORT_SCHEMA, validate_report
+from multi_agent.adapters.report_validation import (
+    ACCEPTANCE_REPORT_SCHEMA,
+    REPORT_SCHEMA,
+    validate_report,
+)
 from multi_agent.adapters.runtime import RuntimeAdapter
 from multi_agent.adapters.runtime_decode import RuntimeFailure
 from multi_agent.core import (
@@ -55,6 +59,15 @@ from multi_agent.store import ReviewStore
 from multi_agent.store.codec import encode_envelope
 
 from .prompt import (
+    ACCEPTANCE_CONFIRM_VERSION,
+    ACCEPTANCE_REVIEW_INSTRUCTION,
+    ACCEPTANCE_REVIEW_VERSION,
+    ACCEPTANCE_REVIEW_VERSIONS,
+    ACCEPTANCE_SCENARIO_INDEX,
+    ACCEPTANCE_SCENARIO_SIGNOFF,
+    BEHAVIOR_CONFIRM_VERSION,
+    BEHAVIOR_REVIEW_INSTRUCTION,
+    BEHAVIOR_REVIEW_VERSION,
     CONFIRM_PROMPT,
     CONFIRM_SCHEMA,
     CONFIRM_VERSION,
@@ -134,9 +147,67 @@ def validate_review_settings(
 
 
 def _review_protocol(
-    snapshot: ReviewInput, *, confirmation: bool = False
+    snapshot: ReviewInput,
+    *,
+    confirmation: bool = False,
+    frozen_version: str | None = None,
 ) -> tuple[str, str]:
     if isinstance(snapshot, IntegrationReviewInput):
+        if snapshot.acceptance_evidence is not None:
+            review_version = (
+                frozen_version
+                if frozen_version in ACCEPTANCE_REVIEW_VERSIONS
+                else ACCEPTANCE_REVIEW_VERSION
+            )
+            return (
+                (ACCEPTANCE_CONFIRM_VERSION if confirmation else review_version),
+                (
+                    INTEGRATION_CONFIRM_PROMPT
+                    if confirmation
+                    else INTEGRATION_REVIEW_PROMPT
+                )
+                + (
+                    BEHAVIOR_REVIEW_INSTRUCTION
+                    if snapshot.behavior_evidence is not None
+                    else ""
+                )
+                + (
+                    "\nUse the frozen per-criterion evidence when evaluating the listed findings. Return the requested confirmations.\n"
+                    if confirmation
+                    else ACCEPTANCE_REVIEW_INSTRUCTION
+                )
+                + (
+                    ACCEPTANCE_SCENARIO_SIGNOFF
+                    if not confirmation and review_version != "integration-review-v3"
+                    else ""
+                )
+                + (
+                    ACCEPTANCE_SCENARIO_INDEX
+                    if not confirmation and review_version == ACCEPTANCE_REVIEW_VERSION
+                    else ""
+                )
+                + (
+                    "\nFor this supplementary review, read behavior_evidence.prior_criterion_review. "
+                    "For each earlier gap compare the complete original criterion with the prior and new measured scenarios. "
+                    "In covered, identify which observations establish each closed gap. Keep every unsupported part in missing.\n"
+                    if not confirmation
+                    and isinstance(snapshot.behavior_evidence, Mapping)
+                    and "prior_criterion_review" in snapshot.behavior_evidence
+                    else ""
+                ),
+            )
+        if snapshot.behavior_evidence is not None:
+            return (
+                (
+                    BEHAVIOR_CONFIRM_VERSION,
+                    INTEGRATION_CONFIRM_PROMPT + BEHAVIOR_REVIEW_INSTRUCTION,
+                )
+                if confirmation
+                else (
+                    BEHAVIOR_REVIEW_VERSION,
+                    INTEGRATION_REVIEW_PROMPT + BEHAVIOR_REVIEW_INSTRUCTION,
+                )
+            )
         return (
             (INTEGRATION_CONFIRM_VERSION, INTEGRATION_CONFIRM_PROMPT)
             if confirmation
@@ -188,7 +259,10 @@ def new_review(
 
 def current_reports(state: RoundState) -> dict[str, dict[str, Any]]:
     return {
-        seat.config.key: validate_report(seat.attempts[-1].result)
+        seat.config.key: validate_report(
+            seat.attempts[-1].result,
+            acceptance=state.prompt_template_version in ACCEPTANCE_REVIEW_VERSIONS,
+        )
         for seat in state.seats
         if seat.attempts and seat.attempts[-1].status == AttemptStatus.SUCCEEDED
     }
@@ -413,7 +487,11 @@ async def execute_round(
     snapshot = snapshot_for(store, state.snapshot_id)
     ensure_external(directory, snapshot)
     confirmation = metadata["kind"] == "confirmation"
-    template_version, prompt = _review_protocol(snapshot, confirmation=confirmation)
+    template_version, prompt = _review_protocol(
+        snapshot,
+        confirmation=confirmation,
+        frozen_version=state.prompt_template_version,
+    )
     if state.prompt_template_version != template_version:
         raise ValueError("unsupported frozen prompt template version")
     parent_reports = (
@@ -462,7 +540,12 @@ async def execute_round(
         try:
             with TemporaryDirectory(prefix="multi-agent-review-") as temporary:
                 cwd = Path(temporary)
-                materialize_review_input(snapshot, cwd)
+                materialize_review_input(
+                    snapshot,
+                    cwd,
+                    list_criterion_scenarios=template_version
+                    == ACCEPTANCE_REVIEW_VERSION,
+                )
                 targets = targets_for(parent_reports, key) if confirmation else []
                 if confirmation:
                     (cwd / "confirmation-targets.json").write_text(
@@ -474,7 +557,11 @@ async def execute_round(
                     seat.config,
                     log_dir,
                     metadata,
-                    CONFIRM_SCHEMA if confirmation else REPORT_SCHEMA,
+                    CONFIRM_SCHEMA
+                    if confirmation
+                    else ACCEPTANCE_REPORT_SCHEMA
+                    if template_version in ACCEPTANCE_REVIEW_VERSIONS
+                    else REPORT_SCHEMA,
                 )
                 environment_task = asyncio.create_task(adapter.check_environment())
                 stopped = asyncio.create_task(stop_event.wait())
@@ -639,7 +726,11 @@ async def execute_round(
                         normalized = (
                             validate_confirmation(terminal.result, targets)
                             if confirmation
-                            else validate_report(terminal.result)
+                            else validate_report(
+                                terminal.result,
+                                acceptance=template_version
+                                in ACCEPTANCE_REVIEW_VERSIONS,
+                            )
                         )
                     except (ValueError, TypeError) as error:
                         terminal = Error(
@@ -802,6 +893,10 @@ def view_round(
         EXECUTED_CONFIRM_VERSION,
         INTEGRATION_REVIEW_VERSION,
         INTEGRATION_CONFIRM_VERSION,
+        BEHAVIOR_REVIEW_VERSION,
+        BEHAVIOR_CONFIRM_VERSION,
+        *ACCEPTANCE_REVIEW_VERSIONS,
+        ACCEPTANCE_CONFIRM_VERSION,
     ):
         result.update(
             assessment_scope="historical_frozen_input",

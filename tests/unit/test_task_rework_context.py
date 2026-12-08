@@ -1,10 +1,9 @@
 """Real frozen source boundaries; upstream setup is explicitly synthetic."""
 
-import ast
 import asyncio
+import hashlib
 import json
 import sqlite3
-import subprocess
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,12 +12,17 @@ import pytest
 import test_task_execution as implementations
 import test_task_prompt as prompt_helpers
 import test_task_review_cli as reviews
+import test_task_test_runner as candidate_helpers
 
 from multi_agent.cli import runner, task_context, task_prompt, task_rework
+from multi_agent.cli.integration_rework_runtime import prepare_integration_rework_actor
 from multi_agent.cli.review_inputs import load_review_input
+from multi_agent.cli.task_candidates import inspect_task_candidate
 from multi_agent.cli.task_runner import execute_task_attempt
 from multi_agent.cli.workspaces import executor_lock
+from multi_agent.core import project_roles
 from multi_agent.core.events import CancelRequested, thaw_json
+from multi_agent.core.integration import IntegrationMember
 from multi_agent.core.review_input import ExecutedLog
 from multi_agent.core.task_events import TaskEnvelope, TaskReworkStarted
 from multi_agent.core.task_execution import prepared_for_task, task_execution_json
@@ -126,6 +130,62 @@ def test_frontend_rework_uses_claude_and_cold_context_keeps_frozen_source(
         handle.claim()
 
 
+def test_historical_cross_tier_candidate_is_readable_but_no_new_task_or_integration_rework(
+    request, monkeypatch
+):
+    original_request = candidate_helpers.PlanningRequest
+
+    def historical_request(provider, model, effort):
+        return original_request(
+            provider,
+            "claude-fable-5-2" if model == "requested-drafter" else model,
+            effort,
+        )
+
+    with monkeypatch.context() as previous:
+        previous.setattr(candidate_helpers, "PlanningRequest", historical_request)
+        previous.setattr(project_roles, "_top_level_model", lambda *_: None)
+        old = request.getfixturevalue("reviewed")
+    feature = old.feature
+    with (
+        TaskReviewStore.open_readonly(feature.database) as store,
+        executor_lock(feature.repo) as lease,
+    ):
+        state = store.load_task("implementation")
+        assert (
+            store.load_task_provenance(
+                "implementation"
+            ).planning_input.draft_request.model
+            == "claude-fable-5-2"
+        )
+        assert (
+            state.current_attempt.request.decision.choice.model == "claude-sonnet-5-5"
+        )
+        assert (
+            inspect_task_candidate(store, "implementation", 1, lease).delivery
+            == feature.candidate.delivery
+        )
+        assert (
+            source(old, store, lease).candidate_commit
+            == feature.candidate.delivery.candidate
+        )
+        member = IntegrationMember(
+            "implementation",
+            "plan",
+            1,
+            store.load_task_input("implementation"),
+            feature.candidate.delivery,
+            (),
+        )
+        with pytest.raises(project_roles.ImplementationHandoffError):
+            prepare_integration_rework_actor(store, member)
+    with pytest.raises(project_roles.ImplementationHandoffError), launch(old):
+        pytest.fail("formal rework issued a forbidden new launch")
+    assert not (feature.base / "owned-rework").exists()
+    with TaskReviewStore.open_readonly(feature.database) as store:
+        assert store.load_task("implementation") == state
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -224,34 +284,15 @@ def test_task_rework_inline_handoff_keeps_full_binary_and_legacy_bytes(reviewed)
             "initial_workspace_digest": prepared.initial_workspace_digest,
         }
         legacy = task_prompt.task_prompt(original, **arguments)
-        # The committed pre-T52 AST supplies literal instructions only. No old
-        # executable code or current renderer is used to manufacture an oracle.
-        old = subprocess.run(
-            [
-                "git",
-                "show",
-                "e694d99a793cb079ac9b7fc1dc9aaef1bc78c64b:src/multi_agent/cli/task_prompt.py",
-            ],
-            cwd=reviews.test_runner_helpers.REPOSITORY,
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-        tree = ast.parse(old)
-        joined = next(
-            node.value
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Assign)
-            and any(
-                isinstance(target, ast.Name) and target.id == "instructions"
-                for target in node.targets
-            )
-        )
-        instructions = "".join(
-            node.value
-            if isinstance(node, ast.Constant)
-            else "implementation-managed-v1"
-            for node in joined.values
+        # Literal instructions from e694d99a:src/multi_agent/cli/task_prompt.py,
+        # with its version field set to implementation-managed-v1.
+        instructions = (
+            Path(__file__).resolve().parents[1]
+            / "fixtures/handoffs/pre-t52-implementation-instructions.txt"
+        ).read_bytes()
+        assert (
+            hashlib.sha256(instructions).hexdigest()
+            == "06ae77d80829a21c0e80b8584393381ca8bc9003e9ad8802e7b1c6b5ffd3676f"
         )
         payload = {
             "task_hash": original.card.task_hash,
@@ -269,7 +310,7 @@ def test_task_rework_inline_handoff_keeps_full_binary_and_legacy_bytes(reviewed)
         }
         assert (
             legacy.encode()
-            == (instructions + task_execution_json(payload) + "\n").encode()
+            == instructions + (task_execution_json(payload) + "\n").encode()
         )
         # The real source has passing commands; this renderer-only value adds a
         # trusted failed-result/log fixture to check complete handoff semantics.

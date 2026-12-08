@@ -31,6 +31,32 @@
       "provider": "claude",
       "model": "claude-opus-5-5",
       "effort": "high"
+    },
+    "delegation": {
+      "three-tier": {
+        "splitter": {
+          "provider": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "high"
+        },
+        "card_review": {
+          "provider": "claude",
+          "model": "claude-opus-5-5",
+          "effort": "high"
+        }
+      },
+      "two-tier": {
+        "splitter": {
+          "provider": "claude",
+          "model": "claude-fable-5-2",
+          "effort": "high"
+        },
+        "card_review": {
+          "provider": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "high"
+        }
+      }
     }
   },
   "read_only": false,
@@ -150,10 +176,57 @@
         "candidates": []
       },
       {
-        "id": "implementation",
-        "label": "实施",
+        "id": "stage_splitter",
+        "label": "中层拆卡",
         "families": [
           "Sol",
+          "Opus"
+        ],
+        "candidates": [
+          {
+            "family": "Opus",
+            "provider": "claude",
+            "model": "claude-opus-5-5",
+            "efforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "source": "workbench_preset",
+            "effort_source": "workbench_preset"
+          }
+        ]
+      },
+      {
+        "id": "top_level_splitter",
+        "label": "顶层拆卡",
+        "families": [
+          "Astra",
+          "Fable"
+        ],
+        "candidates": [
+          {
+            "family": "Fable",
+            "provider": "claude",
+            "model": "claude-fable-5-2",
+            "efforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "source": "workbench_preset",
+            "effort_source": "workbench_preset"
+          }
+        ]
+      },
+      {
+        "id": "leaf_executor",
+        "label": "末层子卡实施",
+        "families": [
           "Terra",
           "Sonnet"
         ],
@@ -175,14 +248,93 @@
         ]
       },
       {
-        "id": "fallback",
-        "label": "实施备选",
+        "id": "middle_executor",
+        "label": "中层子卡实施",
         "families": [
           "Sol",
+          "Opus"
+        ],
+        "candidates": [
+          {
+            "family": "Opus",
+            "provider": "claude",
+            "model": "claude-opus-5-5",
+            "efforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "source": "workbench_preset",
+            "effort_source": "workbench_preset"
+          }
+        ]
+      },
+      {
+        "id": "implementation",
+        "label": "实施",
+        "families": [
+          "Sol",
+          "Opus",
           "Terra",
           "Sonnet"
         ],
         "candidates": [
+          {
+            "family": "Opus",
+            "provider": "claude",
+            "model": "claude-opus-5-5",
+            "efforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "source": "workbench_preset",
+            "effort_source": "workbench_preset"
+          },
+          {
+            "family": "Sonnet",
+            "provider": "claude",
+            "model": "claude-sonnet-5-5",
+            "efforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "source": "workbench_preset",
+            "effort_source": "workbench_preset"
+          }
+        ]
+      },
+      {
+        "id": "fallback",
+        "label": "实施备选",
+        "families": [
+          "Sol",
+          "Opus",
+          "Terra",
+          "Sonnet"
+        ],
+        "candidates": [
+          {
+            "family": "Opus",
+            "provider": "claude",
+            "model": "claude-opus-5-5",
+            "efforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "source": "workbench_preset",
+            "effort_source": "workbench_preset"
+          },
           {
             "family": "Sonnet",
             "provider": "claude",
@@ -321,7 +473,9 @@
       "task_types": [],
       "applies_to": [
         "implementation",
-        "fallback"
+        "fallback",
+        "leaf_executor",
+        "middle_executor"
       ],
       "error": null
     }

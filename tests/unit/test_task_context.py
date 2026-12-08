@@ -24,8 +24,12 @@ from multi_agent.cli.task_context import (
     prepare_task_launch,
 )
 from multi_agent.cli.task_inputs import freeze_project_rules
+from multi_agent.cli.task_prompt import (
+    TASK_HANDOFF_VERSION,
+    TASK_IMPLEMENTATION_VERSION,
+)
 from multi_agent.cli.workspaces import executor_lock, inspect_workspace
-from multi_agent.core import Disposition
+from multi_agent.core import Disposition, handoff_routing, project_roles
 from multi_agent.core.dispatch import ImplementationChoice
 from multi_agent.core.events import Completed
 from multi_agent.core.planning import PlanningPhase
@@ -39,13 +43,14 @@ from multi_agent.core.task_execution import (
     task_execution_value,
 )
 from multi_agent.store.planning_store import PlanningStore
+from multi_agent.store.task_review_store import TaskReviewStore
 
 # Registration keeps the existing fixture's no-runtime-process guard active.
 project = contexts.project
 
 
 @pytest.fixture
-def bound(project):
+def bound(project, request):
     """Wrap, never weaken, the older fixture's deliberately unsafe baseline."""
     repo = project.repo
     (repo / "external-link").unlink()
@@ -53,18 +58,25 @@ def bound(project):
     (repo / "src/internal-link").symlink_to("code.py")
     (repo / "src/data.bin").write_bytes(b"\xff\x00binary\r\n")
     rules = repo / ".multi-agent/rules.yaml"
+    allowed_models = "claude-sonnet-5-5, claude-opus-4-8"
+    if getattr(request, "param", None) == "opus":
+        allowed_models += ", claude-opus-5-5"
     rules.write_text(
         rules.read_text().replace(
             "    default_effort: medium\n",
-            "    default_effort: medium\n"
-            "    allowed_models: [claude-sonnet-5-5, claude-opus-4-8]\n",
+            f"    default_effort: medium\n    allowed_models: [{allowed_models}]\n",
         )
     )
     contexts.git(repo, "add", "-A")
     contexts.git(repo, "commit", "--quiet", "-m", "safe task baseline")
     baseline = contexts.git(repo, "rev-parse", "HEAD")
+    drafts = {"opus": "claude-opus-5-5", "fable": "claude-fable-5-2"}
+    draft_model = drafts.get(
+        getattr(request, "param", None), project.value.draft_request.model
+    )
     value = replace(
         project.value,
+        draft_request=replace(project.value.draft_request, model=draft_model),
         frozen_rules=freeze_project_rules(repo, baseline),
         dependencies=tuple(
             replace(item, baseline_commit=baseline)
@@ -297,6 +309,10 @@ def test_task_preparation_freezes_inline_prompt_schema_and_policy(bound):
             "required_paths",
         }
         context = Path(prepared.context.path)
+        sealed = json.loads((context / ".task-context.json").read_text())
+        assert sealed["started"]["event"]["template_selection"] == task_execution_value(
+            current.request.template_selection
+        )
         assert (context / "prompt.txt").read_text() == prepared.prompt
         assert json.loads(
             (context / "output-schema.json").read_text()
@@ -589,8 +605,9 @@ def test_task_retry_reuses_exact_policy_and_dispatch_requires_first_values(
     assert load_state(bound)[1] == () and not bound.root.exists()
 
 
-def test_task_retry_reuses_exact_policy_and_dispatch(bound):
-    with launch(bound) as first:
+@pytest.mark.parametrize("version", [TASK_IMPLEMENTATION_VERSION, TASK_HANDOFF_VERSION])
+def test_task_retry_reuses_exact_policy_and_dispatch(bound, version):
+    with launch(bound, template_version=version) as first:
         assert first.prepared.dispatch_policy.fallbacks == bound.dispatch.fallbacks
         decision = first.store.load_task(
             "implementation"
@@ -604,6 +621,20 @@ def test_task_retry_reuses_exact_policy_and_dispatch(bound):
         )
         settle(first)
         first_workspace = first.prepared.workspace
+    other_version = (
+        TASK_HANDOFF_VERSION
+        if version == TASK_IMPLEMENTATION_VERSION
+        else TASK_IMPLEMENTATION_VERSION
+    )
+    with (
+        pytest.raises(ValueError, match="cannot change the implementation template"),
+        launch(
+            bound,
+            directory=bound.root.with_name("changed"),
+            template_version=other_version,
+        ),
+    ):
+        pytest.fail("retry changed its template")
     with launch(
         bound,
         directory=bound.root.with_name("retry"),
@@ -611,6 +642,12 @@ def test_task_retry_reuses_exact_policy_and_dispatch(bound):
         dispatch_policy=None,
     ) as second:
         assert second.attempt == 2
+        assert (
+            second.store.load_task(
+                "implementation"
+            ).current_attempt.request.prompt_template_version
+            == version
+        )
         assert (
             second.prepared.policy == bound.policy
             and second.prepared.dispatch_policy == bound.dispatch
@@ -1131,3 +1168,144 @@ def test_task_preparation_marker_close_failure_preserves_original_and_paths(
         launch(bound, directory=bound.root.with_name("bypass-close")),
     ):
         pytest.fail("marker close uncertainty was treated as stopped")
+
+
+@pytest.mark.parametrize("bound", ["opus"], indirect=True)
+def test_auto_uses_selected_fallback_and_retry_replays_first_version(bound):
+    opus = ImplementationChoice("claude-code", "claude-opus-4-8", "low")
+    sonnet = ImplementationChoice("claude-code", "claude-sonnet-5-5", "medium")
+    dispatch = TaskDispatchPolicy(None, opus, (sonnet,))
+    with launch(
+        bound,
+        dispatch_policy=dispatch,
+        template_version="auto",
+        unavailable=frozenset({(opus.provider, opus.model)}),
+    ) as first:
+        request = first.store.load_task("implementation").current_attempt.request
+        assert request.decision.requested == opus and request.decision.choice == sonnet
+        assert request.template_selection.reason == "auto_opus_sonnet"
+        assert request.prompt_template_version == TASK_HANDOFF_VERSION
+        settle(first)
+    with launch(
+        bound,
+        directory=bound.root.with_name("retry-change-of-actor"),
+        policy=None,
+        dispatch_policy=None,
+        unavailable=frozenset(),
+    ) as retry:
+        request = retry.store.load_task("implementation").current_attempt.request
+        assert request.decision.choice == opus
+        assert request.template_selection.reason == "frozen_retry"
+        assert request.prompt_template_version == TASK_HANDOFF_VERSION
+        inspect_task_context(retry.store, "implementation", 2, retry.lease)
+
+
+@pytest.mark.parametrize("bound", ["fable"], indirect=True)
+def test_managed_launch_and_retry_block_cross_tier_without_changing_frozen_record(
+    bound, monkeypatch
+):
+    lower = ImplementationChoice("claude-code", "claude-sonnet-5-5", "low")
+    middle = ImplementationChoice("claude-code", "claude-opus-4-8", "high")
+    for dispatch in (
+        TaskDispatchPolicy(requested=lower),
+        TaskDispatchPolicy(requested=middle, fallbacks=(lower,)),
+    ):
+        with (
+            pytest.raises(project_roles.ImplementationHandoffError),
+            launch(
+                bound,
+                dispatch_policy=dispatch,
+                unavailable=frozenset(),
+                template_version="v2",
+            ),
+        ):
+            pytest.fail("managed boundary issued a forbidden new launch")
+    assert not bound.root.exists() and not load_state(bound)[0].attempts
+    # Reserve an actual old failed attempt while the earlier tier policy is in effect.
+    with monkeypatch.context() as previous:
+        previous.setattr(project_roles, "_top_level_model", lambda *_: None)
+        with launch(
+            bound,
+            dispatch_policy=TaskDispatchPolicy(requested=middle, fallbacks=(lower,)),
+            unavailable=frozenset(),
+        ) as old:
+            settle(old)
+    state, history = load_state(bound)
+    assert (
+        state.phase.value == "failed"
+        and state.attempts[0].request.decision.choice == middle
+    )
+    second = bound.root.with_name("historical-retry")
+    with (
+        pytest.raises(project_roles.ImplementationHandoffError),
+        launch(
+            bound,
+            directory=second,
+            policy=None,
+            dispatch_policy=None,
+            unavailable=frozenset({(middle.provider, middle.model)}),
+        ),
+    ):
+        pytest.fail("retry used a cross-tier fallback from a historical dispatch chain")
+    assert not second.exists() and load_state(bound) == (state, history)
+    with (
+        TaskReviewStore.open_readonly(bound.database) as store,
+        executor_lock(bound.repo) as lease,
+    ):
+        inspect_task_context(store, "implementation", 1, lease)
+
+
+def test_stored_selection_reason_is_bound_to_the_started_envelope(bound):
+    with launch(bound, template_version="v1") as handle:
+        with sqlite3.connect(bound.database) as connection:
+            connection.execute(
+                """UPDATE task_history
+                   SET envelope = json_set(envelope, '$.event.template_selection.reason', 'auto_conservative')
+                   WHERE run_id = 'implementation' AND sequence = 1"""
+            )
+        with pytest.raises(ValueError, match="exact atomic managed pair"):
+            inspect_task_context(handle.store, "implementation", 1, handle.lease)
+
+
+@pytest.mark.parametrize("bound", ["opus"], indirect=True)
+def test_retry_after_route_promotion_preserves_original_conservative_seal(
+    bound, monkeypatch
+):
+    old_table = {
+        key: reason
+        for key, reason in handoff_routing._SHORT_ROUTES.items()
+        if reason == "auto_opus_sonnet"
+    }
+    choice = ImplementationChoice("claude-code", "claude-opus-5-5", "medium")
+    dispatch = TaskDispatchPolicy(None, choice, ())
+    with monkeypatch.context() as previous:
+        previous.setattr(handoff_routing, "_SHORT_ROUTES", old_table)
+        with launch(bound, dispatch_policy=dispatch) as first:
+            original = first.store.load_task("implementation").current_attempt.request
+            assert original.prompt_template_version == TASK_IMPLEMENTATION_VERSION
+            assert original.template_selection.reason == "auto_conservative"
+            raw = Path(first.prepared.context.path, "prompt.txt").read_bytes()
+            settle(first)
+            assert first.store.load_task("implementation").phase.value == "failed"
+    source = handoff_routing.handoff_source(bound.provenance, direct=False)
+    assert (
+        handoff_routing.first_handoff(None, source, original.decision)[0]
+        == TASK_HANDOFF_VERSION
+    )
+    with launch(
+        bound,
+        directory=bound.root.with_name("retry"),
+        policy=None,
+        dispatch_policy=None,
+    ) as retry:
+        task = retry.store.load_task("implementation")
+        historical = inspect_task_context(retry.store, "implementation", 1, retry.lease)
+        assert Path(historical.context.path, "prompt.txt").read_bytes() == raw
+        assert task.attempts[0].request == original
+        assert task.current_attempt.request.decision.choice == choice
+        assert (
+            task.current_attempt.request.prompt_template_version
+            == TASK_IMPLEMENTATION_VERSION
+        )
+        assert task.current_attempt.request.template_selection.reason == "frozen_retry"
+        inspect_task_context(retry.store, "implementation", 2, retry.lease)

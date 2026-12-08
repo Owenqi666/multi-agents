@@ -13,7 +13,13 @@ from multi_agent.core.state import Disposition, RoundState, RoundStatus, round_s
 from multi_agent.store import ReviewStore
 
 from . import runner
-from .prompt import INTEGRATION_CONFIRM_VERSION, INTEGRATION_REVIEW_VERSION
+from .prompt import (
+    ACCEPTANCE_CONFIRM_VERSION,
+    ACCEPTANCE_REVIEW_VERSIONS,
+    BEHAVIOR_CONFIRM_VERSION,
+    BEHAVIOR_REVIEW_VERSION,
+    INTEGRATION_CONFIRM_VERSION,
+)
 from .review_inputs import decode_review_input
 from .snapshot import _path, freeze_repository
 from .task_inputs import RULES_PATH
@@ -130,7 +136,10 @@ def _review_parent(
     metadata = runner.metadata_for(store, round_id)
     if (
         state.snapshot_id != expected.snapshot_id
-        or state.prompt_template_version != INTEGRATION_REVIEW_VERSION
+        or state.prompt_template_version
+        != runner._review_protocol(
+            expected, frozen_version=state.prompt_template_version
+        )[0]
         or metadata["kind"] != "review"
         or metadata["parent_round_id"] is not None
     ):
@@ -157,7 +166,14 @@ def _confirmation_state(
         metadata["kind"] != "confirmation"
         or metadata["parent_round_id"] != parent_id
         or child.snapshot_id != parent.snapshot_id
-        or child.prompt_template_version != INTEGRATION_CONFIRM_VERSION
+        or child.prompt_template_version
+        != (
+            ACCEPTANCE_CONFIRM_VERSION
+            if parent.prompt_template_version in ACCEPTANCE_REVIEW_VERSIONS
+            else BEHAVIOR_CONFIRM_VERSION
+            if parent.prompt_template_version == BEHAVIOR_REVIEW_VERSION
+            else INTEGRATION_CONFIRM_VERSION
+        )
         or tuple(seat.config for seat in child.seats)
         != runner.confirmation_seats(parent)
         or any(
@@ -202,10 +218,30 @@ def inspect_integration_review(
         or not assessment["tests"]["executed_by_workbench"]
     ):
         raise ValueError("integration requires a complete executed review")
-    if require_ready and (
-        assessment["status"] != "ready" or assessment["tests"]["status"] != "passed"
-    ):
-        raise ValueError("integration requires passing tests and a ready review")
+    frozen = expected.to_dict()
+    gate = frozen.get("acceptance_evidence")
+    if gate is not None:
+        from multi_agent.core.acceptance_assessment import adjudicate
+
+        gate = adjudicate(
+            gate,
+            assessment["reports"],
+            (s.config.key for s in parent.seats),
+            behavior_evidence=frozen.get("behavior_evidence"),
+        )
+        view["acceptance_evidence"] = gate
+    if require_ready:
+        from .acceptance_evidence import refusal
+
+        reason = refusal(
+            gate,
+            behavior_passed=expected.behavior_passed,
+            review_status=assessment["status"],
+        )
+        if reason:
+            raise ValueError(reason)
+        if assessment["tests"]["status"] != "passed":
+            raise ValueError("integration requires passing tests and a ready review")
     return view
 
 
@@ -251,6 +287,7 @@ def select_rework_member(
     review: dict[str, Any],
     *,
     target_protected: tuple[str, ...] = (),
+    allow_scope_owner: bool = False,
 ) -> tuple[IntegrationMember, tuple[dict[str, Any], ...]]:
     """Require every blocking finding to authorize rework by the same member."""
     assessment = review["assessment"]
@@ -272,6 +309,15 @@ def select_rework_member(
             raise ValueError("integration rework requires verified blocking references")
         path = _path(finding["path"])
         owners = _path_owners(record, path)
+        if not owners and allow_scope_owner:
+            owners = tuple(
+                member
+                for member in record.members
+                if any(
+                    path_matches(path, pattern)
+                    for pattern in member.task_input.card.write_scope
+                )
+            )
         if len(owners) != 1:
             possible = (
                 ", ".join(member.task_input.card.id for member in owners) or "none"

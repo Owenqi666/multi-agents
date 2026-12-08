@@ -14,7 +14,7 @@ from multi_agent.adapters.base import (
 from multi_agent.adapters.implementation_runtime import ImplementationRuntimeAdapter
 from multi_agent.adapters.ownership import RuntimeOwnershipReceipt
 from multi_agent.adapters.runtime_decode import RuntimeFailure
-from multi_agent.core.dispatch import ImplementationChoice, resolve_dispatch
+from multi_agent.core.dispatch import ImplementationChoice
 from multi_agent.core.events import (
     AdapterEvent,
     Completed,
@@ -34,6 +34,7 @@ from multi_agent.core.integration_rework_execution import (
     IntegrationReworkActor,
     IntegrationReworkOutcome,
 )
+from multi_agent.core.project_roles import resolve_implementation_handoff
 from multi_agent.core.review_input import IntegrationReviewInput
 from multi_agent.core.task_execution import (
     prepared_for_task,
@@ -44,6 +45,7 @@ from multi_agent.core.workspaces import WorkspaceRecord
 from multi_agent.job_activity import observe, start_actor
 from multi_agent.store.task_review_store import TaskReviewStore
 
+from .planning_evidence import frozen_implementation_planner
 from .task_context import (
     _check_lease,
     _Database,
@@ -104,13 +106,18 @@ def prepare_integration_rework_actor(
             "integration repair requires a managed original implementation"
         )
     dispatch = prepared.dispatch_policy
-    decision = resolve_dispatch(
+    planner, reported = frozen_implementation_planner(
+        store, store.load_task_provenance(member.task_run_id)
+    )
+    decision = resolve_implementation_handoff(
+        planner,
         member.task_input.card,
         member.task_input.frozen_rules,
         task_type=dispatch.task_type,
         requested=dispatch.requested,
         fallbacks=dispatch.fallbacks,
         unavailable=frozenset(current.request.decision.unavailable_models),
+        reported_planner_model=reported,
     )
     if (
         decision != current.request.decision
@@ -566,6 +573,9 @@ async def execute_integration_rework(
     stop: asyncio.Event,
 ) -> IntegrationReworkOutcome:
     """Settle one owned reporter before returning its unpublished repair."""
+    with TaskReviewStore.open_readonly(database) as store:
+        if prepare_integration_rework_actor(store, member) != actor:
+            raise ValueError("integration repair actor differs from its frozen member")
     start_actor(
         "integration",
         record.integration_id,

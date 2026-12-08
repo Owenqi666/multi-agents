@@ -5,14 +5,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import re
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from multi_agent.core.dispatch import ImplementationChoice, resolve_dispatch
+from multi_agent.core.dispatch import ImplementationChoice
+from multi_agent.core.handoff_routing import TEMPLATE_CHOICES, normalize_template
 from multi_agent.core.integration import IntegrationCandidate
 from multi_agent.core.planning import PlanningInput, PlanningPhase, PlanningRequest
 from multi_agent.core.planning_execution import (
@@ -26,6 +26,11 @@ from multi_agent.core.project_plan import (
     StagePlan,
     StageRun,
 )
+from multi_agent.core.project_roles import (
+    resolve_implementation_handoff,
+    split_topology,
+    stage_roles,
+)
 from multi_agent.store.integration_store import IntegrationStore
 from multi_agent.store.project_store import ProjectStore
 
@@ -33,9 +38,11 @@ from .integration_cli import inspect_integration_candidate
 from .integration_git import read_ref
 from .integration_verification import verification_view
 from .planning_context import capture_planning_policy
+from .planning_evidence import frozen_implementation_planner
 from .planning_inputs import validate_planning_input
 from .planning_runner import execute_planning_attempt
 from .snapshot import _git, _resolve_commit
+from .stage_scratch import allocate_stage_scratch, verified_stage_scratch
 from .task_cli import _PLAN_INPUTS, _interruptible, _plan, _program, _run, view_task
 from .task_inputs import RULES_PATH, freeze_project_rules
 
@@ -47,23 +54,52 @@ def add_stage_parser(
         "stage", help="claim or read stages of a saved project plan"
     )
     operations = stage.add_subparsers(dest="stage_action", required=True)
-    start = operations.add_parser(
-        "start", help="have Sol plan a direct or delegated stage"
+    inherit = operations.add_parser(
+        "inherit-acceptance",
+        help="verify and carry an accepted stage into an independent continuation",
     )
+    inherit.add_argument("plan_id")
+    inherit.add_argument("stage_id")
+    inherit.add_argument("--source-database", type=Path, required=True)
+    start = operations.add_parser("start", help="plan a direct or delegated stage")
     start.add_argument("plan_id")
     start.add_argument("stage_id")
     start.add_argument("--mode", choices=("direct", "delegate"), default="direct")
     start.add_argument(
+        "--stage-scratch",
+        action="store_true",
+        help="keep the repository read-only and give delegated cards a stage-owned scratch directory",
+    )
+    start.add_argument(
+        "--implementation-template",
+        choices=TEMPLATE_CHOICES,
+        help="freeze the first implementation template for a direct stage",
+    )
+    start.add_argument(
         "--baseline", help="choose a commit containing all verified prerequisites"
     )
     start.add_argument(
-        "--sol", nargs=2, metavar=("MODEL", "EFFORT"), default=("gpt-6.2-sol", "high")
+        "--topology",
+        choices=("three-tier", "two-tier"),
+        help="delegation topology (default: three-tier)",
+    )
+    leads = start.add_mutually_exclusive_group()
+    leads.add_argument("--sol", nargs=2, metavar=("MODEL", "EFFORT"))
+    leads.add_argument(
+        "--splitter",
+        nargs=3,
+        metavar=("PROVIDER", "MODEL", "EFFORT"),
+        help="select the model that splits a delegated stage",
     )
     start.add_argument(
         "--card-review",
         nargs=3,
         metavar=("PROVIDER", "MODEL", "EFFORT"),
-        default=("claude", "claude-opus-5-5", "high"),
+    )
+    start.add_argument(
+        "--continue-member",
+        type=Path,
+        help="project the original reviewed member of an archived rejected integration",
     )
     start.add_argument("--codex-bin")
     start.add_argument("--claude-bin")
@@ -93,12 +129,63 @@ def add_stage_parser(
         help="choose this leaf's reviewer on first claim; defaults to the stage reviewer",
     )
     leaf.add_argument("--baseline")
-    leaf.add_argument("--review-only", action="store_true")
     leaf.add_argument(
+        "--scratch-contract",
+        type=Path,
+        help="freeze an operator-owned interpreter and output contract for an approved scratch leaf",
+    )
+    launch = leaf.add_mutually_exclusive_group()
+    launch.add_argument("--review-only", action="store_true")
+    launch.add_argument("--implementation-template", choices=TEMPLATE_CHOICES)
+    correction = leaf.add_mutually_exclusive_group()
+    correction.add_argument(
+        "--revise",
+        action="store_true",
+        help="send one rejected leaf to its original splitter for revision and independent review",
+    )
+    correction.add_argument(
         "--refreeze",
         action="store_true",
         help="review a previously unbound leaf against changed upstream candidates",
     )
+    correction.add_argument("--revise-delivery", type=Path, metavar="FEEDBACK")
+    leaf.add_argument("--revision-directory", type=Path)
+    leaf.add_argument("--revision-provider-bin", type=Path)
+    leaf.add_argument(
+        "--parent-revision",
+        type=Path,
+        help="use this sealed delivery revision as the editing base",
+    )
+    leaf.add_argument(
+        "--revision-scope",
+        type=Path,
+        help="restrict edits to selected inclusive parent line ranges in a JSON file",
+    )
+    review_scratch = operations.add_parser(
+        "review-scratch",
+        help="independently review and accept current verified scratch deliveries",
+    )
+    review_scratch.add_argument("stage_run_id")
+    review_scratch.add_argument(
+        "--seat", nargs=3, required=True, metavar=("PROVIDER", "MODEL", "EFFORT")
+    )
+    accept = operations.add_parser(
+        "accept-scratch",
+        help="accept an independently reviewed scratch stage in this continuation",
+    )
+    accept.add_argument("stage_run_id")
+    accept.add_argument("card_id")
+    accept.add_argument("--source-data-dir", type=Path, required=True)
+    accept.add_argument("--revision-directory", type=Path, required=True)
+    accept.add_argument("--approval", type=Path, required=True)
+    accept.add_argument("--approval-sha256", required=True)
+    review_delivery = operations.add_parser(
+        "review-delivery", help="check a scratch report against its frozen findings"
+    )
+    review_delivery.add_argument("stage_run_id")
+    review_delivery.add_argument("card_id")
+    review_delivery.add_argument("--spec", type=Path, required=True)
+    review_delivery.add_argument("--revision-directory", type=Path)
     integrate = operations.add_parser(
         "integrate",
         help="integrate all current verified candidates for one delegated stage",
@@ -185,7 +272,7 @@ def stage_view(store: ProjectStore, database: Path, stage: StageRun) -> dict[str
         tests, review = _test_and_review(task, set(planning["card"]["test_refs"]))
     return {
         "kind": "project_stage",
-        **asdict(stage),
+        **stage.to_dict(),
         "goal_id": goal_id,
         "task_run_id": task_run_id,
         "candidate": candidate,
@@ -223,7 +310,22 @@ def _prerequisite_run(
         previous = source["document"]
         previous_stages = {item["stage_id"]: item for item in previous["stages"]}
         if (
-            source["goal"]["goal_id"] != plan["goal"]["goal_id"]
+            (
+                source["goal"]["goal_id"] != plan["goal"]["goal_id"]
+                and not (
+                    plan.get("origin") == "continuation"
+                    and plan["evidence"]["source_goal_id"] == source["goal"]["goal_id"]
+                    and source["document"] == plan["document"]
+                    and all(
+                        source["goal"][key] == plan["goal"][key]
+                        for key in (
+                            "baseline_commit",
+                            "original_goal",
+                            "confirmed_goal",
+                        )
+                    )
+                )
+            )
             or previous["architecture"] != document["architecture"]
             or previous["shared_interfaces"] != document["shared_interfaces"]
             or any(
@@ -248,6 +350,32 @@ def _prerequisites(
             raise ValueError(
                 f"stage {identifier} has no verified delivery for plan {plan_id}"
             )
+        if run.scratch_identity is not None:
+            from multi_agent.core.planning import planning_hash
+
+            from .scratch_prerequisite import accepted_stage
+
+            proof = accepted_stage(store, run.stage_run_id)
+            if proof is None:
+                raise ValueError(
+                    f"stage {identifier} requires an accepted scratch delivery"
+                )
+            dependencies.append(
+                StageDependency(
+                    stage_id=identifier,
+                    stage_run_id=run.stage_run_id,
+                    plan_id=run.plan_id,
+                    scratch=planning_hash(proof),
+                    scratch_baseline=run.execution_baseline,
+                )
+            )
+            continue
+        from .project_continuation import inherited_dependency
+
+        carried = inherited_dependency(store, plan_id, run)
+        if carried is not None:
+            dependencies.append(carried)
+            continue
         result = stage_view(store, database, run)
         if not result["review_satisfied"]:
             raise ValueError(
@@ -369,19 +497,25 @@ def _execution_baseline(
     dependencies: tuple[StageDependency, ...],
     revision: str | None,
 ) -> tuple[str, tuple[StageDependency, ...]]:
-    candidates = tuple(dict.fromkeys(item["candidate"] for item in dependencies))
+    candidates = tuple(
+        dict.fromkeys(item["candidate"] for item in dependencies if "candidate" in item)
+    )
     choices = (
         (_resolve_commit(repo, revision),)
         if revision is not None
         else candidates or (plan_base,)
     )
     for chosen in choices:
-        if not _contains(repo, chosen, plan_base):
+        if not _contains(repo, chosen, plan_base) or any(
+            not _contains(repo, chosen, item["scratch_baseline"])
+            for item in dependencies
+            if "scratch_baseline" in item
+        ):
             continue
         missing = tuple(
             item
             for item in dependencies
-            if not _contains(repo, chosen, item["candidate"])
+            if "candidate" in item and not _contains(repo, chosen, item["candidate"])
         )
         if not missing:
             return chosen, dependencies
@@ -432,6 +566,8 @@ def _handoff(
         if delegate
         else "Implement only selected_stage from the confirmed project plan below. "
     )
+    if any("scratch" in item for item in dependencies):
+        instruction += "Read the approved stage artifacts in stage-inputs/ in this context as reference data for the selected stage. "
     return (
         instruction
         + (
@@ -445,6 +581,73 @@ def _handoff(
         )
         + json.dumps(context, ensure_ascii=False, sort_keys=True)
     )
+
+
+class StageClaimConflict(ValueError):
+    """A repeat start conflicts with the saved claim."""
+
+
+def resolve_stage_claim(
+    store: ProjectStore,
+    plan_id: str,
+    stage_id: str,
+    mode: str,
+    *,
+    topology: str | None,
+    sol: PlanningRequest | None,
+    splitter: PlanningRequest | None,
+    reviewer: PlanningRequest | None,
+    implementation_template: str | None = None,
+    stage_scratch: bool = False,
+) -> tuple[StageRun | None, PlanningRequest, PlanningRequest]:
+    """Resolve both first starts and repeated starts against the exact frozen roles."""
+    if stage_scratch and mode != "delegate":
+        raise ValueError("stage scratch requires delegated mode")
+    if implementation_template is not None and mode != "direct":
+        raise ValueError(
+            "an implementation template on stage start requires direct mode"
+        )
+    existing = store.find_stage(plan_id, stage_id)
+    if existing is not None:
+        if existing.mode != mode:
+            raise StageClaimConflict(
+                f"stage has already been claimed in {existing.mode} mode"
+            )
+        frozen = store.load_planning_input(existing.planning_run_id)
+        if stage_scratch and existing.scratch_identity is None:
+            raise StageClaimConflict(
+                "an existing stage retains its frozen write destination"
+            )
+        if implementation_template is not None and normalize_template(
+            implementation_template
+        ) != (existing.implementation_template or "v1"):
+            raise StageClaimConflict(
+                "a direct stage retains its frozen implementation template"
+            )
+        saved_topology = (
+            split_topology(frozen.draft_request) if mode == "delegate" else None
+        )
+        selections = (
+            (topology, saved_topology),
+            (splitter, frozen.draft_request),
+            (sol, frozen.draft_request),
+            (reviewer, frozen.review_request),
+        )
+        if any(value is not None and value != saved for value, saved in selections):
+            raise StageClaimConflict(
+                "an existing stage retains its frozen topology, planner and card reviewer"
+            )
+        topology = saved_topology
+        reviewer = frozen.review_request
+        if sol is None and splitter is None:
+            if existing.mode == "delegate":
+                splitter = frozen.draft_request
+            else:
+                sol = frozen.draft_request
+    lead, reviewer = stage_roles(
+        mode, topology=topology, splitter=splitter, sol=sol, reviewer=reviewer
+    )
+    return existing, lead, reviewer
 
 
 def _start(
@@ -461,10 +664,34 @@ def _start(
     )
     if selected is None:
         raise ValueError(f"unknown stage {args.stage_id} in plan {args.plan_id}")
-    existing = store.find_stage(args.plan_id, args.stage_id)
+    existing, lead, reviewer = resolve_stage_claim(
+        store,
+        args.plan_id,
+        args.stage_id,
+        args.mode,
+        topology=args.topology,
+        splitter=PlanningRequest(*args.splitter) if args.splitter else None,
+        sol=PlanningRequest("codex", *args.sol) if args.sol else None,
+        reviewer=PlanningRequest(*args.card_review) if args.card_review else None,
+        implementation_template=args.implementation_template,
+        stage_scratch=args.stage_scratch,
+    )
+    from .continued_member import freeze_member, source_request
+
+    request_path = getattr(args, "continue_member", None)
+    request = source_request(request_path) if request_path else None
+    if request and (args.mode != "delegate" or args.stage_scratch):
+        raise ValueError(
+            "archived member continuation requires a delegated repository stage"
+        )
     if existing is not None:
-        if existing.mode != args.mode:
-            raise ValueError(f"stage has already been claimed in {existing.mode} mode")
+        saved = store.continued_member(existing.stage_run_id)
+        if request and (not saved or saved["source"] != request):
+            raise ValueError(
+                "existing stage has a different archived continuation source"
+            )
+        if existing.scratch_identity is not None:
+            verified_stage_scratch(store, existing.stage_run_id)
         return stage_view(store, database, existing)
     goal = plan["goal"]
     repo, common = _repository(Path(goal["repository"]), database.parent)
@@ -474,13 +701,8 @@ def _start(
     baseline, dependencies = _execution_baseline(
         repo, common, database, goal["baseline_commit"], dependencies, args.baseline
     )
-    sol = PlanningRequest("codex", *args.sol)
-    if re.fullmatch(r"gpt-\d+(?:\.\d+)*-sol", sol.model) is None:
-        raise ValueError("the stage planner must be an explicit GPT Sol model")
-    reviewer = PlanningRequest(*args.card_review)
-    if (sol.provider, sol.model) == (reviewer.provider, reviewer.model):
-        raise ValueError("the independent card reviewer must use a distinct model")
-    frozen = freeze_project_rules(repo, baseline)
+    rules = freeze_project_rules(repo, baseline)
+    stage_run_id = f"stage-{uuid4().hex}"
     value = PlanningInput(
         _handoff(
             args.plan_id,
@@ -491,14 +713,34 @@ def _start(
             dependencies,
             delegate=args.mode == "delegate",
         ),
-        frozen,
-        sol,
+        rules,
+        lead,
         reviewer,
+        scratch_workspace_id=stage_run_id if args.stage_scratch else None,
     )
     validate_planning_input(value, configured_roles=True)
     policy = _capture_policy(args)
+    continued = (
+        freeze_member(
+            store,
+            database,
+            args.plan_id,
+            args.stage_id,
+            baseline,
+            value,
+            policy,
+            request,
+        )
+        if request
+        else None
+    )
+    scratch = (
+        allocate_stage_scratch(database, stage_run_id, repo, common)
+        if args.stage_scratch
+        else None
+    )
     record = StageRun(
-        f"stage-{uuid4().hex}",
+        stage_run_id,
         args.plan_id,
         args.stage_id,
         uuid4().hex,
@@ -506,9 +748,20 @@ def _start(
         baseline,
         dependencies,
         datetime.now(UTC).isoformat(),
+        implementation_template=normalize_template(args.implementation_template)
+        if args.mode == "direct"
+        else None,
+        scratch_identity=scratch[1] if scratch else None,
     )
-    store.reserve_stage(record, value)
+    try:
+        store.reserve_stage(record, value, continued_member=continued)
+    except Exception:
+        if scratch is not None:
+            scratch[0].rmdir()
+        raise
 
+    if continued:
+        return stage_view(store, database, record)
     return _prepare_stage(store, database, record, repo, policy)
 
 
@@ -554,17 +807,25 @@ def _implement(
 ) -> dict[str, Any]:
     state = store.load_planning(record.planning_run_id)
     if (
-        state.phase != PlanningPhase.READY
+        state.phase not in (PlanningPhase.READY, PlanningPhase.BOUND)
         or state.card is None
         or record.dispatch_error
+        or (
+            state.bound_task_run_id
+            and store.load_task(state.bound_task_run_id).attempts
+        )
     ):
         return stage_view(store, database, record)
     policy = prepared_attempts(state)[0].policy
-    sol = state.planning_input.draft_request
+    sol, reported = frozen_implementation_planner(store, state)
     choice = ImplementationChoice(sol.provider, sol.model, sol.effort)
     try:
-        resolve_dispatch(
-            state.card, state.planning_input.frozen_rules, requested=choice
+        resolve_implementation_handoff(
+            sol,
+            state.card,
+            state.planning_input.frozen_rules,
+            requested=choice,
+            reported_planner_model=reported,
         )
     except ValueError as error:
         paths = ", ".join(state.card.write_scope)
@@ -580,6 +841,7 @@ def _implement(
             directory=database.parent / f"{record.stage_run_id}-implementation",
             planning_run_id=record.planning_run_id,
             retry=False,
+            implementation_template=record.implementation_template,
             task_type=None,
             implementation=(choice.provider, choice.model, choice.effort),
             fallback=None,
@@ -601,6 +863,10 @@ def _resume(
 ) -> dict[str, Any]:
     from .project_cli import _repository
 
+    if store.continued_member(record.stage_run_id):
+        return stage_view(store, database, record)
+    if record.scratch_identity is not None:
+        verified_stage_scratch(store, record.stage_run_id)
     state = store.load_planning(record.planning_run_id)
     if args.prepare and (
         state.phase != PlanningPhase.PENDING
@@ -613,7 +879,9 @@ def _resume(
     supplied = (args.codex_bin, args.claude_bin, args.timeout, args.grace)
     if any(item is not None for item in supplied) and not args.prepare:
         raise ValueError("execution settings require an unprepared stage and --prepare")
-    if state.bound_task_run_id or record.dispatch_error:
+    if (
+        state.bound_task_run_id and store.load_task(state.bound_task_run_id).attempts
+    ) or record.dispatch_error:
         return stage_view(store, database, record)
     goal = store.show_plan(record.plan_id)["goal"]
     repo, common = _repository(Path(goal["repository"]), database.parent)
@@ -625,7 +893,7 @@ def _resume(
                 "the first attempt was never prepared; resume using --prepare"
             )
         return _prepare_stage(store, database, record, repo, _capture_policy(args))
-    if state.phase != PlanningPhase.READY:
+    if state.phase not in (PlanningPhase.READY, PlanningPhase.BOUND):
         _, status = _plan(
             argparse.Namespace(
                 database=database,
@@ -640,11 +908,83 @@ def _resume(
     return _implement(store, database, record, repo)
 
 
+def list_stage_views(store: ProjectStore, plan_id: str) -> dict[str, Any]:
+    stages = []
+    for record in store.list_stages(plan_id):
+        item: dict[str, Any] = record.to_dict()
+        if record.mode == "delegate":
+            frozen = store.load_planning_input(record.planning_run_id)
+            item["topology"] = split_topology(frozen.draft_request)
+        stages.append(item)
+    return {"kind": "project_stages", "plan_id": plan_id, "stages": stages}
+
+
 def dispatch_stage(
     args: argparse.Namespace, store: ProjectStore, database: Path
 ) -> dict[str, Any]:
+    if args.stage_action == "inherit-acceptance":
+        from .project_continuation import inherit_acceptance
+
+        return inherit_acceptance(
+            store, database, args.plan_id, args.stage_id, args.source_database
+        )
+    if args.stage_action == "review-scratch":
+        from .scratch_stage_review import review_stage
+
+        return review_stage(args, store, database)
+    if args.stage_action == "accept-scratch":
+        from .scratch_prerequisite import accept_scratch
+
+        return accept_scratch(args, store)
     if args.stage_action == "start":
         return _start(args, store, database)
+    if args.stage_action == "review-delivery":
+        from .scratch_review import run_cli
+
+        return run_cli(args, store)
+    if (
+        args.stage_action == "leaf"
+        and getattr(args, "revise_delivery", None) is not None
+    ):
+        from .scratch_revision import revise_delivery
+
+        if (
+            any(
+                getattr(args, k, None) is not None
+                for k in (
+                    "scratch_contract",
+                    "implementation_template",
+                    "card_review",
+                    "implementation",
+                    "baseline",
+                )
+            )
+            or args.review_only
+        ):
+            raise ValueError(
+                "delivery revision retains its approved card, implementation and scope"
+            )
+        if not args.revision_directory:
+            raise ValueError(
+                "a directed delivery revision requires --revision-directory"
+            )
+        return revise_delivery(
+            store,
+            args.stage_run_id,
+            args.card_id,
+            args.revise_delivery,
+            args.revision_directory,
+            args.revision_provider_bin,
+            args.parent_revision,
+            args.revision_scope,
+        )
+    if args.stage_action == "leaf" and (
+        getattr(args, "revision_directory", None)
+        or getattr(args, "revision_provider_bin", None)
+        or getattr(args, "parent_revision", None)
+        or getattr(args, "revision_scope", None)
+    ):
+        raise ValueError("revision settings require --revise-delivery")
     if args.stage_action == "leaf":
         from .project_delegation import launch_leaf
 
@@ -659,8 +999,4 @@ def dispatch_stage(
         )
     if args.stage_action == "show":
         return stage_view(store, database, store.load_stage(args.stage_run_id))
-    return {
-        "kind": "project_stages",
-        "plan_id": args.plan_id,
-        "stages": [asdict(item) for item in store.list_stages(args.plan_id)],
-    }
+    return list_stage_views(store, args.plan_id)

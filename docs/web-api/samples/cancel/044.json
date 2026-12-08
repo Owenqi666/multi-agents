@@ -160,6 +160,14 @@
           "started_at": "2000-01-01T00:01:03.000000+00:00",
           "environment": null,
           "managed": true,
+          "template_selection": {
+            "source_kind": "delegated",
+            "planner_provider": "codex",
+            "planner_model": "gpt-6.2-sol",
+            "reported_planner_model": null,
+            "request": "auto",
+            "reason": "auto_conservative"
+          },
           "kind": "task_attempt_started"
         },
         "runtime": {
@@ -225,6 +233,14 @@
             "started_at": "2000-01-01T00:01:03.000000+00:00",
             "environment": null,
             "managed": true,
+            "template_selection": {
+              "source_kind": "delegated",
+              "planner_provider": "codex",
+              "planner_model": "gpt-6.2-sol",
+              "reported_planner_model": null,
+              "request": "auto",
+              "reason": "auto_conservative"
+            },
             "kind": "task_attempt_started"
           },
           {
@@ -338,7 +354,7 @@
               ],
               "executable_sha256": "3000010000000000000000000000000000000000000000000000000000000000",
               "max_attempts": 2,
-              "timeout": 180.0,
+              "timeout": 300.0,
               "grace": 2.0
             },
             "dispatch_policy": {

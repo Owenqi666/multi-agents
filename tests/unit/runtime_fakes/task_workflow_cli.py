@@ -6,6 +6,7 @@ import os
 import runpy
 import sys
 import time
+import tomllib
 from pathlib import Path
 
 executable = Path(sys.argv[0])
@@ -61,6 +62,66 @@ def implement(prompt):
 
 source = Path("planning-input.json")
 role = settings["role"]
+if role == "acceptance-control":
+    # One frozen executable serves a whole stage. Only the model transports
+    # are scripted; the registered test transport launches the real command.
+    if source.is_file() and "frozen_rules" in json.loads(source.read_text()):
+        role = settings["role"] = "stage-delegate"
+    elif Path("review-input.json").is_file():
+        role = "review"
+        gate = json.loads(Path("review-input.json").read_text())["acceptance_evidence"]
+        rows = []
+        for row in gate["rows"]:
+            ids = [s["id"] for o in row["obligations"] for s in o["scenarios"]]
+            observed = {
+                item["id"]: item["actual"]
+                for item in gate["observations"]
+                if "actual" in item
+            }
+            complete = {
+                "Uppercase a nonempty name": "BOB",
+                "preserve an empty name": "",
+            } == {
+                obligation["text"]: observed.get(scenario["id"])
+                for obligation in row["obligations"]
+                for scenario in obligation["scenarios"]
+            }
+            rows.append(
+                {
+                    **{k: row[k] for k in ("task_run_id", "task_hash", "ordinal")},
+                    "coverage": "complete" if complete else "partial",
+                    "covered": "Observed " + ", ".join(ids),
+                    "scenarios": list(dict.fromkeys(ids)),
+                    "missing": []
+                    if complete
+                    else ["No empty-input return was observed."],
+                }
+            )
+        settings["report"] = {
+            "summary": "Offline fixture review",
+            "findings": settings.get("failure_findings", [])
+            if any(r["status"] == "failed" for r in gate["rows"])
+            else [],
+            "criterion_assessments": rows,
+        }
+    elif provider == "codex":
+        config_file = Path(os.environ["CODEX_HOME"]) / "config.toml"
+        if (
+            config_file.is_file()
+            and tomllib.loads(config_file.read_text()).get("default_permissions")
+            == "multi-agent-independent-tests"
+        ):
+            raise SystemExit(runpy.run_path(settings["test_transport"])["main"]())
+        role = "review"
+    else:
+        role = "implementation"
+        if arguments[:1] == ["-p"]:
+            records = map(
+                json.loads, Path(settings["capture"]).read_text().splitlines()
+            )
+            settings["task_hash"] = [
+                r["report"]["task_hash"] for r in records if r["kind"] == "leaf-review"
+            ][-1]
 if role == "stage-direct":
     if source.is_file():
         role = "planning"
@@ -81,7 +142,10 @@ if role in ("planning", "stage-delegate") and source.is_file():
             "depends_on": [item["task_id"] for item in frozen["dependencies"]],
             "interface_contracts": [],
             "deliverables": ["The requested frontend status"],
-            "acceptance_criteria": ["The complete named build and test suite passes"],
+            "acceptance_criteria": settings.get(
+                "acceptance_criteria",
+                ["The complete named build and test suite passes"],
+            ),
             "test_refs": ["build", "test"],
             "open_questions": [],
             "proposed_tests": [],
@@ -106,6 +170,16 @@ if role in ("planning", "stage-delegate") and source.is_file():
             if settings.get("decision") == "needs_revision"
             else [],
         }
+    if arguments[:1] == ["-p"] and arguments[1].startswith(
+        "Implement the reviewed external-artifact card"
+    ):
+        report = settings["scratch_response"]
+        capture(
+            "scratch-delivery",
+            prompt=arguments[1],
+            model=arguments[arguments.index("--model") + 1],
+            tools=arguments[arguments.index("--tools") + 1],
+        )
     os.environ["FAKE_RUNTIME_REPORT"] = json.dumps(report)
     if settings["role"] == "stage-delegate" and arguments[:1] in (
         ["-p"],

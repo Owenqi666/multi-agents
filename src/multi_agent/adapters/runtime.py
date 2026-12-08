@@ -521,6 +521,13 @@ class RuntimeAdapter(Adapter):
             raise
         return handle
 
+    def turn_process_group(self, turn: TurnHandle) -> int | None:
+        """The native process group owned by this turn, while it is running."""
+        process = self._turns[turn].process
+        return (
+            process.child.pid if process and process.child.returncode is None else None
+        )
+
     def _observe(self, state: _Turn, event: AdapterEvent) -> None:
         if state.redactor is not None:
             if isinstance(event, Error):

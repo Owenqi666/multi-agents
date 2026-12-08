@@ -716,6 +716,13 @@ OLD_TABLES = (
     "task_planning_provenance",
 )
 NEW_TABLES = {
+    "scratch_stage_acceptances",
+    "continued_stage_acceptances",
+    "continued_member_contracts",
+    "integration_acceptance_plans",
+    "scratch_leaf_deliveries",
+    "scratch_execution_contracts",
+    "scratch_fork_providers",
     "task_test_stages",
     "task_test_attempts",
     "task_test_history",
@@ -730,6 +737,7 @@ NEW_TABLES = {
     "project_plans",
     "project_stage_runs",
     "project_stage_leaves",
+    "project_leaf_revisions",
     "project_planning_sources",
     "project_consultations",
     "project_consultation_seats",
@@ -856,7 +864,10 @@ def test_task_test_v4_to_v5_preserves_all_original_schema_and_values(tmp_path):
     assert {"text", "blob"} <= observed_types
     for _ in range(2):
         with TaskTestStore(path) as store:
-            assert store._connection.execute("PRAGMA user_version").fetchone()[0] == 14
+            assert (
+                store._connection.execute("PRAGMA user_version").fetchone()[0]
+                == database._migration_scripts()[-1][0]
+            )
             assert (
                 store._connection.execute("PRAGMA foreign_key_check").fetchall() == []
             )
@@ -906,7 +917,10 @@ def test_task_test_failed_v5_migration_rolls_back_schema_version_and_rows(
         } == set(OLD_TABLES)
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
     with TaskTestStore(path) as recovered:
-        assert recovered._connection.execute("PRAGMA user_version").fetchone()[0] == 14
+        assert (
+            recovered._connection.execute("PRAGMA user_version").fetchone()[0]
+            == database._migration_scripts()[-1][0]
+        )
     assert raw_legacy(path) == before
 
 

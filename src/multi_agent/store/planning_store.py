@@ -20,6 +20,7 @@ from multi_agent.core.planning_events import (
     PlanningExecutionPrepared,
     PlanningTaskBound,
 )
+from multi_agent.core.project_roles import validate_projected_roles
 from multi_agent.core.snapshot import FrozenSnapshot
 from multi_agent.core.task_state import TaskInput
 from multi_agent.core.tasks import TaskCard
@@ -43,6 +44,20 @@ from .task_store import TaskStore
 
 class PlanningStore(TaskStore):
     """One caller-owned connection; all state updates share their history transaction."""
+
+    def direct_stage_preference(self, planning_run_id: str) -> tuple[bool, str | None]:
+        """Read the saved direct-stage preference without migrating archived stores."""
+        version = self._connection.execute("PRAGMA user_version").fetchone()[0]
+        if version < 10:
+            return False, None
+        column = "implementation_template" if version >= 15 else "NULL"
+        row = self._connection.execute(
+            f"SELECT {column} FROM project_stage_runs WHERE mode = 'direct' AND planning_run_id = ?",
+            (planning_run_id,),
+        ).fetchone()
+        if row is None:
+            return False, None
+        return True, row[0]
 
     def is_linked_correction(self, run_id: str) -> bool:
         if self._connection.execute("PRAGMA user_version").fetchone()[0] < 14:
@@ -88,6 +103,8 @@ class PlanningStore(TaskStore):
         review_anchor: FindingAnchor | None = None,
     ) -> str | None:
         """Create the requested plan, returning the prior ID if the same correction already exists."""
+        if planning_input.scratch_workspace_id is not None:
+            raise ValueError("scratch planning requires a host-reserved project stage")
         with self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             if review_anchor is not None:
@@ -180,16 +197,17 @@ class PlanningStore(TaskStore):
                 "planning-review-v2",
                 "planning-draft-v3",
                 "planning-review-v3",
+                "planning-draft-v7",
+                "planning-draft-scratch-v1",
             )
             and expected_history_length is None
         ):
-            raise ValueError("v2 reservation requires a history prefix")
+            raise ValueError("feedback-aware reservation requires a history prefix")
         with self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             state = self._read_planning(run_id)
             if state.projection is not None:
-                assert state.card is not None
-                self.require_latest_projection(run_id, state.card.id, state.projection)
+                self.require_latest_projection(run_id, state)
             if expected_history_length is not None:
                 history = self._read_planning_history(run_id)
                 if (
@@ -289,11 +307,12 @@ class PlanningStore(TaskStore):
         with self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             state = self._read_planning(planning_run_id)
-            if state.projection is not None:
-                assert state.card is not None
-                self.require_latest_projection(
-                    planning_run_id, state.card.id, state.projection
+            if state.planning_input.scratch_workspace_id is not None:
+                raise ValueError(
+                    "scratch leaves cannot be bound to Git implementation tasks"
                 )
+            if state.projection is not None:
+                self.require_latest_projection(planning_run_id, state)
             provenance = state.provenance()
             if (
                 expected_plan_hash is not None
@@ -348,6 +367,62 @@ class PlanningStore(TaskStore):
                 raise KeyError(task_run_id)
             return decode_planning_provenance(row["payload"])
 
+    def delegated_stage_baseline(self, stage_run_id: str) -> str:
+        row = self._connection.execute(
+            "SELECT execution_baseline FROM project_stage_runs WHERE stage_run_id = ? AND mode = 'delegate'",
+            (stage_run_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("unknown delegated stage")
+        return str(row[0])
+
+    def leaf_revision(self, stage_run_id: str, card_id: str) -> dict[str, str] | None:
+        if self._connection.execute("PRAGMA user_version").fetchone()[0] < 16:
+            return None
+        row = self._connection.execute(
+            """SELECT rejected_planning_run_id, split_run_id, blocked_reason FROM project_leaf_revisions
+               WHERE stage_run_id = ? AND card_id = ?""",
+            (stage_run_id, card_id),
+        ).fetchone()
+        return (
+            {key: v for key, v in dict(row).items() if v is not None}
+            if row is not None
+            else None
+        )
+
+    def continued_stage_handoff(self, stage_run_id: str) -> PlanningInput:
+        row = self._connection.execute(
+            """SELECT p.input_payload FROM project_stage_runs s
+               JOIN planning_runs p ON p.run_id=s.planning_run_id
+               JOIN continued_member_contracts c ON c.stage_run_id=s.stage_run_id
+               WHERE s.stage_run_id=?""",
+            (stage_run_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("no continued stage for this leaf")
+        return decode_planning_input(row[0])
+
+    def is_continued_split_revision(self, run_id: str) -> bool:
+        if self._connection.execute("PRAGMA user_version").fetchone()[0] < 23:
+            return False
+        return (
+            self._connection.execute(
+                """SELECT 1 FROM project_leaf_revisions r JOIN continued_member_contracts c
+               USING(stage_run_id) WHERE r.split_run_id = ?""",
+                (run_id,),
+            ).fetchone()
+            is not None
+        )
+
+    def continued_member(self, stage_run_id: str) -> dict[str, Any] | None:
+        if self._connection.execute("PRAGMA user_version").fetchone()[0] < 23:
+            return None
+        row = self._connection.execute(
+            "SELECT proof FROM continued_member_contracts WHERE stage_run_id = ?",
+            (stage_run_id,),
+        ).fetchone()
+        return json.loads(row[0]) if row else None
+
     def projection_matches_stage(
         self, planning_run_id: str, card_id: str, projection: ProjectedDraft
     ) -> bool:
@@ -362,16 +437,68 @@ class PlanningStore(TaskStore):
                  )""",
             (planning_run_id, projection.stage_run_id, card_id),
         ).fetchone()
-        return row is not None and row["planning_run_id"] == projection.split_run_id
+        if row is None:
+            return False
+        if row["planning_run_id"] == projection.split_run_id:
+            return True
+        continued = self.continued_member(projection.stage_run_id)
+        if continued:
+            if continued["card_id"] != card_id:
+                return False
+            if continued["split_run_id"] == projection.split_run_id:
+                return True
+        revision = self.leaf_revision(projection.stage_run_id, card_id)
+        return (
+            revision is not None and revision["split_run_id"] == projection.split_run_id
+        )
 
     def require_latest_projection(
-        self, planning_run_id: str, card_id: str, projection: ProjectedDraft
+        self, planning_run_id: str, state: PlanningState
     ) -> None:
-        if not self.projection_matches_stage(planning_run_id, card_id, projection):
+        card, projection = state.card, state.projection
+        assert card is not None and projection is not None
+        if not self.projection_matches_stage(planning_run_id, card.id, projection):
             raise ValueError(
                 "the projected card is not the current leaf of its parent stage"
             )
+        parent = decode_planning_input(
+            self._planning_row(projection.split_run_id)["input_payload"]
+        )
+        if parent.scratch_workspace_id != state.planning_input.scratch_workspace_id or (
+            (card.write_scope_root == "stage_scratch")
+            != (parent.scratch_workspace_id is not None)
+        ):
+            raise ValueError(
+                "projected scratch capability differs from its frozen split"
+            )
+        validate_projected_roles(
+            parent.draft_request, state.planning_input, projection.executor, card
+        )
         self.require_current_projection_dependencies(projection)
+
+    def require_scratch_source(self, run_id: str, state: PlanningState) -> None:
+        workspace = state.planning_input.scratch_workspace_id
+        if workspace is None:
+            return
+        owner = self._connection.execute(
+            "SELECT planning_run_id FROM project_stage_runs WHERE stage_run_id = ? AND mode = 'delegate'",
+            (workspace,),
+        ).fetchone()
+        if owner is not None:
+            if state.split and (
+                run_id == owner["planning_run_id"]
+                or self._connection.execute(
+                    "SELECT 1 FROM project_leaf_revisions WHERE stage_run_id = ? AND split_run_id = ?",
+                    (workspace, run_id),
+                ).fetchone()
+            ):
+                return
+            if state.projection and state.projection.stage_run_id == workspace:
+                self.require_latest_projection(run_id, state)
+                return
+        raise ValueError(
+            "planning run has no delegated claim to this scratch workspace"
+        )
 
     def require_current_projection_dependencies(
         self, projection: ProjectedDraft
@@ -379,13 +506,38 @@ class PlanningStore(TaskStore):
         checked: set[str] = set()
 
         def check(source: ProjectedDraft) -> None:
+            for artifact in source.scratch_dependencies or ():
+                upstream = self._read_planning(artifact.planning_run_id)
+                if (
+                    upstream.projection is None
+                    or upstream.projection.stage_run_id != source.stage_run_id
+                    or upstream.planning_input.scratch_workspace_id
+                    != source.stage_run_id
+                    or upstream.phase != PlanningPhase.READY
+                    or upstream.card is None
+                    or upstream.card.id != artifact.card_id
+                    or not self.projection_matches_stage(
+                        artifact.planning_run_id, artifact.card_id, upstream.projection
+                    )
+                ):
+                    raise ValueError(
+                        f"scratch prerequisite {artifact.card_id} changed after review"
+                    )
+            continued = (
+                self.continued_member(source.stage_run_id)
+                if source.dependencies
+                else None
+            )
+            dependency_stage = (
+                continued["source_stage"] if continued else source.stage_run_id
+            )
             for expected in source.dependencies:
                 upstream = self._read_planning(expected.planning_run_id)
                 task = self._read_task(expected.task_run_id)
                 candidate = task.current_candidate
                 if (
                     upstream.projection is None
-                    or upstream.projection.stage_run_id != source.stage_run_id
+                    or upstream.projection.stage_run_id != dependency_stage
                     or not self.projection_matches_stage(
                         expected.planning_run_id, expected.card_id, upstream.projection
                     )

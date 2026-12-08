@@ -13,8 +13,9 @@ from multi_agent.core.integration import IntegrationCandidate, IntegrationRecord
 from multi_agent.core.integration_rework import IntegrationReworkRequest
 from multi_agent.core.integration_rework_execution import IntegrationReworkOutcome
 from multi_agent.core.integration_verification import IntegrationReviewLink
+from multi_agent.core.review_input import measured_repair_checks
 from multi_agent.core.state import Disposition
-from multi_agent.core.task_execution import task_execution_value
+from multi_agent.core.task_execution import task_execution_hash, task_execution_value
 from multi_agent.store.integration_store import IntegrationStore
 
 from . import runner
@@ -84,9 +85,20 @@ def _run_integration_rework(
     record: IntegrationRecord,
     database: _Database,
     round_id: str,
+    *,
+    continue_current: bool = False,
+    defer_review: bool = False,
+    behavior_evidence: Path | None = None,
 ) -> tuple[dict[str, Any], int]:
     prior = store.integration_rework(record.integration_id)
-    if prior is not None:
+    if continue_current and (
+        prior is None or prior["child_id"] != record.integration_id
+    ):
+        return _stop_result(
+            "budget_exhausted",
+            "continued repair requires a new, previously repaired current child",
+        )
+    if not continue_current and prior is not None:
         return _stop_result(
             "budget_exhausted",
             f"the lineage already reserved rework {prior['rework_id']}",
@@ -100,7 +112,7 @@ def _run_integration_rework(
             link, database, lease
         )
         attempt = _current_test(store, record, link.test_attempt)
-        source = _review_input(record, attempt, lease, database)
+        source = _review_input(record, attempt, lease, database, store=store)
         parent = inspect_integration_candidate(record)
         with runner.execution_lock(directory):
             checkpoint = store.integration_review_checkpoint(link.round_id)
@@ -109,8 +121,45 @@ def _run_integration_rework(
             )
             protected = attempt.request.rules.rules.protected_paths
             member, findings = select_rework_member(
-                record, reviewed, target_protected=protected
+                record,
+                reviewed,
+                target_protected=protected,
+                allow_scope_owner=bool(continue_current or behavior_evidence),
             )
+            dispatch_findings = findings
+            packet = task_execution_value(source.behavior_evidence)
+            if behavior_evidence:
+                from .behavior_evidence import read_behavior_evidence
+
+                runner.ensure_external(behavior_evidence, source)
+                packet = read_behavior_evidence(behavior_evidence, parent.commit)
+            if (
+                packet is not None
+                or continue_current
+                or source.acceptance_evidence is not None
+            ):
+                checks = measured_repair_checks(
+                    packet or {}, (item["finding"] for item in findings)
+                )
+                if not checks:
+                    raise ValueError(
+                        "rework needs a finding-bound measured public counterexample and passing controls"
+                    )
+                dispatch_findings = (
+                    *findings,
+                    {
+                        "host_behavior_observation": {
+                            "candidate": parent.commit,
+                            "evidence_sha256": task_execution_hash(packet),
+                            "checks": checks,
+                        }
+                    },
+                )
+                # Preserve the original packet for audit, including other stage observations.
+                findings = (
+                    *findings,
+                    {"host_behavior_observation": packet, "repair_checks": checks},
+                )
             actor = prepare_integration_rework_actor(store, member)
             review_settings = runner.metadata_for(store, link.round_id)
             seats = tuple(seat.config for seat in store.load_round(link.round_id).seats)
@@ -129,7 +178,9 @@ def _run_integration_rework(
                 freeze_json(task_execution_value(actor)),
                 tuple(freeze_json(item) for item in findings),
             )
-            store.reserve_integration_rework(record, request)
+            store.reserve_integration_rework(
+                record, request, continue_current=continue_current
+            )
 
             async def execute(stop: asyncio.Event) -> IntegrationReworkOutcome:
                 return await execute_integration_rework(
@@ -141,7 +192,7 @@ def _run_integration_rework(
                     member=member,
                     actor=actor,
                     source=source,
-                    findings=findings,
+                    findings=dispatch_findings,
                     stop=stop,
                 )
 
@@ -223,10 +274,10 @@ def _run_integration_rework(
             attempt.request.policy,
         )
         result["retest"] = tested
-        if code:
+        if code or defer_review:
             return result, code
         new_attempt = _current_test(store, child)
-        new_source = _review_input(child, new_attempt, lease, database)
+        new_source = _review_input(child, new_attempt, lease, database, store=store)
         _, rereviewed, code = run_integration_review_cycle(
             store,
             child,
@@ -270,7 +321,16 @@ def manual_rework(
     record: IntegrationRecord,
     database: _Database,
 ) -> tuple[dict[str, Any], int]:
-    result, code = _run_integration_rework(store, lease, record, database, args.review)
+    result, code = _run_integration_rework(
+        store,
+        lease,
+        record,
+        database,
+        args.review,
+        continue_current=args.continue_current,
+        defer_review=args.defer_verification,
+        behavior_evidence=args.behavior_evidence,
+    )
     return {
         "operation": "rework",
         "integration_id": record.integration_id,

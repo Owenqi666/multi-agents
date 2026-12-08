@@ -25,6 +25,18 @@ export const TIERS: TierDef[] = [
   { label: '阶段与复核', lanes: [['sol', 'Sol'], ['opus', 'Opus']] },
   { label: '子卡实施', lanes: [['terra', 'Terra'], ['sonnet', 'Sonnet']] },
 ];
+
+export function tiersFor(story: Story): TierDef[] {
+  if (story.delegationTopology !== 'two-tier') return TIERS;
+  const observed = new Set(story.beats.flatMap((b) => b.holders.map((h) => h.tone)));
+  const other = TIERS[2]!.lanes.filter(([tone]) => observed.has(tone));
+  return [
+    { label: '顶层拆卡', lanes: TIERS[0]!.lanes },
+    { label: '中层实施', lanes: TIERS[1]!.lanes },
+    ...(other.length ? [{ label: '其他席位', lanes: other }] : []),
+  ];
+}
+
 const RAILS: [Tone, string][] = [['you', '你'], ['bench', '工作台']];
 
 const MIN_GUTTER = 172;
@@ -130,8 +142,9 @@ export class WeaveRenderer implements StageRenderer {
     box.dataset.layout = 'w';
     const cs = getComputedStyle(box);
     const inner = box.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
-    const tierW = Math.max(...TIERS.map((tier) => this.meter.width(tx(tier.label), 'sub')));
-    const names = [...TIERS.flatMap((tier) => tier.lanes.map(([, label]) => tx(label))), ...RAILS.map(([, label]) => tx(label)), tx('未认出')];
+    const tiers = tiersFor(this.story);
+    const tierW = Math.max(...tiers.map((tier) => this.meter.width(tx(tier.label), 'sub')));
+    const names = [...tiers.flatMap((tier) => tier.lanes.map(([, label]) => tx(label))), ...RAILS.map(([, label]) => tx(label)), tx('未认出')];
     const nameW = Math.max(...names.map((name) => this.meter.width(name, 'sub') * 1.18));
     this.glyphX = Math.ceil(30 + tierW + 16);
     this.nameX = this.glyphX + 12;
@@ -150,14 +163,14 @@ export class WeaveRenderer implements StageRenderer {
     this.lanes.clear();
     let y = top + LANE / 2;
     const tierSpans: { label: string; y1: number; y2: number }[] = [];
-    TIERS.forEach((tier, t) => {
+    tiers.forEach((tier, t) => {
       const y1 = y;
       tier.lanes.forEach(([key, label], k) => {
         this.lanes.set(key, { key, label, y });
         if (k < tier.lanes.length - 1) y += LANE;
       });
       tierSpans.push({ label: tier.label, y1, y2: y });
-      y += LANE + (t < TIERS.length - 1 ? TIER_GAP : 0);
+      y += LANE + (t < tiers.length - 1 ? TIER_GAP : 0);
     });
     const axisBottom = y - LANE / 2;
     const usesUnknown = beats.some((b) => b.holders.some((h) => !this.lanes.has(h.tone) && h.tone !== 'you' && h.tone !== 'bench'));

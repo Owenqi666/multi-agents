@@ -33,6 +33,7 @@
     "dependencies": [],
     "created_at": "2000-01-01T00:00:27.000000+00:00",
     "dispatch_error": null,
+    "implementation_template": "auto",
     "goal_id": "goal-10000080000000000000000000000000",
     "task_run_id": "10000100000000000000000000000000",
     "candidate": "2000002000000000000000000000000000000000",
@@ -291,7 +292,10 @@
                   "model_efforts": {
                     "claude-fable-5-2": [
                       "low",
-                      "high"
+                      "medium",
+                      "high",
+                      "xhigh",
+                      "max"
                     ],
                     "claude-haiku-5-5": [
                       "low",
@@ -299,23 +303,41 @@
                     ],
                     "claude-opus-5-5": [
                       "low",
-                      "high"
+                      "medium",
+                      "high",
+                      "xhigh",
+                      "max"
                     ],
                     "claude-sonnet-5-5": [
                       "low",
-                      "high"
+                      "medium",
+                      "high",
+                      "xhigh",
+                      "max"
                     ],
                     "gpt-6.1-sol": [
                       "low",
-                      "high"
+                      "medium",
+                      "high",
+                      "xhigh",
+                      "max",
+                      "ultra"
                     ],
                     "gpt-6.1-terra": [
                       "low",
-                      "high"
+                      "medium",
+                      "high",
+                      "xhigh",
+                      "max",
+                      "ultra"
                     ],
                     "gpt-6.2-astra": [
                       "low",
-                      "high"
+                      "medium",
+                      "high",
+                      "xhigh",
+                      "max",
+                      "ultra"
                     ],
                     "gpt-6.2-luna": [
                       "low",
@@ -323,7 +345,11 @@
                     ],
                     "gpt-6.2-sol": [
                       "low",
-                      "high"
+                      "medium",
+                      "high",
+                      "xhigh",
+                      "max",
+                      "ultra"
                     ]
                   },
                   "models": [
@@ -748,6 +774,14 @@
             "started_at": "2000-01-01T00:00:31.000000+00:00",
             "environment": null,
             "managed": true,
+            "template_selection": {
+              "source_kind": "project_direct",
+              "planner_provider": "codex",
+              "planner_model": "gpt-6.2-sol",
+              "reported_planner_model": null,
+              "request": "auto",
+              "reason": "auto_conservative"
+            },
             "kind": "task_attempt_started"
           },
           "runtime": {
@@ -818,6 +852,14 @@
               "started_at": "2000-01-01T00:00:31.000000+00:00",
               "environment": null,
               "managed": true,
+              "template_selection": {
+                "source_kind": "project_direct",
+                "planner_provider": "codex",
+                "planner_model": "gpt-6.2-sol",
+                "reported_planner_model": null,
+                "request": "auto",
+                "reason": "auto_conservative"
+              },
               "kind": "task_attempt_started"
             },
             {
@@ -961,7 +1003,10 @@
                 "model_efforts": {
                   "claude-fable-5-2": [
                     "low",
-                    "high"
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max"
                   ],
                   "claude-haiku-5-5": [
                     "low",
@@ -969,23 +1014,41 @@
                   ],
                   "claude-opus-5-5": [
                     "low",
-                    "high"
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max"
                   ],
                   "claude-sonnet-5-5": [
                     "low",
-                    "high"
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max"
                   ],
                   "gpt-6.1-sol": [
                     "low",
-                    "high"
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max",
+                    "ultra"
                   ],
                   "gpt-6.1-terra": [
                     "low",
-                    "high"
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max",
+                    "ultra"
                   ],
                   "gpt-6.2-astra": [
                     "low",
-                    "high"
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max",
+                    "ultra"
                   ],
                   "gpt-6.2-luna": [
                     "low",
@@ -993,7 +1056,11 @@
                   ],
                   "gpt-6.2-sol": [
                     "low",
-                    "high"
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max",
+                    "ultra"
                   ]
                 },
                 "models": [

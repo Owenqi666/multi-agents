@@ -1116,7 +1116,17 @@ def _planning_validate(
         if envelope.stage != "draft" or not state.split:
             raise ValueError("only a split draft can validate a collection")
         result = cast(dict[str, Any], thaw_json(current.runtime.result))
-        cards = tuple(TaskCard.from_dict(item) for item in result["cards"])
+        from .tasks import CONTINUED_AMEND_VERSION, apply_reviewed_amendment
+
+        cards: tuple[TaskCard, ...]
+        if current.request.prompt_template_version == CONTINUED_AMEND_VERSION:
+            cards = (
+                apply_reviewed_amendment(
+                    state.planning_input.requirements, result["cards"]
+                ),
+            )
+        else:
+            cards = tuple(TaskCard.from_dict(item) for item in result["cards"])
         if cards != event.cards:
             raise ValueError("validated split differs from the current runtime result")
         updated = replace(state, phase=PlanningPhase.READY)

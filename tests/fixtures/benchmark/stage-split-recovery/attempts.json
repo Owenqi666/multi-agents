@@ -1,0 +1,113 @@
+{
+  "archive": "workflow-repaired-20261201",
+  "attempts": {
+    "p1-initial": {
+      "case": "P1",
+      "stage": "baseline-ledger",
+      "attempt": 1,
+      "execution": "runs/P1/W/state/workbench-run/product/stage-8c414e0084244124a1fa963612af3cfd-planning-de149428769c4eefb54d898ce9a6341e/logs/draft-1-2f8bec8f723e49419ff735fd3fd07c05/execution.json",
+      "execution_sha256": "01bdcba28b0377f79933a163c0d3d5fdd0ce86c5ef6334b8ddbb29e1fef3a435",
+      "native_log": "codex-761403dbed4c404094bf007624f1d399.jsonl",
+      "native_sha256": "48b3eae69a717083865304886101fef95c7e84143940d3520b2f7c8d592c0ac0",
+      "terminal_result": {
+        "cards": []
+      },
+      "host_validation_errors": [
+        "a delegated stage must have at least one card"
+      ]
+    },
+    "p1-retry": {
+      "case": "P1",
+      "stage": "baseline-ledger",
+      "attempt": 2,
+      "execution": "runs/P1/W/state/workbench-run/product/stage-8c414e0084244124a1fa963612af3cfd-planning-de149428769c4eefb54d898ce9a6341e/logs/draft-2-21c7280aaed04f2b8a56a24e8d89a689/execution.json",
+      "execution_sha256": "52c95d11efb04f381a7f52e65cea08dad815686583a324f269d14079f019cf9f",
+      "native_log": "codex-923a573a43e64aa59cbcea42f81ac3ad.jsonl",
+      "native_sha256": "c9344710b1ab96331aa9aa520d758277503bfe51fbe13c034ab363f0dbd852d5",
+      "terminal_result": {
+        "cards": []
+      },
+      "host_validation_errors": [
+        "a delegated stage must have at least one card"
+      ]
+    },
+    "p2-single": {
+      "case": "P2",
+      "stage": "core-schema-self-resolution",
+      "attempt": 1,
+      "execution": "runs/P2/W/state/workbench-run/product/stage-03c03f383a4d449a891e8dd1cd53db03-planning-c3326385e65a4c05a8f785f73d2bd99f/logs/draft-1-352dcef2ca1b4f82a6e23e5851218cc7/execution.json",
+      "execution_sha256": "167ce08976958fab48777048717381febebae7d03b9ebb005b93dfa050c9407a",
+      "native_log": "codex-1bfa4d7ff9a84ef981ff9f7ec2941350.jsonl",
+      "native_sha256": "2ba370c98cfb1cf29ebc9c0561ac2a6b2447760689a378efa9ad067a44e85505",
+      "terminal_result": {
+        "cards": [
+          {
+            "acceptance_criteria": [
+              "The workbench runs the registered `public` command from the repository root. It exits 0 and prints the parsed-modules line.",
+              "A static cross-check finds a definition for every method invoked as `self._<name>(`, `self.defs.<name>(` or `self.model_type_stack.<name>(` in `_generate_schema.py`.",
+              "A model with `self_ref: Self | None = None` builds. Its core validator turns nested dictionaries into instances of that model and raises `ValidationError` for a field value that is neither a dictionary nor an instance.",
+              "The subclass core validator turns nested dictionaries in the inherited `Self` field into instances of the subclass and rejects a base-class instance in that field.",
+              "`Self` works in `list[Self]`, `Self | None`, `Optional[Self]`, named tuple fields, typed dictionary fields, and fields on both standard-library and Pydantic dataclasses. A class with a `@computed_field` annotated to return `Self` builds with a finite core schema containing a `definition-ref`.",
+              "A `type[Self]` field accepts the enclosing model class and its subclasses and rejects an unrelated class with validation error type `is_subclass_of`.",
+              "Generating a schema for `typing_extensions.Self` on an empty model type stack raises `PydanticUserError` with code `invalid-self-type` and message containing '`typing.Self` is invalid in this context'.",
+              "The implementation hand-off records runtime verification for `pydantic_core`, `typing_inspection` and `pytest` with the configured interpreter and the `test_libraries` path from `.multi-agent/public.json`. It includes the confirmed pytest invocation with interpreter, path setup and flags.",
+              "Stage acceptance covers the existing named tuple, typed dictionary and forward-reference regressions. No failure traces to a stage-owned symbol. The hand-off identifies each remaining failure and the missing symbol owned by another stage that caused it."
+            ],
+            "baseline_commit": "7cc6f758bae727bb7f5ee276604ca188d6e64120",
+            "deliverables": [
+              "All nine removed regions restored in `pydantic/_internal/_generate_schema.py` using the surviving imports, sibling implementations and call sites. Preserve existing signatures and leave surrounding source intact.",
+              "An implementation hand-off containing the confirmed pytest invocation and a brief list of any outstanding failures with the missing symbol responsible for each."
+            ],
+            "depends_on": [],
+            "goal": "Restore core schema generation so `typing.Self` resolves against the innermost model, named tuple, typed dictionary or dataclass, including inherited recursive fields and supported container and subclass annotations.",
+            "id": "T-0001",
+            "interface_contracts": [
+              {
+                "definition": "`_ModelTypeStack.get(self) -> type | None` returns the most recently pushed type or `None`. `GenerateSchema._resolve_self_type(self, obj: Any) -> Any` returns that type or raises `PydanticUserError('`typing.Self` is invalid in this context', code='invalid-self-type')`. Use this resolution for both the existing direct `Self` dispatch and `type[Self]`.",
+                "name": "Model type stack and Self resolution"
+              },
+              {
+                "definition": "`_get_args_resolving_forward_refs(self, obj: Any, required: bool = False) -> tuple[Any, ...] | None` implements the existing overloads. Convert string arguments of PEP 585 `GenericAlias` objects to forward references and resolve every `ForwardRef` through `_resolve_forward_ref`. Raise `TypeError` when arguments are required and absent. `_get_first_arg_or_any(self, obj: Any) -> Any` returns the first resolved argument or `Any`.",
+                "name": "Generic argument helpers"
+              },
+              {
+                "definition": "`_list_schema(self, items_type: Any) -> CoreSchema` wraps the generated item schema in `core_schema.list_schema`. `_union_schema(self, union_type: Any) -> core_schema.CoreSchema` generates the non-None choices, preserves `pydantic_internal_union_tag_key` as tagged choices, collapses a single remaining choice and adds the nullable wrapper when the union includes `None`.",
+                "name": "List and union schemas"
+              },
+              {
+                "definition": "`_namedtuple_schema(self, namedtuple_cls: Any, origin: Any) -> core_schema.CoreSchema` pushes the named tuple type and uses `defs.get_schema_or_ref` to short-circuit recursion. Resolve hints with the namespace resolver, translate `NameError` to `PydanticUndefinedAnnotation`, use `Any` for unannotated `collections.namedtuple` fields and substitute generic type arguments. Build arguments with `AnnotationSource.NAMED_TUPLE` and the declared field defaults. Set `pydantic_js_prefer_positional_arguments` to `True` on the arguments schema and register the referenced constructor call schema through `defs.create_definition_reference_schema`.",
+                "name": "Named tuple schema"
+              },
+              {
+                "definition": "`_generate_parameter_schema(self, name: str, annotation: type[Any], source: AnnotationSource, default: Any = Parameter.empty, mode: Literal['positional_only', 'positional_or_keyword', 'keyword_only'] | None = None) -> core_schema.ArgumentsParameter` preserves the positional order used by `_arguments_schema`. Follow the surviving V3 helper for field configuration, annotation application, defaults and validation aliases, and return `core_schema.arguments_parameter`.",
+                "name": "Argument parameter schema"
+              },
+              {
+                "definition": "`_subclass_schema(self, type_: Any) -> core_schema.CoreSchema` resolves `Self` before emitting `is_subclass_schema`. Cover `Any`, `Annotated`, type aliases, type variables with bounds or constraints, unions via `_union_is_subclass_schema`, `None` as `NoneType`, and plain classes. Preserve the existing regression expectations for `PydanticUserError` on parametrized generics and `TypeError` on non-classes.",
+                "name": "Subclass schema"
+              },
+              {
+                "definition": "`_call_schema(self, function: ValidateCallSupportedTypes) -> core_schema.CallSchema` builds the callable schema from `_arguments_schema(function)`. When the active configuration enables `validate_return`, obtain the return hint with `_typing_extra.get_function_type_hints(..., include_keys={'return'})` using the active namespaces and generate its schema. Use `Any` for an absent return annotation.",
+                "name": "Callable schema"
+              },
+              {
+                "definition": "`_Definitions.unpack_definitions(self, schema: core_schema.DefinitionsSchema) -> CoreSchema` stores each definition in `self._definitions` by its `ref` and returns the inner schema.",
+                "name": "Definition unpacking"
+              }
+            ],
+            "open_questions": [],
+            "proposed_tests": [],
+            "schema_version": 1,
+            "test_refs": [
+              "public"
+            ],
+            "write_scope": [
+              "pydantic/_internal/_generate_schema.py"
+            ]
+          }
+        ]
+      },
+      "host_validation_errors": []
+    }
+  }
+}

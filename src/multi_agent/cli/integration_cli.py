@@ -34,7 +34,12 @@ from .integration_git import IntegrationGit, _git, read_ref, read_tree
 from .task_candidates import inspect_task_candidate
 from .task_context import _database, _store_database
 from .task_inputs import freeze_project_rules, validate_task_graph
-from .workspaces import ExecutorLease, _check_lease, executor_lock
+from .workspaces import (
+    ExecutorLease,
+    _check_lease,
+    executor_lock,
+    existing_executor_lease,
+)
 
 type _RepairLineage = tuple[
     IntegrationRecord, IntegrationRecord, IntegrationMember, IntegrationRepairDelta
@@ -94,7 +99,6 @@ def inspect_delegated_prerequisite_integration(
     """Require live test and review evidence for an exact upstream integration."""
     from .integration_review import inspect_integration_review
     from .integration_verification import _current_test, _review_input
-    from .task_test_cli import _existing_lease
 
     with ProjectIntegrationStore.open_readonly(database) as store:
         record = store.newest_matching_integration(
@@ -102,11 +106,10 @@ def inspect_delegated_prerequisite_integration(
         )
         if record is None or inspect_integration_candidate(record).commit != candidate:
             raise ValueError("delegated prerequisite integration binding changed")
-        member = record.members[0]
         held = (
             nullcontext(lease)
             if lease is not None
-            else _existing_lease(store, member.task_run_id, member.attempt)
+            else existing_executor_lease(repository, source=repository)
         )
         with held as active:
             store.require_current_integration_revision(integration_id)
@@ -117,7 +120,9 @@ def inspect_delegated_prerequisite_integration(
                 )
             latest = reviews[-1]
             attempt = _current_test(store, record, latest.test_attempt)
-            source = _review_input(record, attempt, active, _store_database(store))
+            source = _review_input(
+                record, attempt, active, _store_database(store), store=store
+            )
             inspect_integration_review(store, latest.round_id, source)
 
 
@@ -370,6 +375,8 @@ def create_integration(
                 raise ValueError(
                     f"cannot carry repair for {owner}: rebuilding {blocked} conflicts at {result.paths}"
                 )
+            for step in store.prior_repair_steps(source.integration_id):
+                result = _carry_repair(git, result, baseline, source, step)
             result = _carry_repair(git, result, baseline, source, repair)
         record = IntegrationRecord(
             integration_id,

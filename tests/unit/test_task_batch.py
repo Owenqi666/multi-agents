@@ -11,6 +11,10 @@ import test_task_workflow_cli as helpers
 
 from multi_agent.cli.planning_evidence import bind_planning_task
 from multi_agent.cli.task_context import capture_task_policy, prepare_task_launch
+from multi_agent.cli.task_prompt import (
+    TASK_HANDOFF_VERSION,
+    TASK_IMPLEMENTATION_VERSION,
+)
 from multi_agent.core.task_execution import TaskDispatchPolicy, task_execution_hash
 from multi_agent.core.task_state import TaskPhase
 from multi_agent.store.planning_store import PlanningStore
@@ -19,11 +23,13 @@ from multi_agent.store.task_review_store import TaskReviewStore
 workflow = helpers.workflow
 
 
-def plan(workflow, task_id, scope, *, depends_on=None):
+def plan(workflow, task_id, scope, *, depends_on=None, draft_model=None):
     helpers.configure(
         workflow.executables["claude"], task_id=task_id, write_scope=[scope]
     )
     arguments = list(helpers.plan_arguments(workflow))
+    if draft_model:
+        arguments[arguments.index("--draft") + 1] = draft_model
     arguments[arguments.index("--directory") + 1] = workflow.base / task_id
     workflow.requirements.write_text(f"Implement the requested change to {scope}.\n")
     if depends_on is not None:
@@ -49,16 +55,17 @@ def plan(workflow, task_id, scope, *, depends_on=None):
     return planned
 
 
-def batch_arguments(workflow, first, second, implementation):
+def batch_arguments(workflow, first, second, implementation, **options):
     arguments = helpers.run_arguments(
-        workflow, first["planning_run_id"], implementation, directory="batch"
+        workflow, first["planning_run_id"], implementation, directory="batch", **options
     )
     arguments[1] = "run-batch"
     arguments.insert(3, second["planning_run_id"])
     return arguments
 
 
-def test_run_batch_implements_ready_plans_concurrently(workflow):
+@pytest.mark.parametrize("template", [None, TASK_HANDOFF_VERSION])
+def test_run_batch_implements_ready_plans_concurrently(workflow, template):
     files = {"frontend/status.js": b"status\n", "frontend/other.js": b"other\n"}
     plans = [plan(workflow, f"T-020{index}", path) for index, path in enumerate(files)]
     dispatches = {
@@ -74,7 +81,28 @@ def test_run_batch_implements_ready_plans_concurrently(workflow):
         dispatches=dispatches,
         barrier=str(barrier),
     )
-    result = helpers.successful(*batch_arguments(workflow, *plans, implementation))
+    if template is None:
+        for bad_ids in (["not-a-batch-member"], [plans[0]["planning_run_id"]] * 2):
+            fields = [
+                part
+                for identifier in bad_ids
+                for part in ("--leaf-template", identifier, "auto")
+            ]
+            rejected = helpers.module_cli(
+                *batch_arguments(workflow, *plans, implementation), *fields
+            )
+            assert (
+                rejected.returncode == 2
+                and "distinct planning ID from this batch" in rejected.stderr
+            )
+        assert not list(barrier.iterdir())
+    result = helpers.successful(
+        *batch_arguments(workflow, *plans, implementation),
+        *(("--implementation-template", template) if template else ()),
+        "--leaf-template",
+        plans[1]["planning_run_id"],
+        "v1",
+    )
 
     # Each fake writes its marker, then waits for its peer before writing any code.
     # A serial implementation cannot produce two successful candidates.
@@ -85,6 +113,12 @@ def test_run_batch_implements_ready_plans_concurrently(workflow):
     assert set(by_plan) == {planned["planning_run_id"] for planned in plans}
     for planned, (path, contents) in zip(plans, files.items(), strict=True):
         task = by_plan[planned["planning_run_id"]]
+        assert task["attempts"][0]["request"]["prompt_template_version"] == (
+            TASK_IMPLEMENTATION_VERSION if planned is plans[1] else TASK_HANDOFF_VERSION
+        )
+        assert task["attempts"][0]["request"]["template_selection"]["reason"] == (
+            "explicit" if planned is plans[1] or template else "auto_opus_sonnet"
+        )
         shown = helpers.successful(
             "task",
             "show",
@@ -220,6 +254,95 @@ def test_run_batch_rejects_incompatible_plans_before_dispatch(workflow, conflict
             workflow.database,
         )
         assert shown["task_run_id"] is None
+
+
+def test_top_level_single_and_mixed_batch_refuse_before_binding_all_members(workflow):
+    workflow.rules["implementation"][0]["allowed_models"].append("default")
+    (workflow.repository / ".multi-agent/rules.yaml").write_text(
+        json.dumps(workflow.rules)
+    )
+    helpers.git(
+        workflow.repository,
+        "commit",
+        "--quiet",
+        "-am",
+        "allow a custom alias in project rules",
+    )
+    workflow.baseline = helpers.git(workflow.repository, "rev-parse", "HEAD")
+    ordinary = plan(workflow, "T-0271", "frontend/status.js")
+    top = plan(workflow, "T-0272", "frontend/other.js", draft_model="claude-fable-5-2")
+    binary = helpers.executable(
+        workflow,
+        "claude",
+        "implementation",
+        task_hash=task_execution_hash(top["card"]),
+        writes={"frontend/other.js": b"fixed\n".hex()},
+    )
+    single = helpers.run_arguments(workflow, top["planning_run_id"], binary)
+    batch = batch_arguments(workflow, ordinary, top, binary)
+    for command in (single, batch):
+        assignment = command.index("--implementation")
+        default = command[:assignment] + command[assignment + 4 :]
+        middle = [*command]
+        middle[assignment + 2] = "claude-opus-5-5"
+        for args in (
+            default,
+            [*command, "--implementation-template", "v2"],
+            [*middle, "--fallback", "claude-code", "claude-sonnet-5-5", "high"],
+        ):
+            result = helpers.module_cli(*args)
+            assert (
+                result.returncode == 2
+                and "unsupported implementation handoff" in result.stderr
+            )
+        unknown = [*middle]
+        unknown[assignment + 2] = "default"
+        for args in (
+            unknown,
+            [*middle, "--fallback", "claude-code", "default", "high"],
+        ):
+            result = helpers.module_cli(*args)
+            assert (
+                result.returncode == 2
+                and "cannot verify the implementation tier of claude-code default"
+                in result.stderr
+            )
+    with TaskReviewStore.open_readonly(workflow.database) as store:
+        for plan_result in (ordinary, top):
+            assert (
+                store.load_planning(plan_result["planning_run_id"]).bound_task_run_id
+                is None
+            )
+    assert not (workflow.base / "implementation-wire.jsonl").exists() and not list(
+        workflow.base.glob("batch-*")
+    )
+    # A legal explicit actor can override the frozen rule's leaf default.
+    single[single.index("--implementation") + 2] = "claude-opus-5-5"
+    recovered = helpers.successful(*single)
+    assert recovered["candidate"] and recovered["verification"] == "verified"
+
+
+def test_reported_top_level_drafter_blocks_ordinary_run_before_binding(workflow):
+    transport = workflow.base / "bin/claude-transport.py"
+    transport.write_text(
+        transport.read_text().replace(
+            "actual-claude", "anthropic.claude-fable-5-2-20261115"
+        )
+    )
+    ordinary = plan(workflow, "T-0273", "frontend/status.js")
+    binary = helpers.executable(workflow, "claude", "implementation", writes={})
+    args = helpers.run_arguments(workflow, ordinary["planning_run_id"], binary)
+    rejected = helpers.module_cli(*args, "--implementation-template", "v1")
+    assert (
+        rejected.returncode == 2
+        and "anthropic.claude-fable-5-2-20261115 directly to claude-sonnet-5-5"
+        in rejected.stderr
+    )
+    with TaskReviewStore.open_readonly(workflow.database) as store:
+        planning = store.load_planning(ordinary["planning_run_id"])
+        assert planning.planning_input.draft_request.model == "claude-opus-5-5"
+        assert planning.bound_task_run_id is None
+    assert not (workflow.base / "implementation-wire.jsonl").exists()
 
 
 def test_run_batch_checks_unsettled_owners_before_reserving_members(workflow):

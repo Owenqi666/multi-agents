@@ -237,7 +237,12 @@ def test_web_workspace_git_and_rules(tmp_path, repository, executables):
         assert rules["source"] == ".multi-agent/rules.yaml"
         assert rules["status"] == "available"
         assert len(rules["rules_hash"]) == 64
-        assert rules["applies_to"] == ["implementation", "fallback"]
+        assert rules["applies_to"] == [
+            "implementation",
+            "fallback",
+            "leaf_executor",
+            "middle_executor",
+        ]
         assert rules["protected_paths"] == [".multi-agent/**"]
         rule = rules["implementation"][0]
         assert rule["paths"] == ["frontend/**"]
@@ -341,7 +346,16 @@ def test_web_workspace_environment_jobs_and_options(
         assert set(_candidate_map(view, "advisor")) == {"Astra", "Fable"}
         assert set(_candidate_map(view, "planner")) == {"Astra", "Fable"}
         assert set(_candidate_map(view, "stage_lead")) == {"Sol"}
-        assert set(_candidate_map(view, "fallback")) == {"Sol", "Terra", "Sonnet"}
+        assert set(_candidate_map(view, "fallback")) == {
+            "Sol",
+            "Opus",
+            "Terra",
+            "Sonnet",
+        }
+        assert set(_candidate_map(view, "stage_splitter")) == {"Sol", "Opus"}
+        assert set(_candidate_map(view, "top_level_splitter")) == {"Astra", "Fable"}
+        assert set(_candidate_map(view, "middle_executor")) == {"Sol", "Opus"}
+        assert set(_candidate_map(view, "leaf_executor")) == {"Terra", "Sonnet"}
         assert (
             review["Sol"]["source"]
             == review["Sol"]["effort_source"]

@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 
@@ -41,10 +41,13 @@ class TaskCard:
     test_refs: tuple[str, ...]
     open_questions: tuple[OpenQuestion, ...]
     proposed_tests: tuple[ProposedTest, ...] = ()
+    write_scope_root: str | None = field(default=None, metadata={"omit_none": True})
 
     def to_dict(self) -> dict[str, Any]:
         """Return JSON-native independent containers, including explicit empty arrays."""
         result: dict[str, Any] = json.loads(json.dumps(asdict(self)))
+        if self.write_scope_root is None:
+            del result["write_scope_root"]
         for question in result["open_questions"]:
             if question["resolution"] is None:
                 del question["resolution"]
@@ -59,6 +62,7 @@ class TaskCard:
             goal=value["goal"],
             baseline_commit=value["baseline_commit"],
             write_scope=tuple(value["write_scope"]),
+            write_scope_root=value.get("write_scope_root"),
             depends_on=tuple(value["depends_on"]),
             interface_contracts=tuple(
                 InterfaceContract(**item) for item in value["interface_contracts"]
@@ -86,6 +90,74 @@ class TaskCard:
             self.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":")
         ).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()
+
+
+CONTINUED_AMEND_VERSION = "planning-draft-continued-amend-v1"
+
+
+def apply_reviewed_amendment(requirements: str, entries: Any) -> TaskCard:
+    """Derive the only permitted amended card from frozen review and native proposal."""
+    record = json.loads(requirements.partition("\n")[2])["leaf_revision"]
+    original = TaskCard.from_dict(record["rejected_card"])
+    if (
+        not isinstance(entries, list)
+        or len(entries) != 1
+        or not isinstance(entries[0], dict)
+    ):
+        raise ValueError("an archived member requires exactly one bounded amendment")
+    proposal = entries[0]
+    if (
+        set(proposal) != {"card_id", "clarification", "acceptance_check"}
+        or proposal["card_id"] != original.id
+    ):
+        raise ValueError(
+            "amendment must address the reviewed card and only its clarification"
+        )
+    for key, limit in (("clarification", 5000), ("acceptance_check", 1800)):
+        if (
+            not isinstance(proposal[key], str)
+            or not 0 < len(proposal[key].strip()) <= limit
+        ):
+            raise ValueError("empty or oversized archived member amendment")
+    amended = replace(
+        original,
+        interface_contracts=(
+            *original.interface_contracts,
+            InterfaceContract(REPAIR_AMENDMENT, proposal["clarification"].strip()),
+        ),
+        acceptance_criteria=(
+            *original.acceptance_criteria,
+            proposal["acceptance_check"].strip(),
+        ),
+    )
+    if not reviewed_amendment(original, amended):
+        raise ValueError("amendment must add an independent, testable acceptance check")
+    return amended
+
+
+REPAIR_AMENDMENT = "Independent-review repair clarification"
+
+
+def reviewed_amendment(original: TaskCard, amended: TaskCard) -> bool:
+    """Permit one source-bound additive interface clarification and acceptance check."""
+    contracts = amended.interface_contracts
+    criteria = amended.acceptance_criteria
+    return (
+        len(contracts) == len(original.interface_contracts) + 1
+        and contracts[:-1] == original.interface_contracts
+        and contracts[-1].name == REPAIR_AMENDMENT
+        and bool(contracts[-1].definition.strip())
+        and len(criteria) == len(original.acceptance_criteria) + 1
+        and criteria[:-1] == original.acceptance_criteria
+        and criteria[-1] not in original.acceptance_criteria
+        and bool(criteria[-1].strip())
+        and replace(
+            amended,
+            interface_contracts=original.interface_contracts,
+            acceptance_criteria=original.acceptance_criteria,
+        )
+        == original
+    )
 
 
 @dataclass(frozen=True, slots=True)

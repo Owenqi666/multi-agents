@@ -40,6 +40,33 @@ REPORT_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+_STRINGS = {"type": "array", "items": _TEXT}
+_COVERAGE_PROPERTIES = {
+    "task_run_id": _TEXT,
+    "task_hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "ordinal": {"type": "integer", "minimum": 1},
+    "coverage": {"type": "string", "enum": ["complete", "partial", "unverified"]},
+    "covered": {"type": "string"},
+    "scenarios": _STRINGS,
+    "missing": _STRINGS,
+}
+ACCEPTANCE_REPORT_SCHEMA = {
+    **REPORT_SCHEMA,
+    "properties": {
+        **REPORT_SCHEMA["properties"],
+        "criterion_assessments": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": _COVERAGE_PROPERTIES,
+                "required": list(_COVERAGE_PROPERTIES),
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": [*REPORT_SCHEMA["required"], "criterion_assessments"],
+}
+
 
 class InvalidReport(ValueError):
     """The structured runtime response violates the review-output contract."""
@@ -63,9 +90,10 @@ def _text(value: object, name: str, *, nonempty: bool = True) -> str:
     return value
 
 
-def validate_report(value: object) -> dict[str, Any]:
+def validate_report(value: object, *, acceptance: bool = False) -> dict[str, Any]:
     """Return a fresh JSON-native report, accepting frozen JSON containers too."""
-    report = _object(value, {"summary", "findings"}, "report")
+    schema = ACCEPTANCE_REPORT_SCHEMA if acceptance else REPORT_SCHEMA
+    report = _object(value, set(schema["required"]), "report")
     summary = _text(report["summary"], "summary")
     findings = report["findings"]
     if not isinstance(findings, (list, tuple)):
@@ -93,4 +121,36 @@ def validate_report(value: object) -> dict[str, Any]:
             raise InvalidReport("finding IDs must be unique within a report")
         identifiers.add(normalized["id"])
         result.append(normalized)
-    return {"summary": summary, "findings": result}
+    validated: dict[str, Any] = {"summary": summary, "findings": result}
+    if acceptance:
+        entries = report["criterion_assessments"]
+        if not isinstance(entries, (list, tuple)):
+            raise InvalidReport("criterion_assessments must be an array")
+        assessments = []
+        seen = set()
+        for raw in entries:
+            entry = dict(
+                _object(raw, set(_COVERAGE_PROPERTIES), "criterion assessment")
+            )
+            for name in ("task_run_id", "task_hash", "coverage", "covered"):
+                _text(entry[name], name, nonempty=name != "covered")
+            ordinal = entry["ordinal"]
+            identity = entry["task_run_id"], ordinal
+            if type(ordinal) is not int or ordinal < 1 or identity in seen:
+                raise InvalidReport("invalid or duplicated criterion ordinal")
+            seen.add(identity)
+            if len(entry["task_hash"]) != 64 or any(
+                c not in "0123456789abcdef" for c in entry["task_hash"]
+            ):
+                raise InvalidReport("invalid criterion task hash")
+            if entry["coverage"] not in ("complete", "partial", "unverified"):
+                raise InvalidReport("invalid criterion coverage")
+            for name in ("scenarios", "missing"):
+                if not isinstance(entry[name], (list, tuple)):
+                    raise InvalidReport(f"{name} must be an array")
+                entry[name] = [_text(x, name) for x in entry[name]]
+                if len(set(entry[name])) != len(entry[name]):
+                    raise InvalidReport(f"duplicated {name} entry")
+            assessments.append(entry)
+        validated["criterion_assessments"] = assessments
+    return validated

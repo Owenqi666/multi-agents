@@ -1,3 +1,4 @@
+import type { StageTopology } from '../api/types';
 import type { Family, Tone } from './models';
 
 /** One holder of the work at a station. A dual review or a pair of parallel leaves gives a
@@ -44,6 +45,7 @@ export interface Span {
 }
 
 export interface Story {
+  delegationTopology?: StageTopology;
   beats: Beat[];
   /** Phase ruler above the line. */
   phases: Span[];

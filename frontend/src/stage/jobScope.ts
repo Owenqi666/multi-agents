@@ -15,6 +15,9 @@ export function belongsToProjectTimeline(job: Pick<Job, 'action' | 'args'>, scop
   if (!args) return false;
   switch (action) {
     case 'project.plan':
+    case 'project.owner.run':
+    case 'project.owner.work':
+    case 'project.owner.review':
       return scope.goalId !== null && args.goal_id === scope.goalId;
     case 'project.revise':
       return scope.planId !== null && args.plan_id === scope.planId;

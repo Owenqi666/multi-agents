@@ -24,6 +24,7 @@ from multi_agent.store.integration_store import _decode_member
 from multi_agent.store.task_codec import decode_task_input
 from multi_agent.store.task_test_codec import _prepared
 
+from .behavior_evidence import decode_behavior_evidence
 from .snapshot import _check_paths, _path, _requirements, _string
 from .task_test_evidence import (
     TaskTestCommandManifest,
@@ -330,9 +331,16 @@ def _decode_integration_review(
             "commands",
             "members",
             "test_change_paths",
-        },
+        }
+        | (
+            {"behavior_evidence"}
+            if raw.get("version") == 2
+            or (raw.get("version") == 3 and "behavior_evidence" in raw)
+            else set()
+        )
+        | ({"acceptance_evidence"} if raw.get("version") == 3 else set()),
     )
-    if type(raw["version"]) is not int or raw["version"] != 1:
+    if type(raw["version"]) is not int or raw["version"] not in (1, 2, 3):
         raise ValueError("unknown integration review input version")
     if len(task_execution_json(raw).encode("utf-8")) > MAX_REVIEW_INPUT_BYTES:
         raise ValueError(
@@ -354,6 +362,16 @@ def _decode_integration_review(
     )
     if not members:
         raise ValueError("integration review requires the original member cards")
+    if raw["version"] == 3:
+        from .acceptance_evidence import check_frozen_gate, criteria
+
+        check_frozen_gate(
+            _object(raw["acceptance_evidence"]),
+            criteria(members),
+            raw.get("behavior_evidence"),
+            integration_id,
+            source.candidate or "",
+        )
     # Hints name paths from both trees, which are materialized separately.
     paths = tuple(_path(path) for path in _array(raw["test_change_paths"]))
     result = IntegrationReviewInput(
@@ -364,6 +382,13 @@ def _decode_integration_review(
         commands=commands,
         members=members,
         test_change_paths=paths,
+        version=raw["version"],
+        acceptance_evidence=raw.get("acceptance_evidence"),
+        behavior_evidence=(
+            decode_behavior_evidence(raw["behavior_evidence"], source.candidate or "")
+            if "behavior_evidence" in raw
+            else None
+        ),
     )
     if task_execution_json(result.to_dict()) != task_execution_json(raw) or (
         expected_id is not None and result.snapshot_id != expected_id

@@ -217,6 +217,37 @@ def test_integration_cli_tests_reviews_retries_and_accepts_current_target(
     assert not tested["unexecuted_commands"]
     assert tested["candidate"]["commit"] == candidate
     assert tested["result"]["process_stopped"] is True
+    # The suite belongs to the cumulative integration, including when a frozen
+    # member came from a different repository. Its executor lock still governs readback.
+    from multi_agent.cli.integration_verification import verification_view
+    from multi_agent.cli.workspaces import executor_lock
+    from multi_agent.store.integration_store import IntegrationStore
+
+    with (
+        IntegrationStore.open_readonly(workflow.database) as store,
+        monkeypatch.context() as context,
+    ):
+
+        def unexpected_member_lookup(*args):
+            raise AssertionError(
+                "integration test evidence must use the integration repository"
+            )
+
+        context.setattr(store, "load_task", unexpected_member_lookup)
+        record = store.load_integration(integration["integration_id"])
+        assert (
+            verification_view(store, record, target_current=True)[
+                "test_evidence_verification"
+            ]
+            == "verified"
+        )
+        with executor_lock(repo):
+            assert (
+                verification_view(store, record, target_current=True)[
+                    "test_evidence_verification"
+                ]
+                == "unverified"
+            )
     for command in tested["result"]["commands"]:
         assert command["exit_code"] == command["reported_exit_code"] == 0
         archive = Path(command["manifest_path"])

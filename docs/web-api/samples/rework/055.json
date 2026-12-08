@@ -228,6 +228,20 @@
     },
     "conflict": null,
     "source_errors": [],
+    "acceptance_criteria": [
+      {
+        "task_run_id": "10000260000000000000000000000000",
+        "task_hash": "300002f000000000000000000000000000000000000000000000000000000000",
+        "ordinal": 1,
+        "text": "The named build and test suite passes"
+      },
+      {
+        "task_run_id": "100002f0000000000000000000000000",
+        "task_hash": "300003c000000000000000000000000000000000000000000000000000000000",
+        "ordinal": 1,
+        "text": "The named build and test suite passes"
+      }
+    ],
     "rebased_from": null,
     "test": {
       "attempt": 1,
@@ -665,7 +679,7 @@
             "grace": 2.0,
             "max_attempts": 2,
             "provider": "claude",
-            "timeout": 180.0
+            "timeout": 300.0
           }
         },
         "review_checkpoint_hash": "3000051000000000000000000000000000000000000000000000000000000000",

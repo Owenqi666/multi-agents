@@ -1,6 +1,7 @@
 """Freeze and inspect owned planning inputs before any runtime can be launched."""
 
 import hashlib
+import json
 import math
 import os
 import re
@@ -19,6 +20,7 @@ from multi_agent.core.planning import (
     PlanningAttempt,
     PlanningInput,
     PlanningState,
+    ProjectedDraft,
     planning_hash,
     planning_json,
     planning_value,
@@ -28,6 +30,7 @@ from multi_agent.core.planning_events import (
     PlanningDraftValidated,
     PlanningEnvelope,
     PlanningExecutionPrepared,
+    PlanningValidationRejected,
 )
 from multi_agent.core.planning_execution import (
     PlanningAttemptContext,
@@ -37,11 +40,16 @@ from multi_agent.core.planning_execution import (
     prepared_for,
 )
 from multi_agent.core.snapshot import FrozenSnapshot
-from multi_agent.core.tasks import TaskCard
+from multi_agent.core.tasks import CONTINUED_AMEND_VERSION, TaskCard
 from multi_agent.store.planning_store import PlanningStore
 
 from .planning_feedback import feedback_for_prefix
-from .planning_inputs import validate_planning_input
+from .planning_inputs import (
+    PROJECT_SPLIT_VERSION,
+    SCRATCH_REVIEW_VERSION,
+    SCRATCH_SPLIT_VERSION,
+    validate_planning_input,
+)
 from .planning_prompt import (
     planning_output_schema,
     planning_prompt,
@@ -49,6 +57,7 @@ from .planning_prompt import (
     planning_uses_feedback,
 )
 from .snapshot import _git, _string, freeze_repository, materialize
+from .stage_scratch import verified_stage_scratch
 from .task_inputs import freeze_project_rules
 
 _PROVIDERS = ("claude", "codex")
@@ -220,14 +229,21 @@ def _validate_policy(policy: PlanningExecutionPolicy) -> None:
             raise ValueError("configured executable identity or bytes changed")
 
 
-def _tree_digest(root: Path) -> str:
+def _tree_digest(root: Path, *, portable: bool = False) -> str:
     """Traverse by directory descriptors, refusing links and special files."""
     entries: list[tuple[Any, ...]] = []
 
     def visit(fd: int, relative: str) -> None:
         before = os.fstat(fd)
+        if portable and before.st_mode & 0o222:
+            raise ValueError("mapped planning context contains a writable directory")
         entries.append(
-            (relative, "directory", stat.S_IMODE(before.st_mode), *_identity(before))
+            (
+                relative,
+                "directory",
+                stat.S_IMODE(before.st_mode),
+                *(() if portable else _identity(before)),
+            )
         )
         with os.scandir(fd) as iterator:
             names = sorted(entry.name for entry in iterator)
@@ -252,12 +268,16 @@ def _tree_digest(root: Path) -> str:
                     os.close(child)
                 if _stable(observed) != _stable(info):
                     raise ValueError("planning child file changed")
+                if portable and (info.st_nlink != 1 or info.st_mode & 0o222):
+                    raise ValueError(
+                        "mapped planning context contains a shared or writable file"
+                    )
                 entries.append(
                     (
                         location,
                         "file",
                         stat.S_IMODE(info.st_mode),
-                        *_identity(info),
+                        *(() if portable else _identity(info)),
                         info.st_size,
                         digest,
                     )
@@ -400,6 +420,20 @@ def _feedback_bytes(feedback: dict[str, Any]) -> bytes:
     return (planning_json(feedback) + "\n").encode("utf-8")
 
 
+def _previous_split_rejection(
+    state: PlanningState, feedback: dict[str, Any] | None, number: int
+) -> tuple[int, str] | None:
+    if state.split and feedback is not None:
+        for event in reversed(feedback["host_rejections"]):
+            if (
+                event["kind"] == PlanningValidationRejected.kind
+                and event["stage"] == "draft"
+                and event["attempt"] == number - 1
+            ):
+                return event["attempt"], event["detail"]
+    return None
+
+
 def _history_before(
     store: PlanningStore,
     run_id: str,
@@ -470,6 +504,9 @@ def _inspect(
     *,
     prospective_history: PlanningHistory | None = None,
 ) -> None:
+    if state.planning_input.scratch_workspace_id is not None:
+        store.require_scratch_source(run_id, state)
+        verified_stage_scratch(store, state.planning_input.scratch_workspace_id)
     root = _owner(store, run_id, state, prepared)
     context = prepared.attempt_context
     path = Path(context.path)
@@ -510,6 +547,7 @@ def _inspect(
         card=card,
         template_version=attempt.request.prompt_template_version,
         feedback_sha256=feedback_hash,
+        split_rejection=_previous_split_rejection(state, feedback, attempt.number),
         split=state.split,
         projection=state.projection,
     )
@@ -578,6 +616,41 @@ def _source(
     return _snapshot(store, snapshot.snapshot_id, state.planning_input)
 
 
+def _copy_scratch_inputs(
+    store: PlanningStore, projection: ProjectedDraft, target: Path
+) -> None:
+    from .scratch_execution import read_scratch_delivery
+    from .scratch_files import publish_file, read_artifact
+
+    target.mkdir(mode=0o700)
+    for expected in projection.scratch_dependencies or ():
+        receipt = read_scratch_delivery(store, expected.planning_run_id)
+        if (
+            not receipt
+            or not receipt["verified"]
+            or receipt["status"] != "completed"
+            or receipt["card_id"] != expected.card_id
+            or receipt["planning_run_id"] != expected.planning_run_id
+            or planning_hash(receipt["artifacts"]) != expected.artifacts_hash
+        ):
+            raise ValueError(
+                "scratch prerequisite no longer matches the frozen projection"
+            )
+        for entry in receipt["artifacts"]:
+            name = entry["path"]
+            data = read_artifact(Path(receipt["root"]), name)
+            if (
+                len(data) != entry["bytes"]
+                or hashlib.sha256(data).hexdigest() != entry["sha256"]
+            ):
+                raise ValueError(
+                    "scratch prerequisite changed while freezing the review context"
+                )
+            publish_file(target, f"{expected.card_id}/{name}", data)
+    for directory, _, _ in os.walk(target, topdown=False):
+        Path(directory).chmod(0o500)
+
+
 def _prepare_planning_attempt(
     store: PlanningStore,
     run_id: str,
@@ -591,15 +664,28 @@ def _prepare_planning_attempt(
     legacy_template = planning_prompt_version(stage)
     state = store.load_planning(run_id)
     request = state.planning_input.request_for(stage)
+    workspace = state.planning_input.scratch_workspace_id
+    if workspace is not None:
+        store.require_scratch_source(run_id, state)
+        verified_stage_scratch(store, workspace)
     template_version = (
         legacy_template
         if request.provider == LEGACY_PLANNING_PROVIDERS[stage]
         else planning_prompt_version(stage, request.provider)
     )
     if state.split:
-        template_version = "planning-draft-v5"
+        template_version = SCRATCH_SPLIT_VERSION if workspace else PROJECT_SPLIT_VERSION
+        if store.is_continued_split_revision(run_id):
+            template_version = CONTINUED_AMEND_VERSION
     elif state.projection is not None:
-        template_version = "planning-review-v4"
+        template_version = SCRATCH_REVIEW_VERSION if workspace else "planning-review-v4"
+        if not workspace and store.continued_member(state.projection.stage_run_id):
+            from .planning_prompt import CONTINUED_REVIEW_VERSION
+
+            if "repair_contract" in json.loads(
+                state.planning_input.requirements.partition("\n")[2]
+            ):
+                template_version = CONTINUED_REVIEW_VERSION
     history_prefix = store.load_planning_history(run_id)
     validate_planning_input(state.planning_input, configured_roles=True)
     records = _managed(state)
@@ -657,6 +743,7 @@ def _prepare_planning_attempt(
             card=card,
             template_version=template_version,
             feedback_sha256=feedback_hash,
+            split_rejection=_previous_split_rejection(state, feedback, number),
             split=state.split,
             projection=state.projection,
         ),
@@ -694,13 +781,20 @@ def _prepare_planning_attempt(
         path = root / "contexts" / f"{stage}-{number}-{token}"
         path.mkdir(mode=0o700)
         materialize(snapshot, path / "source")
+        from .scratch_prerequisite import materialize_inputs
+
+        materialize_inputs(store, run_id, path)
         _write(path / "planning-input.json", planning_value(state.planning_input))
         _write(
             path / "output-schema.json",
-            planning_output_schema(stage, split=state.split),
+            planning_output_schema(
+                stage, split=state.split, template_version=template_version
+            ),
         )
         if card is not None:
             _write(path / "task-card.json", card.to_dict())
+        if state.projection and state.projection.scratch_dependencies:
+            _copy_scratch_inputs(store, state.projection, path / "scratch-inputs")
         if feedback is not None:
             _write(path / "revision-feedback.json", feedback)
         context = PlanningAttemptContext(

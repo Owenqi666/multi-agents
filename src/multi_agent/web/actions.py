@@ -9,11 +9,31 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from multi_agent.adapters.project_planner import parse_project_plan
+from multi_agent.cli.planning_evidence import frozen_implementation_planner
 from multi_agent.cli.planning_inputs import _EFFORTS
+from multi_agent.cli.project_stage import StageClaimConflict, resolve_stage_claim
 from multi_agent.cli.snapshot import _string
+from multi_agent.cli.task_cli import _selected_dispatch, _unavailable
+from multi_agent.core.dispatch import (
+    ImplementationChoice,
+    NoImplementationAvailable,
+    ProtectedScopeError,
+    RuleConflict,
+)
+from multi_agent.core.handoff_routing import TEMPLATE_CHOICES, normalize_template
+from multi_agent.core.planning import PlanningPhase, PlanningRequest
+from multi_agent.core.project_roles import (
+    ImplementationHandoffError,
+    is_top_level_planner,
+    resolve_implementation_handoff,
+    validate_implementation_handoff,
+    validate_leaf_executor,
+)
+from multi_agent.core.task_execution import TaskDispatchPolicy, prepared_for_task
+from multi_agent.store.project_store import ProjectStore
 from multi_agent.store.review_annotations import FindingAnchor
 
-from .resources import read_resource, require_owned
+from .resources import read_resource, require_owned, stage_for_planning
 from .workspace import _MODEL_PATTERNS, Workspace
 
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}")
@@ -21,8 +41,9 @@ _STAGE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _CARD_ID = re.compile(r"T-[0-9]{4}")
 _ADVISORY = frozenset(("astra", "fable"))
 _LEAF = frozenset(("terra", "sonnet"))
-_IMPLEMENTATION = _LEAF | {"sol"}
-_REVIEW = _ADVISORY | _IMPLEMENTATION | {"opus"}
+_MIDDLE = frozenset(("sol", "opus"))
+_IMPLEMENTATION = _LEAF | _MIDDLE
+_REVIEW = _ADVISORY | _IMPLEMENTATION
 _DRAFT = frozenset(("fable", "opus", "sonnet"))
 _PLAN_REVIEW = frozenset(("astra", "sol", "terra"))
 
@@ -127,7 +148,7 @@ class _Command:
         require_owned(self.workspace, kind, identifier)
         return identifier
 
-    def members(self, name: str, kind: str, *, minimum: int = 1) -> None:
+    def members(self, name: str, kind: str, *, minimum: int = 1) -> list[str]:
         values = _array(self.args[name], name, minimum)
         identifiers = [_identifier(value, name) for value in values]
         if len(set(identifiers)) != len(identifiers):
@@ -135,6 +156,7 @@ class _Command:
         for identifier in identifiers:
             require_owned(self.workspace, kind, identifier)
         self.argv.extend(identifiers)
+        return identifiers
 
     def token(self, name: str, choices: tuple[str, ...] = ()) -> None:
         if name in self.args:
@@ -256,25 +278,108 @@ def _project_plan(command: _Command, action: str) -> None:
         )
 
 
+def _project_owner(command: _Command, action: str) -> None:
+    command.argv.append(command.owned("goal_id", "goal"))
+    if "seat" in command.args:
+        command.argv.extend(("--seat", *_role(command.args["seat"], _REVIEW)))
+    if "implementation" in command.args:
+        selected = _role(
+            command.args["implementation"], _IMPLEMENTATION, implementation=True
+        )
+        command.argv.extend(("--implementation", *selected))
+    if action == "project.owner.work":
+        if "advisor" in command.args:
+            command.argv.extend(
+                ("--advisor", *_role(command.args["advisor"], _ADVISORY))
+            )
+        command.attempt("timeout")
+        command.argv.extend(command.test_options)
+    if "candidate" in command.args:
+        command.revision("candidate")
+    if "feedback" in command.args:
+        command.text_file("feedback")
+    command.bins()
+
+
+def _check_leaf_handoff(
+    workspace: Workspace,
+    stage_id: str,
+    card_id: str,
+    executor: ImplementationChoice | None,
+    *,
+    refreeze: bool,
+) -> None:
+    with ProjectStore.open_readonly(workspace.database) as store:
+        stage = store.load_stage(stage_id)
+        if stage.mode != "delegate":
+            raise ValueError("leaf operations require a delegated stage")
+        leaf_id = store.leaf_runs(stage_id).get(card_id)
+        leaf = store.load_planning(leaf_id) if leaf_id else None
+        splitter, reported = frozen_implementation_planner(
+            store,
+            leaf if leaf is not None else store.load_planning(stage.planning_run_id),
+        )
+        if executor is not None:
+            validate_leaf_executor(splitter, executor)
+        elif leaf is not None and leaf.projection is not None:
+            executor = leaf.projection.executor
+        if executor is None or (
+            leaf is not None and leaf.phase == PlanningPhase.BOUND and not refreeze
+        ):
+            return
+        try:
+            validate_implementation_handoff(
+                splitter, executor, reported_planner_model=reported
+            )
+        except ImplementationHandoffError as error:
+            raise ActionConflict(str(error)) from error
+
+
 def _stage(command: _Command, action: str) -> None:
     if action == "project.stage.start":
-        command.argv.extend(
-            (
-                command.owned("plan_id", "project-plan"),
-                _identifier(command.args["stage_id"], "stage_id", _STAGE_ID),
-            )
-        )
+        plan_id = command.owned("plan_id", "project-plan")
+        stage_id = _identifier(command.args["stage_id"], "stage_id", _STAGE_ID)
+        command.argv.extend((plan_id, stage_id))
         command.token("mode", ("direct", "delegate"))
+        command.token("topology", ("three-tier", "two-tier"))
+        stage_scratch = command.boolean("stage_scratch")
         command.revision("baseline")
+        command.token("implementation_template", TEMPLATE_CHOICES)
+        sol = splitter = reviewer = None
         if "sol" in command.args:
-            _, model, effort = _role(
-                command.args["sol"], frozenset(("sol",)), implicit_codex=True
-            )
-            command.argv.extend(("--sol", model, effort))
+            role = _role(command.args["sol"], frozenset(("sol",)), implicit_codex=True)
+            sol = PlanningRequest(*role)
+            command.argv.extend(("--sol", sol.model, sol.effort))
+        if "splitter" in command.args:
+            role = _role(command.args["splitter"], _MIDDLE | _ADVISORY)
+            splitter = PlanningRequest(*role)
+            command.argv.extend(("--splitter", *role))
         if "card_review" in command.args:
-            command.argv.extend(
-                ("--card-review", *_role(command.args["card_review"], _REVIEW))
-            )
+            role = _role(command.args["card_review"], _REVIEW)
+            reviewer = PlanningRequest(*role)
+            command.argv.extend(("--card-review", *role))
+        mode = str(command.args.get("mode", "direct"))
+        topology = str(command.args["topology"]) if "topology" in command.args else None
+        with ProjectStore.open_readonly(command.workspace.database) as store:
+            try:
+                resolve_stage_claim(
+                    store,
+                    plan_id,
+                    stage_id,
+                    mode,
+                    topology=topology,
+                    sol=sol,
+                    splitter=splitter,
+                    reviewer=reviewer,
+                    stage_scratch=stage_scratch,
+                    implementation_template=(
+                        str(command.args["implementation_template"])
+                        if "implementation_template" in command.args
+                        else None
+                    ),
+                )
+            except StageClaimConflict as error:
+                raise ActionConflict(str(error)) from error
         command.bins()
         return
 
@@ -284,21 +389,29 @@ def _stage(command: _Command, action: str) -> None:
         if command.boolean("prepare"):
             command.bins()
     elif action == "project.stage.leaf":
-        command.argv.append(_identifier(command.args["card_id"], "card_id", _CARD_ID))
+        card_id = _identifier(command.args["card_id"], "card_id", _CARD_ID)
+        command.argv.append(card_id)
+        executor = None
         if "implementation" in command.args:
-            command.argv.extend(
-                (
-                    "--implementation",
-                    *_role(command.args["implementation"], _LEAF, implementation=True),
-                )
+            role = _role(
+                command.args["implementation"], _IMPLEMENTATION, implementation=True
             )
+            executor = ImplementationChoice(*role)
+            command.argv.extend(("--implementation", *role))
         if "card_review" in command.args:
             command.argv.extend(
                 ("--card-review", *_role(command.args["card_review"], _REVIEW))
             )
         command.revision("baseline")
-        command.boolean("review_only")
-        command.boolean("refreeze")
+        review_only = command.boolean("review_only")
+        if review_only and "implementation_template" in command.args:
+            raise ValueError("an implementation template applies when launching a leaf")
+        command.token("implementation_template", TEMPLATE_CHOICES)
+        refreeze = command.boolean("refreeze")
+        command.boolean("revise")
+        _check_leaf_handoff(
+            command.workspace, stage_id, card_id, executor, refreeze=refreeze
+        )
     else:
         command.token("target")
         stage = read_resource(command.workspace, "stage", stage_id, {})["data"]
@@ -380,31 +493,104 @@ def _followup(command: _Command, _action: str) -> None:
     command.bins()
 
 
+def _check_implementation_handoffs(
+    workspace: Workspace,
+    ids: list[str],
+    dispatch: TaskDispatchPolicy,
+    *,
+    retry: bool = False,
+) -> None:
+    with ProjectStore.open_readonly(workspace.database) as store:
+        for identifier in ids:
+            planning = store.load_planning(identifier)
+            if planning.card is None:
+                continue
+            planner, reported = frozen_implementation_planner(store, planning)
+            if not is_top_level_planner(planner, reported):
+                continue
+            selected = _selected_dispatch(planning, dispatch)
+            if selected == TaskDispatchPolicy():
+                stage = stage_for_planning(store, identifier)
+                if stage is not None and stage.mode == "direct":
+                    selected = TaskDispatchPolicy(
+                        requested=ImplementationChoice(
+                            planner.provider, planner.model, planner.effort
+                        )
+                    )
+            unavailable: frozenset[tuple[str, str]] = frozenset()
+            if retry:
+                if not planning.bound_task_run_id:
+                    continue
+                state = store.load_task(planning.bound_task_run_id)
+                prepared = (
+                    prepared_for_task(state.current_attempt)
+                    if state.current_attempt
+                    else None
+                )
+                if not prepared:
+                    continue
+                selected = prepared.dispatch_policy
+                unavailable = _unavailable(state)
+            try:
+                resolve_implementation_handoff(
+                    planner,
+                    planning.card,
+                    planning.planning_input.frozen_rules,
+                    reported_planner_model=reported,
+                    requested=selected.requested,
+                    fallbacks=selected.fallbacks,
+                    task_type=selected.task_type,
+                    unavailable=unavailable,
+                )
+            except ImplementationHandoffError as error:
+                raise ActionConflict(str(error)) from error
+            except (NoImplementationAvailable, RuleConflict, ProtectedScopeError):
+                # Existing rule and availability failures are reported by the CLI job.
+                continue
+
+
 def _task_run(command: _Command, action: str) -> None:
     if action == "task.run_batch":
-        command.members("planning_run_ids", "plan", minimum=2)
+        ids = command.members("planning_run_ids", "plan", minimum=2)
+        if "implementation_templates" in command.args:
+            overrides = _fields(
+                command.args["implementation_templates"], (), tuple(ids)
+            )
+            for plan_id, value in overrides.items():
+                template = normalize_template(_token(value, "implementation template"))
+                command.argv.extend(("--leaf-template", plan_id, template))
     else:
-        command.argv.append(command.owned("planning_run_id", "plan"))
+        ids = [command.owned("planning_run_id", "plan")]
+        command.argv.extend(ids)
     command.storage(repository=True, runtime_directory=True)
     if action == "task.retry":
+        _check_implementation_handoffs(
+            command.workspace, ids, TaskDispatchPolicy(), retry=True
+        )
         command.argv.append("--retry")
         return
 
+    command.token("implementation_template", TEMPLATE_CHOICES)
+    requested = None
+    fallbacks = []
     if "implementation" in command.args:
-        command.argv.extend(
-            (
-                "--implementation",
-                *_role(
-                    command.args["implementation"], _IMPLEMENTATION, implementation=True
-                ),
-            )
+        primary = _role(
+            command.args["implementation"], _IMPLEMENTATION, implementation=True
         )
+        requested = ImplementationChoice(*primary)
+        command.argv.extend(("--implementation", *primary))
     if "fallbacks" in command.args:
         for item in _array(command.args["fallbacks"], "fallbacks", minimum=0):
-            command.argv.extend(
-                ("--fallback", *_role(item, _IMPLEMENTATION, implementation=True))
-            )
+            fallback = _role(item, _IMPLEMENTATION, implementation=True)
+            fallbacks.append(ImplementationChoice(*fallback))
+            command.argv.extend(("--fallback", *fallback))
     command.token("task_type")
+    dispatch = TaskDispatchPolicy(
+        str(command.args["task_type"]) if "task_type" in command.args else None,
+        requested,
+        tuple(fallbacks),
+    )
+    _check_implementation_handoffs(command.workspace, ids, dispatch)
     command.bins()
 
 
@@ -499,7 +685,7 @@ def _integration(command: _Command, action: str) -> None:
 
 type _Handler = Callable[[_Command, str], None]
 type _Spec = tuple[str, _Handler, tuple[str, ...], tuple[str, ...]]
-_STRATEGY = ("implementation", "fallbacks", "task_type")
+_STRATEGY = ("implementation", "fallbacks", "task_type", "implementation_template")
 _ACTIONS: dict[str, _Spec] = {
     "project.consult": (
         "project consult",
@@ -521,11 +707,38 @@ _ACTIONS: dict[str, _Spec] = {
     ),
     "project.plan": ("project plan", _project_plan, ("goal_id", "planner"), ()),
     "project.revise": ("project revise", _project_plan, ("plan_id", "document"), ()),
+    "project.owner.run": (
+        "project owner run",
+        _project_owner,
+        ("goal_id",),
+        ("implementation", "candidate", "feedback"),
+    ),
+    "project.owner.work": (
+        "project owner work",
+        _project_owner,
+        ("goal_id", "seat"),
+        ("implementation", "advisor", "candidate", "feedback", "timeout"),
+    ),
+    "project.owner.review": (
+        "project owner review",
+        _project_owner,
+        ("goal_id", "seat", "candidate"),
+        ("feedback",),
+    ),
     "project.stage.start": (
         "project stage start",
         _stage,
         ("plan_id", "stage_id"),
-        ("mode", "baseline", "sol", "card_review"),
+        (
+            "mode",
+            "topology",
+            "stage_scratch",
+            "baseline",
+            "sol",
+            "splitter",
+            "card_review",
+            "implementation_template",
+        ),
     ),
     "project.stage.resume": (
         "project stage resume",
@@ -537,7 +750,15 @@ _ACTIONS: dict[str, _Spec] = {
         "project stage leaf",
         _stage,
         ("stage_run_id", "card_id"),
-        ("implementation", "card_review", "baseline", "review_only", "refreeze"),
+        (
+            "implementation",
+            "card_review",
+            "baseline",
+            "review_only",
+            "refreeze",
+            "revise",
+            "implementation_template",
+        ),
     ),
     "project.stage.integrate": (
         "project stage integrate",
@@ -554,7 +775,12 @@ _ACTIONS: dict[str, _Spec] = {
     "plan.retry": ("task plan", _planning, ("planning_run_id",), ()),
     "task.run": ("task run", _task_run, ("planning_run_id",), _STRATEGY),
     "task.retry": ("task run", _task_run, ("planning_run_id",), ()),
-    "task.run_batch": ("task run-batch", _task_run, ("planning_run_ids",), _STRATEGY),
+    "task.run_batch": (
+        "task run-batch",
+        _task_run,
+        ("planning_run_ids",),
+        (*_STRATEGY, "implementation_templates"),
+    ),
     "task.test": (
         "task-test run",
         _task_evidence,

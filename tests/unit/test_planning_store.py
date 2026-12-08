@@ -561,7 +561,10 @@ def test_planning_v4_migration_preserves_a_real_v3_task(tmp_path, monkeypatch):
             original_input = store.load_task_input("legacy")
             assert store._connection.execute("PRAGMA user_version").fetchone()[0] == 3
     with PlanningStore(path) as store:
-        assert store._connection.execute("PRAGMA user_version").fetchone()[0] == 14
+        assert (
+            store._connection.execute("PRAGMA user_version").fetchone()[0]
+            == database._migration_scripts()[-1][0]
+        )
         assert store.load_task("legacy") == original_state
         assert store.load_task_input("legacy") == original_input
         assert store.load_task_history("legacy") == ()
@@ -1141,10 +1144,17 @@ def history_prefix(store):
     }
 
 
-@pytest.mark.parametrize("stage", ["draft", "review"])
+@pytest.mark.parametrize(
+    ("stage", "version"),
+    [
+        ("draft", "planning-draft-v2"),
+        ("review", "planning-review-v2"),
+        ("draft", "planning-draft-v7"),
+    ],
+)
 @pytest.mark.parametrize("missing", ["both", "length", "hash"])
-def test_planning_v2_reservation_requires_complete_history_prefix(
-    tmp_path, stage, missing
+def test_feedback_aware_reservation_requires_complete_history_prefix(
+    tmp_path, stage, version, missing
 ):
     with PlanningStore(tmp_path / "required-prefix.db") as store:
         value, card, source, pair = create_reservable_plan(store)
@@ -1157,10 +1167,15 @@ def test_planning_v2_reservation_requires_complete_history_prefix(
             prefix = {}
         else:
             prefix.pop(f"expected_history_{missing}")
+        started, prepared = reservation(value, source, stage=stage, card=card)
+        started = replace(
+            started, event=replace(started.event, prompt_template_version=version)
+        )
         with pytest.raises(ValueError, match="history prefix"):
             store.reserve_planning_attempt(
                 "plan",
-                *v2_reservation(value, source, stage=stage, card=card),
+                started,
+                prepared,
                 **prefix,
             )
         assert (

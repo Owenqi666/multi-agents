@@ -27,8 +27,23 @@ from multi_agent.core.planning import (
     UserDecision,
     planning_json,
 )
-from multi_agent.core.tasks import TaskCard
+from multi_agent.core.tasks import (
+    CONTINUED_AMEND_VERSION,
+    TaskCard,
+    apply_reviewed_amendment,
+)
 
+PROJECT_SPLIT_VERSION = "planning-draft-v7"
+SCRATCH_SPLIT_VERSION = "planning-draft-scratch-v1"
+SCRATCH_REVIEW_VERSION = "planning-review-scratch-v1"
+LEGACY_MULTICARD_SPLIT_VERSIONS = ("planning-draft-v4", "planning-draft-v5")
+PROJECT_SPLIT_VERSIONS = (
+    *LEGACY_MULTICARD_SPLIT_VERSIONS,
+    "planning-draft-v6",
+    PROJECT_SPLIT_VERSION,
+    SCRATCH_SPLIT_VERSION,
+    CONTINUED_AMEND_VERSION,
+)
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]*\Z")
 _TASK_HASH = re.compile(r"[0-9a-f]{64}\Z")
 # Static accepted vocabulary, not evidence of model catalog support.
@@ -83,6 +98,13 @@ def validate_planning_input(
     """Check user declarations, preserving their exact text and provenance."""
     _record(value, PlanningInput, "planning input")
     _input_text(value.requirements)
+    if value.scratch_workspace_id is not None and (
+        not configured_roles
+        or not re.fullmatch(r"stage-[0-9a-f]{32}", value.scratch_workspace_id)
+    ):
+        raise ValueError(
+            "scratch planning requires a frozen stage workspace identifier"
+        )
     for stage, provider in LEGACY_PLANNING_PROVIDERS.items():
         _request(value.request_for(stage), None if configured_roles else provider)
     baseline = _string(value.frozen_rules.baseline_commit, "rules baseline")
@@ -127,7 +149,9 @@ def parse_planning_draft(
     """Validate a single draft; unanswered blocking questions remain visible."""
     validate_planning_input(planning_input, configured_roles=configured_roles)
     try:
-        card = parse_task_card(text)
+        card = parse_task_card(
+            text, scratch=planning_input.scratch_workspace_id is not None
+        )
     except RecursionError as error:
         raise ValueError("planning draft nesting exceeds the parser limit") from error
     rules = planning_input.frozen_rules
@@ -154,15 +178,36 @@ def parse_planning_draft(
     return card
 
 
-def parse_project_split(text: str, value: PlanningInput) -> tuple[TaskCard, ...]:
+def parse_project_split(
+    text: str, value: PlanningInput, *, template_version: str = PROJECT_SPLIT_VERSION
+) -> tuple[TaskCard, ...]:
     result = json.loads(text)
     if not isinstance(result, dict) or set(result) != {"cards"}:
         raise ValueError("a stage split must contain only cards")
     entries = result["cards"]
-    if not isinstance(entries, list) or len(entries) < 2:
+    if template_version not in PROJECT_SPLIT_VERSIONS:
+        raise ValueError("invalid delegated planning template version")
+    scratch = value.scratch_workspace_id is not None
+    if scratch != (template_version == SCRATCH_SPLIT_VERSION):
+        raise ValueError("scratch split requires a frozen stage workspace")
+    if template_version in LEGACY_MULTICARD_SPLIT_VERSIONS and (
+        not isinstance(entries, list) or len(entries) < 2
+    ):
         raise ValueError("a delegated stage must have at least two cards")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("a delegated stage must have at least one card")
+    if template_version == CONTINUED_AMEND_VERSION:
+        amended = apply_reviewed_amendment(value.requirements, entries)
+        return (
+            parse_planning_draft(
+                planning_json(amended.to_dict()),
+                value,
+                configured_roles=True,
+                verified_dependency_ids=frozenset(amended.depends_on),
+            ),
+        )
     artifacts = tuple(planning_json(entry) for entry in entries)
-    known = frozenset(parse_task_card(item).id for item in artifacts)
+    known = frozenset(parse_task_card(item, scratch=scratch).id for item in artifacts)
     cards = tuple(
         parse_planning_draft(
             item, value, configured_roles=True, verified_dependency_ids=known

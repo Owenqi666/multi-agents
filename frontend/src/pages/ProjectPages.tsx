@@ -12,6 +12,7 @@ import { EmptyState } from '../components/EmptyState';
 import { ModelPicker, requestFrom, type PickerChoice } from '../components/ModelPicker';
 import { ReadFrame } from '../components/ReadNote';
 import { EnvironmentHint } from './GoalPages';
+import { WholeTaskOwnerPanel } from './WholeTaskOwnerPanel';
 import { Facts, Page, Section, useResource } from './common';
 import { tx } from '../i18n';
 
@@ -70,6 +71,7 @@ function GoalBlock({ goal, plans }: { goal: Goal; plans: Project['plans'] }) {
         [tx('基线'), <code>{shortId(goal.baseline_commit, 10)}</code>],
         [tx('需求咨询'), goal.consultation ? <Link href={to('consultations', goal.consultation.consultation_id)}>{tx('查看')}</Link> : tx('没有')],
       ]} />
+      {!archive && <Link className="btn" href={to('goals', goal.goal_id)}>{tx('打开整题工作区')}</Link>}
       <h3 className="sub-head">{tx('计划')}</h3>
       {mine.length ? <ul className="plain-list">{mine.map((p) => <PlanRow key={p.plan_id} plan={p} />)}</ul> : <p className="muted">{tx('还没有计划。')}</p>}
       {planning ? <p className="stale-note">{tx('计划生成中，最多 300 秒；上面的列表会出现进行中的计划。')}</p> : null}
@@ -100,15 +102,17 @@ export function ProjectPage({ id }: { id: string }) {
 }
 
 export function GoalPage({ id }: { id: string }) {
-  const read = useResource<Goal>('goal', id);
+  const archive = useArchiveMode();
+  const read = useResource<Goal>('goal', id, archive ? undefined : { owner: '1' });
   return (
     <Page kicker={tx('目标 · {0}', shortId(id))} title={tx('目标')}>
       <ReadFrame read={{ ...read, data: read.data?.data ?? null }} what={tx('目标')}>
         {(g) => (
-          <Section title={tx('确认的目标')}>
+          <><Section title={tx('确认的目标')}>
             <pre className="goal-text">{g.confirmed_goal}</pre>
             <p><Link className="btn" href={to('projects', g.project_id)}>{tx('打开项目')}</Link></p>
           </Section>
+          {!archive && g.owner && <WholeTaskOwnerPanel key={g.goal_id} goalId={g.goal_id} owner={g.owner} />}</>
         )}
       </ReadFrame>
     </Page>

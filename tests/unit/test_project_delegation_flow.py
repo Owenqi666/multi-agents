@@ -14,13 +14,18 @@ from test_task_batch import batch_arguments
 from multi_agent.cli.integration_cli import inspect_delegated_prerequisite_integration
 from multi_agent.cli.planning_evidence import inspect_projected_draft
 from multi_agent.cli.workspaces import executor_lock
+from multi_agent.core.handoff_routing import (
+    TASK_HANDOFF_VERSION,
+    TASK_IMPLEMENTATION_VERSION,
+)
 from multi_agent.store.project_store import ProjectStore
 
 workflow = helpers.workflow
 
 
+@pytest.mark.parametrize("topology", ["three-tier", "two-tier"])
 def test_delegated_stage_split_projects_two_leaves_and_verifies_exact_integration(
-    workflow,
+    workflow, topology
 ):
     workflow.database = workflow.base / "reviews.sqlite3"
     repo = workflow.repository
@@ -29,7 +34,8 @@ def test_delegated_stage_split_projects_two_leaves_and_verifies_exact_integratio
     banner_bytes = b'export const banner = "welcome";\n'
     amount = "backend/amount.py"
     amount_bytes = b"AMOUNT = 1\n"
-    first_model, second_model = "claude-sonnet-5-5", "claude-sonnet-4-6"
+    family = "sonnet" if topology == "three-tier" else "opus"
+    first_model, second_model = f"claude-{family}-5-5", f"claude-{family}-4-6"
 
     # The registered suite must read both delivered files from the integration.
     check = repo / "checks/test.py"
@@ -105,6 +111,12 @@ def test_delegated_stage_split_projects_two_leaves_and_verifies_exact_integratio
         ],
     )
     claude = helpers.executable(workflow, "claude", "stage-delegate")
+    stage_flags = []
+    splitter = "gpt-6.2-sol" if topology == "three-tier" else "gpt-6.2-astra"
+    if topology == "two-tier":
+        stage_flags = ["--topology", topology, "--splitter", "codex", splitter, "high"]
+        transport = workflow.base / "bin/codex-transport.py"
+        transport.write_text(transport.read_text().replace("gpt-6.2-sol", splitter))
     split = helpers.successful(
         *prefix,
         "start",
@@ -112,6 +124,7 @@ def test_delegated_stage_split_projects_two_leaves_and_verifies_exact_integratio
         "write",
         "--mode",
         "delegate",
+        *stage_flags,
         "--codex-bin",
         codex,
         "--claude-bin",
@@ -127,6 +140,7 @@ def test_delegated_stage_split_projects_two_leaves_and_verifies_exact_integratio
     executor = ("--implementation", "claude-code")
     wire = workflow.base / "stage-delegate-wire.jsonl"
     assert split["mode"] == "delegate" and split["split_verified"]
+    assert split["topology"] == topology
     assert split["execution_baseline"] == direct["candidate"]
     assert [item["card_id"] for item in split["leaves"]] == [first_id, second_id]
     assert all(item["planning_run_id"] is None for item in split["leaves"])
@@ -142,7 +156,7 @@ def test_delegated_stage_split_projects_two_leaves_and_verifies_exact_integratio
         "high",
         "--card-review",
         "codex",
-        "gpt-6.2-sol",
+        splitter,
         "high",
         "--review-only",
     )
@@ -224,7 +238,9 @@ def test_delegated_stage_split_projects_two_leaves_and_verifies_exact_integratio
         },
         barrier=str(barrier),
     )
-    args = batch_arguments(workflow, first, second, implementation)
+    args = batch_arguments(
+        workflow, first, second, implementation, timeout=None, grace=None
+    )
     offset = args.index("--implementation")
     del args[offset : offset + 4]
     batch = helpers.successful(*args)
@@ -276,21 +292,39 @@ def test_delegated_stage_split_projects_two_leaves_and_verifies_exact_integratio
         (delivery,) = (
             item for item in deliveries if parent["card_hash"] in item["prompt"]
         )
-        frozen = json.loads(
-            delivery["prompt"].split(
-                "Frozen implementation input (canonical JSON):\n", 1
-            )[1]
-        )
-        assert (
-            parent["card_hash"] == review["report"]["task_hash"] == frozen["task_hash"]
-        )
-        assert frozen["task_input"]["card"] == leaf["planning"]["card"]
-        assert set(delivery["after"]) == set(
-            frozen["task_input"]["card"]["write_scope"]
-        )
-        assert plan["plan_id"] in frozen["task_input"]["requirements"]
-        assert run_id in frozen["task_input"]["requirements"]
         task = settled[leaf["planning_run_id"]]
+        with ProjectStore.open_readonly(workflow.database) as store:
+            frozen = store.load_task_input(task["task_run_id"])
+        assert (
+            frozen.card.task_hash
+            == parent["card_hash"]
+            == review["report"]["task_hash"]
+        )
+        assert frozen.card.to_dict() == leaf["planning"]["card"]
+        assert set(delivery["after"]) == set(frozen.card.write_scope)
+        assert plan["plan_id"] in frozen.requirements and run_id in frozen.requirements
+
+        prompt = delivery["prompt"]
+        version = task["attempts"][0]["request"]["prompt_template_version"]
+        if topology == "two-tier" and model == "claude-opus-5-5":
+            assert version == TASK_HANDOFF_VERSION  # Verified Astra → Opus default.
+            assert f"## Reviewed card {frozen.card.id}\n" in prompt
+            assert frozen.card.goal in prompt and plan["plan_id"] in prompt
+            assert all(path in prompt for path in frozen.card.write_scope)
+        else:
+            assert version == TASK_IMPLEMENTATION_VERSION
+            envelope = json.loads(
+                prompt.split("Frozen implementation input (canonical JSON):\n", 1)[1]
+            )
+            assert envelope["task_hash"] == frozen.card.task_hash
+            assert envelope["task_input"]["card"] == frozen.card.to_dict()
+            assert envelope["task_input"]["requirements"] == frozen.requirements
+        (policy,) = (
+            event["policy"]
+            for event in task["attempts"][0]["events"]
+            if "policy" in event
+        )
+        assert (policy["timeout"], policy["grace"]) == (20, 0.2)
         assert task["attempts"][0]["request"]["decision"]["choice"]["model"] == model
 
     partial = integrate(batch["tasks"][0])
@@ -378,5 +412,35 @@ def test_delegated_stage_split_projects_two_leaves_and_verifies_exact_integratio
         ("amount", "direct"),
         ("write", "delegate"),
     ]
+    if topology == "two-tier":
+        downstream = helpers.successful(
+            *prefix,
+            "start",
+            plan["plan_id"],
+            "later",
+            "--mode",
+            "delegate",
+            *stage_flags,
+            "--codex-bin",
+            codex,
+            "--claude-bin",
+            claude,
+            "--timeout",
+            "20",
+        )
+        (dependency,) = downstream["dependencies"]
+        current = helpers.successful(*show_args)["integration"]
+        assert dependency["integration"] == {
+            key: current[key]
+            for key in (
+                "integration_id",
+                "candidate",
+                "test_attempt",
+                "test_evidence_hash",
+                "review_round_id",
+                "review_snapshot_id",
+            )
+        }
+        assert downstream["execution_baseline"] == current["candidate"]
     assert helpers.git(repo, "rev-parse", "HEAD") == workflow.baseline
     assert helpers.git(repo, "status", "--porcelain") == ""

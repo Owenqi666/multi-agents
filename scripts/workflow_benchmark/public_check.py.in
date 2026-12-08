@@ -1,0 +1,28 @@
+"""Visible regression command distributed identically with the three initial trees."""
+import ast
+import json
+import os
+from pathlib import Path
+import sys
+
+
+def main():
+    root = Path.cwd()
+    config = json.loads((root / ".multi-agent/public.json").read_bytes())
+    # In isolated mode the only third-party modules available are these exact
+    # runner dependencies. The current project's own source always comes first.
+    sys.path[:0] = [str(p) for p in (root / "src", root, Path(config["test_libraries"]))]
+    os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    if config["tests"]:
+        import pytest
+        return pytest.main(["--rootdir=.", "--confcutdir=.", "-q", "-rN", "-p", "no:cacheprovider", "--disable-warnings",
+                            "--maxfail=1", *config["tests"]])
+    for name in config["sources"]:
+        path = root / name
+        ast.parse(path.read_bytes(), filename=name)
+    print(f"Parsed {len(config['sources'])} registered source modules.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -170,13 +170,18 @@ export function deriveStory(input: StoryInput): Story {
       id: 'claim', step: 4, title: txc('step', '领取阶段'), phase: tx('阶段'), holders: [YOU()], fork: null,
       carry: plan ? tx('项目计划') : tx('阶段 {0}', stage.stage_id),
       note: tx('你领取了阶段{0}，工作台确认前置阶段都已审核通过。', stageName)
-        + (stage.mode === 'direct' ? tx('直接模式：Sol 拟一张卡，自己实施。') : tx('分派模式：Sol 拆成子卡，交给 Terra 和 Sonnet。')),
+        + (stage.mode === 'direct' ? tx('直接模式：Sol 拟一张卡，自己实施。') : stage.topology === 'two-tier'
+          ? tx('两层分派由 Astra 或 Fable 拆卡，每张子卡由 Sol 或 Opus 实施。')
+          : tx('三层分派由 Sol 或 Opus 拆卡，每张子卡由 Terra 或 Sonnet 实施。')),
     });
     if (stage.mode === 'direct') directStage(stage, beats, loops);
     else delegateStage(stage, beats, loops, input.integrationHistory ?? []);
   }
 
-  return { beats, phases: phaseSpans(beats), loops };
+  return {
+    beats, phases: phaseSpans(beats), loops,
+    ...(stage?.mode === 'delegate' ? { delegationTopology: stage.topology ?? 'three-tier' } : {}),
+  };
 }
 
 function draftBeat(stage: Stage): Beat | null {
@@ -186,7 +191,7 @@ function draftBeat(stage: Stage): Beat | null {
   const leaves = stage.mode === 'delegate' ? stage.leaves.length : 0;
   return {
     id: 'draft', step: 5, title: split ? txc('step', '拆分') : txc('step', '拟卡'), phase: tx('阶段'),
-    holders: [modelHolder('sol', tx('阶段负责人'), draft.request.request, fromRuntime(draft))],
+    holders: [modelHolder('stage-lead', tx('阶段负责人'), draft.request.request, fromRuntime(draft))],
     fork: null, carry: tx('阶段 {0}', stage.stage_id),
     note: split ? tx('阶段负责人把阶段拆成 {0} 张子卡，写明依赖和写入范围。', leaves) : tx('阶段负责人把阶段写成一张任务卡：目标、写入范围和验收条件。'),
   };
@@ -382,8 +387,13 @@ export function runningBeat(job: JobLike): Beat | null {
     case 'project.confirm': return beat(2, txc('step', '确认目标'), [YOU()]);
     case 'project.plan': return beat(3, txc('step', '项目计划'), [seat('planner', tx('规划'), a.planner)]);
     case 'project.revise': return beat(3, txc('step', '修订计划'), [YOU()]);
-    case 'project.stage.start': return beat(5, txc('step', '拟卡、复核和实施'), [seat('sol', tx('阶段负责人'), a.sol ? { provider: 'codex', ...(a.sol as object) } : null)]);
-    case 'project.stage.resume': return beat(5, txc('step', '恢复阶段'), [seat('sol', tx('阶段负责人'), null)]);
+    case 'project.owner.run': return beat(7, tx('整题实施'), [seat('impl', tx('整题负责人'), a.implementation)]);
+    case 'project.owner.work': return beat(7, tx('运行整题工作流'), [seat('impl', tx('整题负责人'), a.implementation), seat('seat-1', tx('独立审核'), a.seat)]);
+    case 'project.owner.review': return beat(10, tx('整题独审'), [seat('seat-1', tx('独立审核'), a.seat)]);
+    case 'project.stage.start': return beat(5, a.mode === 'delegate' ? txc('step', '拆分') : txc('step', '拟卡、复核和实施'), [
+      seat('stage-lead', tx('阶段负责人'), a.splitter ?? (a.sol ? { provider: 'codex', ...(a.sol as object) } : null)),
+    ]);
+    case 'project.stage.resume': return beat(5, txc('step', '恢复阶段'), [seat('stage-lead', tx('阶段负责人'), null)]);
     case 'project.stage.leaf': return beat(6, txc('step', '子卡复核'), [seat('card-review', tx('卡片复核'), null)]);
     case 'task.run': case 'task.retry': case 'task.run_batch':
       return beat(7, txc('step', '实施'), [seat('impl', tx('实施'), a.implementation)]);
@@ -409,5 +419,11 @@ export function withRunningJob(story: Story, job: JobLike | null): Story {
   const extra = job ? runningBeat(job) : null;
   if (!extra) return story;
   const beats = [...story.beats, extra];
-  return { beats, phases: phaseSpans(beats), loops: story.loops };
+  const claiming = job?.action === 'project.stage.start' && job.args?.mode === 'delegate';
+  const requested = job?.args?.topology;
+  const topology = requested === 'two-tier' || requested === 'three-tier' ? requested : story.delegationTopology ?? 'three-tier';
+  return {
+    ...story, beats, phases: phaseSpans(beats),
+    ...(claiming ? { delegationTopology: topology } : {}),
+  };
 }

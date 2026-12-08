@@ -1,0 +1,638 @@
+{
+  "T67": {
+    "archive": "project-delegation/T67-native-77991ab",
+    "product_commit": "77991abbef3d7f448e3d620f8742022dc03ab858",
+    "seed": "b3ff8f4b37dc10e49cedf584135ca308c7dfec87",
+    "upstream": {
+      "stage_id": "format_amount",
+      "stage_run_id": "stage-5433c45664f14da9bf25eda95f97fd57",
+      "candidate": "5eff443e00203a83a45a4042e8f9adb6fda568b2",
+      "test_attempt": 1,
+      "review_round_id": "0ac6fd69ed574e05a1869d7f8fd17969",
+      "plan_id": "plan-b00a4ae100ff47c6a95387510626bd87",
+      "task_run_id": "247603e9115e4ee1a2fb07c12b6cecb3",
+      "implementation_attempt": 1
+    },
+    "leaves": {
+      "income": {
+        "run": "d58604134a7d4801b66c4afc3f45bcfe",
+        "plan_hash": "9bf7384e2db5ea6d43a3a1f1537937e98f7715114238b5a9f22a1da95ed35515",
+        "prompts": [
+          {
+            "file": "project-delegation/T67-native-77991ab/data/leaf-work-5d75173fb1d249bcbb098b352f76855d/context/prompt.txt",
+            "bytes": 18586,
+            "sha256": "3aab76a1d4f32339272b64dd390407752a562d462b689797c0a5e1c106b52f8e",
+            "template": "implementation-managed-v1",
+            "task_hash": "b58dc63b952ae4d312372079cccf9b0057758a48d9494b334bb98dfccf6ec82e",
+            "original_bytes": 18922,
+            "original_sha256": "40e56339293a2b72eedf7751904553a1da81bb9db4b69128a1e4b67f57893e65"
+          }
+        ],
+        "candidate": "397fed09ba2634a2efcd4d23337a63d00525f8e1",
+        "planning_run": "5d75173fb1d249bcbb098b352f76855d",
+        "pre_edit_tools": [
+          {
+            "command": "/bin/zsh -c 'ls -la app && cat app/amount.pl && cat bin/ledger.pl'",
+            "file_reads": [
+              "app/amount.pl",
+              "bin/ledger.pl"
+            ]
+          }
+        ],
+        "native_log": {
+          "file": "project-delegation/T67-native-77991ab/data/leaf-work-5d75173fb1d249bcbb098b352f76855d/logs/codex-643a2eaea1a848b896b242c0ebff66f7.jsonl",
+          "bytes": 124947,
+          "sha256": "9062c96322119841b3c675557a8548c36154953213c4ce624a746d54b1476781"
+        },
+        "acceptance": [
+          "PASS income",
+          "unavailable action: expense"
+        ],
+        "short_handoff": {
+          "template": "implementation-handoff-v2",
+          "file": "t67-income-v2.txt",
+          "bytes": 10467,
+          "sha256": "c2a0803b6edf507c6967e05b434874f950c7f76c05f9838e8b22586db4938de2",
+          "original_bytes": 10491,
+          "original_sha256": "4c18450ffe5a70497474a1cc14ead1fd170229703ef0470b5f929dff45e6e45e"
+        }
+      },
+      "expense": {
+        "run": "aa5710eca1ad4b8e91f752d537ed7b0a",
+        "plan_hash": "50a3ede322c5394f9d0b3a9395feccae2a3538210471d83884ac19fa4f32e686",
+        "prompts": [
+          {
+            "file": "project-delegation/T67-native-77991ab/data/leaf-work-488d7b4bfb7545dfb9ef321859b2b9c8/context/prompt.txt",
+            "bytes": 18604,
+            "sha256": "be8963563cc42c2228667dc8ecb1a5e6b723e8fc50f5886b8bbcd02bafeabff7",
+            "template": "implementation-managed-v1",
+            "task_hash": "f0cd414c98e6363ef1d901268ab33ef3b55baf0027332f71b825f56e8ebf470e",
+            "original_bytes": 18940,
+            "original_sha256": "40dee9add8b345192f78ad87b4ad8ea5a82846b3fbfb3626b756aa09268dd993"
+          }
+        ],
+        "candidate": "cf30873dbf6ab0e072c7c750e5b50b495b2b2e7b",
+        "planning_run": "488d7b4bfb7545dfb9ef321859b2b9c8",
+        "pre_edit_tools": [
+          {
+            "command": "/bin/zsh -c 'ls -la app && cat app/amount.pl && cat bin/ledger.pl'",
+            "file_reads": [
+              "app/amount.pl",
+              "bin/ledger.pl"
+            ]
+          }
+        ],
+        "native_log": {
+          "file": "project-delegation/T67-native-77991ab/data/leaf-work-488d7b4bfb7545dfb9ef321859b2b9c8/logs/codex-08f00ea73b9a499fb6911b10c7f260fe.jsonl",
+          "bytes": 127194,
+          "sha256": "8a3b43257aade7279032dfd8bd5651243cfde23d25ca1639f283c0c4667439c4"
+        },
+        "acceptance": [
+          "PASS expense",
+          "unavailable action: income"
+        ],
+        "short_handoff": {
+          "template": "implementation-handoff-v2",
+          "file": "t67-expense-v2.txt",
+          "bytes": 10485,
+          "sha256": "d08704bca52bb2f42abc32e3ec49d5936aa881d7dfd74647811a3a83fb236639",
+          "original_bytes": 10509,
+          "original_sha256": "afdeaf309ba47a695c00a1ae231f1ac7cd268406b8e6ab186504bf8e459dbf5c"
+        }
+      }
+    },
+    "project_stage": {
+      "bytes": 8229,
+      "sha256": "214fa7c42556e1e77d13602b75915eadff4b68ecad9006ff84b1fc77c6adeb14"
+    },
+    "roles": [
+      {
+        "role": "delegate_split",
+        "request": {
+          "provider": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "high"
+        },
+        "reported_model": null,
+        "reported_effort": null
+      },
+      {
+        "role": "income_card_review",
+        "request": {
+          "provider": "claude",
+          "model": "claude-opus-5-5",
+          "effort": "high"
+        },
+        "reported_model": "claude-opus-5-5",
+        "reported_effort": null
+      },
+      {
+        "role": "income_implementation",
+        "request": {
+          "provider": "codex",
+          "model": "gpt-6.1-terra",
+          "effort": "medium"
+        },
+        "reported_model": null,
+        "reported_effort": null
+      },
+      {
+        "role": "expense_card_review",
+        "request": {
+          "provider": "claude",
+          "model": "claude-opus-5-5",
+          "effort": "high"
+        },
+        "reported_model": "claude-opus-5-5",
+        "reported_effort": null
+      },
+      {
+        "role": "expense_implementation",
+        "request": {
+          "provider": "codex",
+          "model": "gpt-6.1-terra",
+          "effort": "medium"
+        },
+        "reported_model": null,
+        "reported_effort": null
+      },
+      {
+        "role": "integration_code_review",
+        "request": {
+          "provider": "claude",
+          "model": "claude-opus-5-5",
+          "effort": "high"
+        },
+        "reported_model": "claude-opus-5-5",
+        "reported_effort": null
+      }
+    ],
+    "rejected_income": {
+      "card_id": "T-0001",
+      "task_run_id": null,
+      "candidate": null,
+      "review_ready": false,
+      "blocked_reason": "Most of the T-0001 card matches the income leaf. It uses the correct baseline (5eff443e, the accepted amount revision, which has app/amount.pl and no app/income.pl). Its write scope is limited to app/income.pl, which matches the rules route for the gpt-6.1-terra/medium executor. Its interface contract for ledger_income matches the dispatcher in bin/ledger.pl. Its CLI examples (500 -120 250 -30 0 → 750; -37 0 → 0; empty list → 0) match what checks/ledger.pl tests in income mode. It cites only the registered `test` command plus the stage's named `income` acceptance command, and depends_on [] is right for an independent sibling. One acceptance criterion is the problem. The fourth criterion makes acceptance of this leaf depend on the combined revision passing `perl checks/ledger.pl delegated`. That mode requires app/expense.pl, which belongs to the sibling expense card. The criterion cannot be checked on this leaf's own candidate. It also contradicts the card's own deliverables and depends_on [], and it would push an implementer toward writing outside its write scope. Integration acceptance belongs to the stage or workbench step, not to this leaf.",
+      "planning_phase": "revision_required"
+    },
+    "integration": {
+      "id": "c836316f0e734d8e92b73dc6a0ae90bd",
+      "candidate": "e34eabaa75b2fa6d1a5cf009eb2e7bc420a86c21",
+      "acceptance": {
+        "acceptance_id": "3e71452fe73143638184f6b76660babd",
+        "integration_id": "c836316f0e734d8e92b73dc6a0ae90bd",
+        "target_ref": "refs/heads/multi-agent/stages/stage-f9153cd0515f4dc583eb43b1a0a2718e",
+        "target_baseline": "5eff443e00203a83a45a4042e8f9adb6fda568b2",
+        "candidate": {
+          "ref": "refs/multi-agent/integrations/c836316f0e734d8e92b73dc6a0ae90bd",
+          "commit": "e34eabaa75b2fa6d1a5cf009eb2e7bc420a86c21",
+          "tree": "6ff39aea145026ff00175c34b74ca0a9ae4aa81a"
+        },
+        "test_attempt": 1,
+        "test_evidence_hash": "f8512883b65084188430b2519c92e311d7e9967cd1f327f0fc21da795446a782",
+        "review_round_id": "3ee0026e81b34a45a365ef887de470d0",
+        "snapshot_id": "7a7b4900cc02f38fc66a8b5c5188eca1ebd50f668ed88ffee96189cea56dfb81",
+        "review_checkpoint_hash": "40f9ac670e360ebb8b9e03666ed62db03d4fc3ff0946fb136d8c331f3f7dc7a1",
+        "accepted_at": "2026-11-19T16:04:34.350171+00:00"
+      },
+      "named_check": "PASS delegated",
+      "suite": [
+        {
+          "command": {
+            "name": "test",
+            "executable": "perl",
+            "args": [
+              "checks/ledger.pl",
+              "suite"
+            ]
+          },
+          "exit_code": 0,
+          "qualified": true,
+          "manifest_sha256": "a65f0416c49cc12f0f9d7cbfdef6dcca6cae538a8d613cea1e846b8aa3bc0658"
+        }
+      ],
+      "assessment": "ready",
+      "review_policy": {
+        "kind": "review",
+        "created_at": "2026-11-19T16:03:46.957371+00:00",
+        "timeout": 180,
+        "grace": 2,
+        "executables": {
+          "claude": "/opt/replay/.local/share/claude/versions/2.1.325"
+        },
+        "parent_round_id": null
+      },
+      "test_policy": {
+        "executable": "/opt/replay/.codex/packages/standalone/releases/0.169.0-aarch64-apple-darwin/bin/codex",
+        "executable_identity": [
+          16777230,
+          79528579
+        ],
+        "executable_sha256": "739cda86e15d30a6e2b40cf8dcbbfb988aaf48b305b27065573bb8e9fd41d002",
+        "grace": 2.0,
+        "output_bytes_limit": 8388608,
+        "output_scope": "server-emitted-notifications-v1",
+        "required_stop_scope": "command-request-and-owned-runtime-v1",
+        "runtime_read_paths": [
+          "/System/Library/Perl/5.34"
+        ],
+        "timeout": 180.0,
+        "tool_directories": [],
+        "version": 1
+      }
+    },
+    "evidence": [
+      {
+        "file": "project-delegation/T67-native-77991ab/RESULT.json",
+        "bytes": 5395,
+        "sha256": "4635c98f51e9e5fa2d87dd72951811543fa995580197a5d780fab47f5bbd8dc1"
+      },
+      {
+        "file": "project-delegation/T67-native-77991ab/income.json",
+        "bytes": 34495,
+        "sha256": "731b269a7122c5146c64e298e65a7c62318bc0a0cb56871d51c1980ec63eed4e"
+      },
+      {
+        "file": "project-delegation/T67-native-77991ab/revised-split.json",
+        "bytes": 51644,
+        "sha256": "2e4e2a389e83907f0b87cfd76da6474496f08e48e4dd035d01f723db99945ac2"
+      },
+      {
+        "file": "project-delegation/T67-native-77991ab/revised-income.json",
+        "bytes": 86248,
+        "sha256": "56534cfa317d6ca4cb692e4b89cd35fc735095dbb0bd7ddc2a19d91459af14a7"
+      },
+      {
+        "file": "project-delegation/T67-native-77991ab/revised-expense.json",
+        "bytes": 86337,
+        "sha256": "340cb84f5e0d9a73126d2a1e529e1dfc64445825171385cd5e65bc5378a6cf98"
+      },
+      {
+        "file": "project-delegation/T67-native-77991ab/income-check.txt",
+        "bytes": 40,
+        "sha256": "fc55cf6ef1a7fc435973cdfae320a34b6f5f4d8adce4e4cc1be4e273973b00f0"
+      },
+      {
+        "file": "project-delegation/T67-native-77991ab/expense-check.txt",
+        "bytes": 40,
+        "sha256": "73952628bbd1163a59968268ce5e3653ebd7fab2a3aecb25fbe9e18e1ec5158b"
+      },
+      {
+        "file": "project-delegation/T67-native-77991ab/integrate.json",
+        "bytes": 32071,
+        "sha256": "2be73b8b75e93844923c778e42a6fe5fdd681632797791fa23c696359987cce0"
+      },
+      {
+        "file": "project-delegation/T67-native-77991ab/integration-test.json",
+        "bytes": 3036,
+        "sha256": "093538f2357bbe3318e77a4fe621659e9621cb4d7fc6edd86c71b3d5178eb936"
+      },
+      {
+        "file": "project-delegation/T67-native-77991ab/delegated-check.txt",
+        "bytes": 15,
+        "sha256": "afd18b0f4cdae4676046aeef640e84c9a17d7611ff86906f017d196035fb141b"
+      },
+      {
+        "file": "project-delegation/T67-native-77991ab/integration-review.json",
+        "bytes": 15371,
+        "sha256": "1836b9a45f96045224d43a7259f468f92458555ac789f55d93b9b2120192099c"
+      },
+      {
+        "file": "project-delegation/T67-native-77991ab/accept.json",
+        "bytes": 1907,
+        "sha256": "0ae36b41db8a9fe0eb5119d0154e21898d7b981b349d9faee2f338e713e58a05"
+      },
+      {
+        "file": "project-delegation/T67-native-77991ab/model-evidence.json",
+        "bytes": 4293,
+        "sha256": "47b0e1b27be913a88280ff5bfc71840e4971ea501b249225ca66dd29a6fd5efe"
+      }
+    ],
+    "fixture": {
+      "file": "t67.json.gz",
+      "json_sha256": "dcc62b9451eba5af197635674d9f4f523c68407e67dbc6735131c60115bad9d1",
+      "description": "Public replay derived from T57/T67. Local paths, session identifiers and workspace ownership tokens are normalized. Prompt byte counts and SHA-256 values refer to this copy; original prompt lengths and digests are retained for provenance."
+    }
+  },
+  "T57": {
+    "archive": "phase-two/T57-native-23589b0b98ac",
+    "product_commit": "23589b0b98acd7198fb1ad64ec80344209fd1e39",
+    "baseline": "695cfcdea1f50395312f0421aad9966dda2f46fb",
+    "run": "485dd2d6f1554cd6aa0ee9266ac85dbd",
+    "plan_hash": "b7dd51927ce80214ca51c5cb5841d7c02bb3e3bc314513f068b1487071cf0608",
+    "prompts": [
+      {
+        "file": "phase-two/T57-native-23589b0b98ac/state/implementation/context/prompt.txt",
+        "bytes": 12487,
+        "sha256": "c17b9a427499504655e4105e7ef3169f8dc027f710785efb90e7ace3aec13c2d",
+        "template": "implementation-managed-v1",
+        "task_hash": "0d2f2a7dd6ddc6b8a9bf9d2932cce931e33c247d8d45c178a2c277a1e88cbf91",
+        "original_bytes": 12823,
+        "original_sha256": "1a83796d076d9ba3e5aaf086827d68a76fbb5c17d484a8367a7b2fb639a0517f"
+      },
+      {
+        "file": "phase-two/T57-native-23589b0b98ac/state/automatic-rework-a2e39409f9854526ab31fb69a0380db3/context/prompt.txt",
+        "bytes": 26473,
+        "sha256": "5c112ce5f1f4673176539db4ac4421c9415d16a46dbcd969b7f9b23e5fa2b765",
+        "template": "rework-managed-v1",
+        "task_hash": "0d2f2a7dd6ddc6b8a9bf9d2932cce931e33c247d8d45c178a2c277a1e88cbf91",
+        "original_bytes": 27213,
+        "original_sha256": "601decbaefacdeb8924c5139423c3b71f545e10f0e085107f6d3db79cb0d91b4"
+      }
+    ],
+    "planning": [
+      {
+        "stage": "draft",
+        "request": {
+          "provider": "claude",
+          "model": "claude-opus-5-5",
+          "effort": "high"
+        },
+        "reported_model": "claude-opus-5-5",
+        "reported_effort": null
+      },
+      {
+        "stage": "review",
+        "request": {
+          "provider": "codex",
+          "model": "gpt-6.1-terra",
+          "effort": "high"
+        },
+        "reported_model": null,
+        "reported_effort": null
+      }
+    ],
+    "candidates": [
+      {
+        "number": 1,
+        "selected_actor": {
+          "effort": "high",
+          "model": "claude-sonnet-5-5",
+          "provider": "claude-code"
+        },
+        "recorded_candidate": "543df95968467a5dd372a2d598b71b3ae26e12e8",
+        "actual_git_parents": [
+          "695cfcdea1f50395312f0421aad9966dda2f46fb"
+        ],
+        "changed_paths": [
+          "preview.py"
+        ],
+        "reported_model": "claude-sonnet-5-5",
+        "reported_effort": null
+      },
+      {
+        "number": 2,
+        "selected_actor": {
+          "effort": "high",
+          "model": "claude-sonnet-5-5",
+          "provider": "claude-code"
+        },
+        "recorded_candidate": "d0e741f27bd4ca34fcde905d1c6ac0a3b8594de3",
+        "actual_git_parents": [
+          "543df95968467a5dd372a2d598b71b3ae26e12e8"
+        ],
+        "changed_paths": [
+          "preview.py"
+        ],
+        "reported_model": "claude-sonnet-5-5",
+        "reported_effort": null
+      }
+    ],
+    "suites": [
+      {
+        "candidate": "543df95968467a5dd372a2d598b71b3ae26e12e8",
+        "ordered_commands": [
+          {
+            "name": "build",
+            "argv": [
+              "/opt/replay/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/bin/python3.12",
+              "-I",
+              "-B",
+              "checks/build.py"
+            ]
+          },
+          {
+            "name": "test",
+            "argv": [
+              "/opt/replay/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/bin/python3.12",
+              "-I",
+              "-B",
+              "checks/test.py"
+            ]
+          }
+        ],
+        "policy": {
+          "executable": "/opt/replay/.codex/packages/standalone/releases/0.169.0-aarch64-apple-darwin/bin/codex",
+          "executable_identity": [
+            16777233,
+            79528579
+          ],
+          "executable_sha256": "739cda86e15d30a6e2b40cf8dcbbfb988aaf48b305b27065573bb8e9fd41d002",
+          "grace": 2.0,
+          "output_bytes_limit": 8388608,
+          "output_scope": "server-emitted-notifications-v1",
+          "required_stop_scope": "command-request-and-owned-runtime-v1",
+          "runtime_read_paths": [
+            "/opt/replay/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none"
+          ],
+          "timeout": 60.0,
+          "tool_directories": [
+            "/opt/replay/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/bin"
+          ],
+          "version": 1
+        },
+        "results": [
+          {
+            "name": "build",
+            "exit_code": 0,
+            "manifest_sha256": "f10aca4a5b40eed99db3fac78bc5bb198427d73c51f457e90ee8574e354c783f"
+          },
+          {
+            "name": "test",
+            "exit_code": 1,
+            "manifest_sha256": "a0c9dbb5a0347ab7a247ec41df7c7b7faffa078106c6bfa3e1c4ff4676d799b3"
+          }
+        ]
+      },
+      {
+        "candidate": "d0e741f27bd4ca34fcde905d1c6ac0a3b8594de3",
+        "ordered_commands": [
+          {
+            "name": "build",
+            "argv": [
+              "/opt/replay/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/bin/python3.12",
+              "-I",
+              "-B",
+              "checks/build.py"
+            ]
+          },
+          {
+            "name": "test",
+            "argv": [
+              "/opt/replay/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/bin/python3.12",
+              "-I",
+              "-B",
+              "checks/test.py"
+            ]
+          }
+        ],
+        "policy": {
+          "executable": "/opt/replay/.codex/packages/standalone/releases/0.169.0-aarch64-apple-darwin/bin/codex",
+          "executable_identity": [
+            16777233,
+            79528579
+          ],
+          "executable_sha256": "739cda86e15d30a6e2b40cf8dcbbfb988aaf48b305b27065573bb8e9fd41d002",
+          "grace": 2.0,
+          "output_bytes_limit": 8388608,
+          "output_scope": "server-emitted-notifications-v1",
+          "required_stop_scope": "command-request-and-owned-runtime-v1",
+          "runtime_read_paths": [
+            "/opt/replay/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none"
+          ],
+          "timeout": 60.0,
+          "tool_directories": [
+            "/opt/replay/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/bin"
+          ],
+          "version": 1
+        },
+        "results": [
+          {
+            "name": "build",
+            "exit_code": 0,
+            "manifest_sha256": "2943e4b85458562a945f2c5849bf9f5111d19bfdbf751b43126311467a7d9242"
+          },
+          {
+            "name": "test",
+            "exit_code": 0,
+            "manifest_sha256": "2e9520ba51ec40303648fe8043a2c8765c14fdd2c7e1b95a6e25ea97f9dbd66d"
+          }
+        ]
+      }
+    ],
+    "reviews": [
+      {
+        "candidate": "543df95968467a5dd372a2d598b71b3ae26e12e8",
+        "round": "db4e7f8445fc4c38862174698b481583",
+        "snapshot": "5b3f0042c8b73d3448a16f8a0bccd73bf2eaea3126402496fc3aa2d5367cd261",
+        "metadata": {
+          "executables": {
+            "codex": "/opt/replay/.codex/packages/standalone/releases/0.169.0-aarch64-apple-darwin/bin/codex",
+            "claude": "/opt/replay/.local/share/claude/versions/2.1.325"
+          },
+          "timeout": 300.0,
+          "grace": 2,
+          "automatic_rework": true,
+          "parent_round_id": null
+        },
+        "seats": [
+          {
+            "key": "reviewer-1",
+            "provider": "codex",
+            "requested_model": "gpt-6.1-terra",
+            "requested_effort": "high",
+            "attempts": [
+              {
+                "number": 1,
+                "status": "succeeded",
+                "failure_category": null,
+                "reported_model": null,
+                "reported_effort": null
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "candidate": "d0e741f27bd4ca34fcde905d1c6ac0a3b8594de3",
+        "round": "e1c91056e9d140f9818e0e727aa475c2",
+        "snapshot": "c4b5ee53214ee99312ee47ec4f371d2b432e2568654ae50fb8ce28d4cc90fc89",
+        "metadata": {
+          "executables": {
+            "codex": "/opt/replay/.codex/packages/standalone/releases/0.169.0-aarch64-apple-darwin/bin/codex",
+            "claude": "/opt/replay/.local/share/claude/versions/2.1.325"
+          },
+          "timeout": 300.0,
+          "grace": 2,
+          "automatic_rework": false,
+          "parent_round_id": null
+        },
+        "seats": [
+          {
+            "key": "reviewer-1",
+            "provider": "codex",
+            "requested_model": "gpt-6.1-terra",
+            "requested_effort": "high",
+            "attempts": [
+              {
+                "number": 1,
+                "status": "failed",
+                "failure_category": "timeout",
+                "reported_model": null,
+                "reported_effort": null
+              },
+              {
+                "number": 2,
+                "status": "succeeded",
+                "failure_category": null,
+                "reported_model": null,
+                "reported_effort": null
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "final_assessment": "ready",
+    "evidence": [
+      {
+        "file": "phase-two/T57-native-23589b0b98ac/requirements.txt",
+        "bytes": 1741,
+        "sha256": "c7db8f1f2cc6b2cb3620b6ef5381433b0fcee7760bb4b118dd779edefe2cf1b2"
+      },
+      {
+        "file": "phase-two/T57-native-23589b0b98ac/audit.json",
+        "bytes": 68333,
+        "sha256": "607eb9da0bad9080c61be0072671d49b5b490191650cdfaa39eea1b50f4dfd46"
+      },
+      {
+        "file": "phase-two/T57-native-23589b0b98ac/cli/plan1.stdout.json",
+        "bytes": 38954,
+        "sha256": "f0ca37235aa5aade28f825d385e0b956d5a137bae361ab03f157cb6cc247b436"
+      },
+      {
+        "file": "phase-two/T57-native-23589b0b98ac/cli/impl1.stdout.json",
+        "bytes": 30247,
+        "sha256": "b5b13a9b267ea7ad14b7d2a149ca3319d63f0f901d38af335ef9e89d5d83339c"
+      },
+      {
+        "file": "phase-two/T57-native-23589b0b98ac/cli/test1.stdout.json",
+        "bytes": 2152,
+        "sha256": "77a9cfc0844ff20b828091e2a2004d0d71ff3fe8116e7e42142ff2353d16b4de"
+      },
+      {
+        "file": "phase-two/T57-native-23589b0b98ac/cli/review1.stdout.json",
+        "bytes": 122898,
+        "sha256": "302d5a75060c5853fec3c046839184785c6975f81fd458b61c3525c677b577a0"
+      },
+      {
+        "file": "phase-two/T57-native-23589b0b98ac/cli/finalretry1.stdout.json",
+        "bytes": 11334,
+        "sha256": "de171e8d6e8af27dce1af49b2712a88020ff62eda8bc18cff8f68f10c235f943"
+      }
+    ],
+    "fixture": {
+      "file": "t57.json.gz",
+      "json_sha256": "c00c62590690a59414532355d98cd4e2fab01a31bb865692e1c57daf25f54264",
+      "description": "Public replay derived from T57/T67. Local paths, session identifiers and workspace ownership tokens are normalized. Prompt byte counts and SHA-256 values refer to this copy; original prompt lengths and digests are retained for provenance."
+    },
+    "short_handoff": {
+      "template": "implementation-handoff-v2",
+      "file": "t57-first-v2.txt",
+      "bytes": 7316,
+      "sha256": "8fa476ec90e9e7a3d75973983b148d422f78fabac83430235ee19d513d7f7dcc",
+      "original_bytes": 7340,
+      "original_sha256": "7caf27fc3cdbbc6fdef8364d37764b58d3c9181a508ddf1cfc125bfb1180df4b"
+    }
+  }
+}

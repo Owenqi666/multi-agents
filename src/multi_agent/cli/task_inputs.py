@@ -66,12 +66,27 @@ def _json_strings(value: Any) -> None:
             _json_strings(item)
 
 
-def load_task_schema() -> dict[str, Any]:
+def load_task_schema(*, scratch: bool = False) -> dict[str, Any]:
     schema: dict[str, Any] = json.loads(
         files("multi_agent")
         .joinpath("task-card.schema.json")
         .read_text(encoding="utf-8")
     )
+    if scratch:
+        schema["required"].append("write_scope_root")
+        schema["properties"]["write_scope_root"] = {
+            "type": "string",
+            "enum": ["stage_scratch"],
+        }
+        scope = schema["properties"]["write_scope"]
+        scope["description"] = (
+            "Exact output file names relative to the assigned stage scratch area."
+        )
+        scope["items"] = {
+            "type": "string",
+            "pattern": r"^(?!/)(?!.*(?:[\\*?]|//|/$))(?!(?:.*/)?\.{1,2}(?:/|$)).+$",
+        }
+        del schema["$defs"]["repo_path"]
     return schema
 
 
@@ -99,10 +114,10 @@ def validate_path_pattern(value: str) -> str:
     return value
 
 
-def parse_task_card(text: str) -> TaskCard:
+def parse_task_card(text: str, *, scratch: bool = False) -> TaskCard:
     try:
         value = json.loads(_input_text(text), object_pairs_hook=_unique_json)
-        Draft202012Validator(load_task_schema()).validate(value)
+        Draft202012Validator(load_task_schema(scratch=scratch)).validate(value)
         _json_strings(value)
     except (json.JSONDecodeError, ValidationError, RecursionError) as error:
         raise ValueError(f"invalid task card: {error}") from error
@@ -119,6 +134,10 @@ def parse_task_card(text: str) -> TaskCard:
         _name(name)
     for pattern in value["write_scope"]:
         validate_path_pattern(pattern)
+    if scratch:
+        from .scratch_files import check_scope
+
+        check_scope(tuple(value["write_scope"]))
     return TaskCard.from_dict(value)
 
 

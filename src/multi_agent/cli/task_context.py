@@ -21,14 +21,21 @@ from typing import Any
 from uuid import uuid4
 
 from multi_agent.core import Disposition
-from multi_agent.core.dispatch import ImplementationChoice, resolve_dispatch
+from multi_agent.core.dispatch import ImplementationChoice
+from multi_agent.core.handoff_routing import (
+    first_handoff,
+    handoff_source,
+    normalize_template,
+)
 from multi_agent.core.planning import (
     PlanningAttempt,
     PlanningPhase,
     PlanningProvenance,
+    ProjectedPlanningProvenance,
     VerifiedPlanningProvenance,
     planning_json,
 )
+from multi_agent.core.project_roles import resolve_implementation_handoff
 from multi_agent.core.review_input import ExecutedReviewInput
 from multi_agent.core.task_events import (
     TaskAttemptStarted,
@@ -50,14 +57,22 @@ from multi_agent.core.task_state import TaskAttempt, TaskInput, TaskPhase, TaskS
 from multi_agent.core.transitions import apply_task
 from multi_agent.store.planning_store import PlanningStore
 
-from .planning_evidence import inspect_planning_execution, inspect_projected_draft
+from .planning_evidence import (
+    frozen_implementation_planner,
+    inspect_planning_execution,
+    inspect_projected_draft,
+)
 from .planning_inputs import parse_planning_draft, validate_planning_input
+from .scratch_prerequisite import implementation_evidence
+from .task_handoff import parse_projected_handoff
 from .task_inputs import (
     freeze_project_rules,
     parse_project_rules,
     validate_task_references,
 )
 from .task_prompt import (
+    IMPLEMENTATION_TEMPLATES,
+    TASK_HANDOFF_VERSION,
     TASK_IMPLEMENTATION_VERSION,
     TASK_REWORK_VERSION,
     task_output_schema,
@@ -355,8 +370,33 @@ def _dispatch(
         _choice(ImplementationChoice(item[0], item[1], "medium"))
 
 
+def _check_projected_handoff(
+    store: PlanningStore, provenance: ProjectedPlanningProvenance
+) -> None:
+    from .continued_member import handoff_evidence, verified_repair_contract
+
+    projection = provenance.projection
+    continued = store.continued_member(projection.stage_run_id)
+    if continued:
+        parent = store.continued_stage_handoff(projection.stage_run_id)
+    else:
+        parent = store.load_planning_input(projection.split_run_id)
+    parse_projected_handoff(
+        provenance,
+        parent_stage=parent.requirements.partition("\n")[2],
+        archived_evidence=handoff_evidence(continued) if continued else None,
+        verified_contract=verified_repair_contract(store, provenance, continued)
+        if continued
+        else None,
+    )
+
+
 def _provenance(
-    store: PlanningStore, run_id: str, planning_run_id: str, lease: ExecutorLease
+    store: PlanningStore,
+    run_id: str,
+    planning_run_id: str,
+    lease: ExecutorLease,
+    template_version: str | None = None,
 ) -> tuple[TaskInput, VerifiedPlanningProvenance]:
     value = store.load_task_input(run_id)
     stored = store.load_task_provenance(run_id)
@@ -405,6 +445,9 @@ def _provenance(
         attempts = (("draft", stored.draft), *attempts)
     else:
         inspect_projected_draft(store, planning_run_id, state, lease=lease)
+        if template_version == TASK_HANDOFF_VERSION:
+            # The short renderer attributes this text to the verified parent split.
+            _check_projected_handoff(store, stored)
     for stage, attempt in attempts:
         if not inspect_planning_execution(
             store, planning_run_id, stage, attempt.number
@@ -755,8 +798,10 @@ def inspect_task_context(
     ):
         raise ValueError("task context belongs to another database")
     planning_run_id = _text(payload["planning_run_id"], "planning run id")
-    value, provenance = _provenance(store, run_id, planning_run_id, lease)
     request = selected.request
+    value, provenance = _provenance(
+        store, run_id, planning_run_id, lease, request.prompt_template_version
+    )
     rework: dict[str, Any] = {}
     if isinstance(request, TaskReworkStarted):
         from .task_rework import _frozen_input
@@ -774,7 +819,7 @@ def inspect_task_context(
         initial_workspace_digest=prepared.initial_workspace_digest,
         template_version=request.prompt_template_version,
         **rework,
-    )
+    ) + implementation_evidence(store, planning_run_id)
     if prompt != prepared.prompt or task_execution_hash(
         task_output_schema()
     ) != task_execution_hash(prepared.output_schema):
@@ -1072,7 +1117,7 @@ def _create_preparation(
             initial_workspace_digest=initial,
             template_version=started.event.prompt_template_version,
             **rework,
-        )
+        ) + implementation_evidence(store, planning_run_id)
         prepared = TaskExecutionPrepared(
             workspace,
             initial,
@@ -1138,7 +1183,7 @@ def _create_preparation(
         _write_marker(fd, marker_path, marker)
         _sync_directory(root)
         current_value, current_provenance = _provenance(
-            store, run_id, planning_run_id, lease
+            store, run_id, planning_run_id, lease, started.event.prompt_template_version
         )
         if task_execution_hash(
             (current_value, current_provenance)
@@ -1206,6 +1251,7 @@ def prepare_task_launch(
     directory: Path,
     policy: TaskExecutionPolicy | None = None,
     dispatch_policy: TaskDispatchPolicy | None = None,
+    template_version: str | None = None,
     unavailable: frozenset[tuple[str, str]] = frozenset(),
     batch: TaskLaunchBatch | None = None,
 ) -> Iterator[TaskLaunch]:
@@ -1223,25 +1269,67 @@ def prepare_task_launch(
         database.check()
         if _store_database(store) != database:
             raise ValueError("task database connection identity differs")
-        value, provenance = _provenance(store, task_run_id, planning_run_id, lease)
-        root = _new_root(directory, database, lease)
         state = store.load_task(task_run_id)
         policy, dispatch_policy = _policies(state, policy, dispatch_policy)
+        value, provenance = _provenance(store, task_run_id, planning_run_id, lease)
+        root = _new_root(directory, database, lease)
         _policy(policy)
         _dispatch(dispatch_policy, unavailable)
-        decision = resolve_dispatch(
+        planner, reported = frozen_implementation_planner(store, provenance)
+        decision = resolve_implementation_handoff(
+            planner,
             value.card,
             value.frozen_rules,
             task_type=dispatch_policy.task_type,
             requested=dispatch_policy.requested,
             fallbacks=dispatch_policy.fallbacks,
             unavailable=unavailable,
+            reported_planner_model=reported,
         )
         if (
             policy.provider
             != {"codex": "codex", "claude-code": "claude"}[decision.choice.provider]
         ):
             raise ValueError("task policy provider differs from its selected request")
+        direct, stage_preference = store.direct_stage_preference(planning_run_id)
+        source = handoff_source(provenance, direct=direct, reported_splitter=reported)
+        if state.attempts:
+            first = state.attempts[0].request
+            first_version = first.prompt_template_version
+            if first_version not in IMPLEMENTATION_TEMPLATES:
+                raise ValueError("unsupported frozen implementation template version")
+            if template_version is not None and normalize_template(
+                template_version
+            ) != normalize_template(first_version):
+                raise ValueError("retry cannot change the implementation template")
+            selection = source.selection(
+                first.template_selection.request if first.template_selection else None,
+                "frozen_retry",
+            )
+            template_version = first_version
+        else:
+            if (
+                direct
+                and template_version is not None
+                and normalize_template(template_version) != (stage_preference or "v1")
+            ):
+                raise ValueError(
+                    "a direct stage retains its frozen implementation template"
+                )
+            if direct and stage_preference is None and template_version is None:
+                # A direct stage reserved before selectors existed retained its v1 default.
+                template_version, selection = (
+                    TASK_IMPLEMENTATION_VERSION,
+                    source.selection(None, "legacy_direct"),
+                )
+            else:
+                template_version, selection = first_handoff(
+                    stage_preference or template_version, source, decision
+                )
+        if template_version == TASK_HANDOFF_VERSION and not isinstance(
+            provenance, PlanningProvenance
+        ):
+            _check_projected_handoff(store, provenance)
         history = store.load_task_history(task_run_id)
         number = len(state.attempts) + 1
         when = datetime.now(UTC).isoformat()
@@ -1250,9 +1338,10 @@ def prepare_task_launch(
             TaskAttemptStarted(
                 decision,
                 str(root / "workspace"),
-                TASK_IMPLEMENTATION_VERSION,
+                template_version,
                 when,
                 managed=True,
+                template_selection=selection,
             ),
             when,
         )
@@ -1336,7 +1425,9 @@ def prepare_task_rework_launch(
             source = prepare_task_rework_source(store, review_round_id, lease)
             if source.task_run_id != task_run_id:
                 raise ValueError("rework round belongs to a different task run")
-            value, provenance = _provenance(store, task_run_id, planning_run_id, lease)
+            value, provenance = _provenance(
+                store, task_run_id, planning_run_id, lease, TASK_REWORK_VERSION
+            )
             root = _new_root(directory, database, lease)
             state = store.load_task(task_run_id)
             current = state.current_attempt
@@ -1350,13 +1441,16 @@ def prepare_task_rework_launch(
             )
             if unavailable and unavailable != original_unavailable:
                 raise ValueError("rework cannot change frozen unavailable requests")
-            decision = resolve_dispatch(
+            planner, reported = frozen_implementation_planner(store, provenance)
+            decision = resolve_implementation_handoff(
+                planner,
                 value.card,
                 value.frozen_rules,
                 task_type=dispatch_policy.task_type,
                 requested=dispatch_policy.requested,
                 fallbacks=dispatch_policy.fallbacks,
                 unavailable=original_unavailable,
+                reported_planner_model=reported,
             )
             if (
                 policy.provider
@@ -1378,6 +1472,10 @@ def prepare_task_rework_launch(
                     "the frozen implementation attempt budget is exhausted",
                 )
             when = datetime.now(UTC).isoformat()
+            direct, _ = store.direct_stage_preference(planning_run_id)
+            route_source = handoff_source(
+                provenance, direct=direct, reported_splitter=reported
+            )
             started = TaskEnvelope(
                 number,
                 TaskReworkStarted(
@@ -1387,6 +1485,7 @@ def prepare_task_rework_launch(
                     when,
                     managed=True,
                     source=source,
+                    template_selection=route_source.selection(None, "formal_rework"),
                 ),
                 when,
             )

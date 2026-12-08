@@ -1,0 +1,156 @@
+{
+  "schema_version": 1,
+  "receipt_path_base": "Acceptance archive root (kept by the experiment operator)",
+  "arms": [
+    {
+      "case": "t67-ledger-income",
+      "task_type": "delegated_leaf",
+      "middle_planner": {
+        "provider": "codex",
+        "selected_model": "gpt-6.2-sol",
+        "requested_effort": "high",
+        "reported_model": null
+      },
+      "terminal_implementer": {
+        "provider": "codex",
+        "selected_model": "gpt-6.1-terra",
+        "requested_effort": "medium",
+        "reported_model": null,
+        "reported_effort": null
+      },
+      "implementation_template": "implementation-managed-v1",
+      "position_in_pair": 1,
+      "card_sha256": "8e13911de7de9a5aef3c05992d61d6e194d61fea43c2f54f68aac7862f9ea2ef",
+      "baseline": "5eff443e00203a83a45a4042e8f9adb6fda568b2",
+      "first_candidate": "19c81ab0bd90bc9198d34d14c3daac750c203933",
+      "quality_receipt": "handoff-ab-20261129/terra/result.json",
+      "implementation_receipt": "handoff-ab-20261129/terra/v1/implement.json",
+      "native_metrics": "handoff-ab-20261129/metrics.json"
+    },
+    {
+      "case": "t67-ledger-income",
+      "task_type": "delegated_leaf",
+      "middle_planner": {
+        "provider": "codex",
+        "selected_model": "gpt-6.2-sol",
+        "requested_effort": "high",
+        "reported_model": null
+      },
+      "terminal_implementer": {
+        "provider": "codex",
+        "selected_model": "gpt-6.1-terra",
+        "requested_effort": "medium",
+        "reported_model": null,
+        "reported_effort": null
+      },
+      "implementation_template": "implementation-handoff-v2",
+      "position_in_pair": 2,
+      "card_sha256": "8e13911de7de9a5aef3c05992d61d6e194d61fea43c2f54f68aac7862f9ea2ef",
+      "baseline": "5eff443e00203a83a45a4042e8f9adb6fda568b2",
+      "first_candidate": "1f3cca44fa197bfe180d6b63dae5ca087bf8dd6c",
+      "quality_receipt": "handoff-ab-20261129/terra/result.json",
+      "implementation_receipt": "handoff-ab-20261129/terra/v2/implement.json",
+      "native_metrics": "handoff-ab-20261129/metrics.json"
+    },
+    {
+      "case": "t57-preview-clamp",
+      "task_type": "ordinary_card",
+      "middle_planner": {
+        "provider": "claude",
+        "selected_model": "claude-opus-5-5",
+        "requested_effort": "high",
+        "reported_model": "claude-opus-5-5"
+      },
+      "terminal_implementer": {
+        "provider": "claude-code",
+        "selected_model": "claude-sonnet-5-5",
+        "requested_effort": "high",
+        "reported_model": "claude-sonnet-5-5",
+        "reported_effort": null
+      },
+      "implementation_template": "implementation-handoff-v2",
+      "position_in_pair": 1,
+      "card_sha256": "33b253ec6dcdc2007075707e9f2a479d7c34c9d0394bd477b869de0d3dadf8ea",
+      "baseline": "695cfcdea1f50395312f0421aad9966dda2f46fb",
+      "first_candidate": "6200a450323ba0e2c25ffde1b0ea344c3002d47f",
+      "quality_receipt": "handoff-ab-20261129/sonnet/result.json",
+      "implementation_receipt": "handoff-ab-20261129/sonnet/cli/v2-run.stdout.json",
+      "native_metrics": "handoff-ab-20261129/metrics.json"
+    },
+    {
+      "case": "t57-preview-clamp",
+      "task_type": "ordinary_card",
+      "middle_planner": {
+        "provider": "claude",
+        "selected_model": "claude-opus-5-5",
+        "requested_effort": "high",
+        "reported_model": "claude-opus-5-5"
+      },
+      "terminal_implementer": {
+        "provider": "claude-code",
+        "selected_model": "claude-sonnet-5-5",
+        "requested_effort": "high",
+        "reported_model": "claude-sonnet-5-5",
+        "reported_effort": null
+      },
+      "implementation_template": "implementation-managed-v1",
+      "position_in_pair": 2,
+      "card_sha256": "33b253ec6dcdc2007075707e9f2a479d7c34c9d0394bd477b869de0d3dadf8ea",
+      "baseline": "695cfcdea1f50395312f0421aad9966dda2f46fb",
+      "first_candidate": "6fc68e80f3f1b10fc976e15179aa443ac0f3a01a",
+      "quality_receipt": "handoff-ab-20261129/sonnet/result.json",
+      "implementation_receipt": "handoff-ab-20261129/sonnet/cli/v1-run.stdout.json",
+      "native_metrics": "handoff-ab-20261129/metrics.json"
+    },
+    {
+      "case": "t0078-frontend-diff-crlf",
+      "task_type": "ordinary_card",
+      "middle_planner": {
+        "provider": "claude",
+        "selected_model": "claude-opus-5-5",
+        "requested_effort": "high",
+        "reported_model": "claude-opus-5-5"
+      },
+      "terminal_implementer": {
+        "provider": "claude-code",
+        "selected_model": "claude-sonnet-5-5",
+        "requested_effort": "high",
+        "reported_model": "claude-sonnet-5-5",
+        "reported_effort": null
+      },
+      "implementation_template": "implementation-managed-v1",
+      "position_in_pair": 1,
+      "card_sha256": "36142540b438fa491d4d3510adada483cec660112bd9772c0c1f5d02bd1f5eba",
+      "baseline": "4907ee0f5f6b1d69362e6ecc9dec3f8355ba7a26",
+      "first_candidate": "5398391be15f2a07516a8d07394cefb29fcc4c36",
+      "quality_receipt": "handoff-ab-opus-02-20261129/sonnet/result.json",
+      "implementation_receipt": "handoff-ab-opus-02-20261129/sonnet/cli/v1-run.stdout.json",
+      "native_metrics": "handoff-ab-opus-02-20261129/metrics.json"
+    },
+    {
+      "case": "t0078-frontend-diff-crlf",
+      "task_type": "ordinary_card",
+      "middle_planner": {
+        "provider": "claude",
+        "selected_model": "claude-opus-5-5",
+        "requested_effort": "high",
+        "reported_model": "claude-opus-5-5"
+      },
+      "terminal_implementer": {
+        "provider": "claude-code",
+        "selected_model": "claude-sonnet-5-5",
+        "requested_effort": "high",
+        "reported_model": "claude-sonnet-5-5",
+        "reported_effort": null
+      },
+      "implementation_template": "implementation-handoff-v2",
+      "position_in_pair": 2,
+      "card_sha256": "36142540b438fa491d4d3510adada483cec660112bd9772c0c1f5d02bd1f5eba",
+      "baseline": "4907ee0f5f6b1d69362e6ecc9dec3f8355ba7a26",
+      "first_candidate": "fa40203d03b0653c946caa84caf398bb23bd9982",
+      "quality_receipt": "handoff-ab-opus-02-20261129/sonnet/result.json",
+      "implementation_receipt": "handoff-ab-opus-02-20261129/sonnet/cli/v2-run.stdout.json",
+      "native_metrics": "handoff-ab-opus-02-20261129/metrics.json"
+    }
+  ]
+}

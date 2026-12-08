@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
@@ -27,6 +27,9 @@ def planning_value(value: Any) -> Any:
         result = {
             field.name: planning_value(getattr(value, field.name))
             for field in fields(value)
+            if not (
+                field.metadata.get("omit_none") and getattr(value, field.name) is None
+            )
         }
         if hasattr(value, "kind"):
             result["kind"] = value.kind
@@ -90,6 +93,7 @@ class PlanningInput:
     review_request: PlanningRequest
     dependencies: tuple[DependencyReceipt, ...] = ()
     decisions: tuple[UserDecision, ...] = ()
+    scratch_workspace_id: str | None = field(default=None, metadata={"omit_none": True})
 
     def request_for(self, stage: str) -> PlanningRequest:
         return {"draft": self.draft_request, "review": self.review_request}[stage]
@@ -176,6 +180,13 @@ class ProjectedDependency:
 
 
 @dataclass(frozen=True, slots=True)
+class ScratchDependency:
+    card_id: str
+    planning_run_id: str
+    artifacts_hash: str
+
+
+@dataclass(frozen=True, slots=True)
 class ProjectedDraft:
     stage_run_id: str
     split_run_id: str
@@ -186,10 +197,15 @@ class ProjectedDraft:
     card_hash: str
     executor: ImplementationChoice
     dependencies: tuple[ProjectedDependency, ...]
+    scratch_dependencies: tuple[ScratchDependency, ...] | None = field(
+        default=None, metadata={"omit_none": True}
+    )
 
     @property
     def dependency_ids(self) -> frozenset[str]:
-        return frozenset(item.card_id for item in self.dependencies)
+        return frozenset(item.card_id for item in self.dependencies) | frozenset(
+            item.card_id for item in self.scratch_dependencies or ()
+        )
 
 
 @dataclass(frozen=True, slots=True)

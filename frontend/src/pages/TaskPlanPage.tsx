@@ -1,13 +1,14 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { ApiError, errorText } from '../api/transport';
 import { api } from '../api/client';
 import { useJobs } from '../api/jobs';
 import { useRead } from '../api/reads';
-import type { PlanningView, RunItem, Workspace } from '../api/types';
+import type { HandoffChoice, ImplementationLimits, PlanningView, RunItem, Workspace } from '../api/types';
 import { useArchiveMode, useWorkspace, useWorkspaceWritesAllowed } from '../api/workspace';
 import { shortId, timeText, VERIFICATION_LABEL } from '../app/labels';
 import { Link, navigate, to } from '../app/router';
 import { ActionButton } from '../components/Action';
+import { handoffArgs, HandoffPicker } from '../components/HandoffTemplate';
 import { Badge } from '../components/Badge';
 import { candidatesFor, ModelPicker, requestFrom, type PickerChoice } from '../components/ModelPicker';
 import { ReadFrame } from '../components/ReadNote';
@@ -84,10 +85,19 @@ function BackupPicker({ backup, index, length, ws, choose, move, remove }: {
   );
 }
 
-function DispatchForm({ planId, stale }: { planId: string; stale: boolean }) {
-  const { data: ws } = useWorkspace();
+export function DispatchForm({ planId, stale, limits }: { planId: string; stale: boolean; limits?: ImplementationLimits }) {
+  const { data: workspace } = useWorkspace();
+  const ws = useMemo(() => {
+    if (!workspace || !limits) return workspace;
+    const roles = workspace.presets.roles.map((role) => role.id === 'implementation' || role.id === 'fallback'
+      ? { ...role, candidates: role.candidates.filter((model) => ['Sol', 'Opus'].includes(model.family) && (!limits.allowed_models || limits.allowed_models.includes(model.model))) }
+      : role);
+    return { ...workspace, presets: { ...workspace.presets, roles } };
+  }, [workspace, limits]);
   const { active, settling, submitting } = useJobs();
-  const [explicit, setExplicit] = useState(false);
+  const [handoff, setHandoff] = useState<HandoffChoice>();
+  const [manuallySelected, setExplicit] = useState(false);
+  const explicit = manuallySelected || limits?.default_requires_override === true;
   const [primary, setPrimary] = useState<PickerChoice | null>(null);
   const [backups, setBackups] = useState<Backup[]>([]);
   const nextId = useRef(0);
@@ -118,10 +128,15 @@ function DispatchForm({ planId, stale }: { planId: string; stale: boolean }) {
         <>
           <EnvironmentHint ws={ws} />
           <fieldset className="task-dispatch" aria-label={tx('实施配置')} disabled={busy}>
-            <label className="check">
+            {limits ? <p className="muted">{limits.allowed_models?.length === 0
+              ? tx('冻结规则未允许这张卡使用中层执行者。请在允许 Sol 或 Opus 的基线上重新规划。')
+              : limits.default_requires_override
+              ? tx('顶层草拟者无法使用冻结规则的默认执行者。请选择规则允许的 Sol 或 Opus。')
+              : tx('顶层草拟者的实施和备选模型可选 Sol 或 Opus。')}</p> : null}
+            {limits?.default_requires_override ? null : <label className="check">
               <input type="checkbox" checked={explicit} onChange={(event) => setExplicit(event.target.checked)} /> {tx('指定实施模型')}
-            </label>
-            {explicit ? <ModelPicker ws={ws} role="implementation" value={primary} onChange={setPrimary} label={tx('实施模型')} /> : null}
+            </label>}
+            {explicit && limits?.allowed_models?.length !== 0 ? <ModelPicker ws={ws} role="implementation" value={primary} onChange={setPrimary} label={tx('实施模型')} /> : null}
             {backups.length ? (
               <ol className="task-backups" aria-label={tx('备选模型链')}>
                 {backups.map((backup, index) => (
@@ -129,11 +144,12 @@ function DispatchForm({ planId, stale }: { planId: string; stale: boolean }) {
                 ))}
               </ol>
             ) : null}
+            <HandoffPicker value={handoff} onChange={setHandoff} />
             <div className="row">
               <button className="btn" type="button" onClick={add} disabled={!candidatesFor(ws, 'fallback').length}>{tx('添加备选')}</button>
               <ActionButton action="task.run" primary label={tx('开始实施')} disabled={incomplete} reason={tx('先选好各项模型和档位。')}
                 args={() => ({
-                  planning_run_id: planId,
+                  planning_run_id: planId, ...handoffArgs(handoff),
                   ...(implementation ? { implementation } : {}),
                   ...(fallbacks.length ? { fallbacks } : {}),
                 })}
@@ -211,7 +227,7 @@ export function TaskPlanPage({ id, reused = false }: { id: string; reused?: bool
                 </ul>
               </Section>
             ) : null}
-            {writesAllowed && !blocked && record.dispatch_configurable === true && !record.task_run_id ? <DispatchForm planId={id} stale={read.stale} /> : null}
+            {writesAllowed && !blocked && record.dispatch_configurable === true && !record.task_run_id ? <DispatchForm key={id} planId={id} stale={read.stale} limits={record.implementation_limits} /> : null}
             <Section title={tx('规划尝试')}>
               <PlanningAttempts label={tx('草拟尝试')} attempts={record.attempts.draft} request={input?.draft_request} />
               <PlanningAttempts label={tx('复核尝试')} attempts={record.attempts.review} request={input?.review_request} />

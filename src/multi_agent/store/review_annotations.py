@@ -47,7 +47,15 @@ class FindingAnchor:
                 raise ValueError(
                     "finding anchor requires the current completed seat attempt"
                 )
-            for finding in validate_report(seat.attempts[-1].result)["findings"]:
+            for finding in validate_report(
+                seat.attempts[-1].result,
+                acceptance=state.prompt_template_version
+                in {
+                    "integration-review-v3",
+                    "integration-review-v4",
+                    "integration-review-v5",
+                },
+            )["findings"]:
                 if finding["id"] == self.finding_id:
                     return finding, seat.config
         raise ValueError("finding is absent from the selected seat report")

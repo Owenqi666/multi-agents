@@ -179,6 +179,12 @@ if provider == "claude":
         for key in json.loads(os.environ.get("FAKE_IMPLEMENTATION_INIT_DROP", "[]")):
             init.pop(key, None)
         capture("implementation-init", message=init)
+        for message in json.loads(
+            os.environ.get("FAKE_IMPLEMENTATION_BEFORE_INIT", "[]")
+        ):
+            emit(message)
+        if mode == "implementation-preamble-only":
+            sys.exit(0)
         if mode == "implementation-before-init":
             emit({"type": "assistant", "message": {"content": []}})
         if mode == "implementation-unknown-before-init":

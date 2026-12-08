@@ -1,5 +1,6 @@
 """Planning artifacts preserve user authority and bind review to exact bytes."""
 
+import hashlib
 import json
 from dataclasses import replace
 
@@ -10,8 +11,10 @@ from multi_agent.cli.planning_inputs import (
     REVIEW_SCHEMA,
     parse_planning_draft,
     parse_planning_review,
+    parse_project_split,
     validate_planning_input,
 )
+from multi_agent.cli.planning_prompt import planning_prompt
 from multi_agent.cli.task_inputs import (
     MAX_INPUT_BYTES,
     parse_project_rules,
@@ -23,6 +26,7 @@ from multi_agent.core.planning import (
     PlanningRequest,
     UserDecision,
 )
+from multi_agent.core.planning_events import PlanningSplitValidated
 from multi_agent.core.tasks import FrozenProjectRules
 
 BASELINE = "a" * 40
@@ -72,6 +76,59 @@ def draft_data(**changes) -> dict:
 
 def draft(**changes):
     return parse_planning_draft(json.dumps(draft_data(**changes)), planning_input())
+
+
+def test_project_split_requires_at_least_one_valid_leaf():
+    source = planning_input()
+    prompt = planning_prompt(
+        "draft", source, "a" * 64, split=True, template_version="planning-draft-v6"
+    )
+    assert hashlib.sha256(prompt.encode()).hexdigest() == (
+        "0a0af341ecdd0d840ef4878453f5f47014c570feed8f25ac5e638c1906f1104c"
+    )
+    with pytest.raises(ValueError, match="at least one card"):
+        PlanningSplitValidated(())
+    for empty in ([], {}, None):
+        with pytest.raises(ValueError, match="at least one card"):
+            parse_project_split(json.dumps({"cards": empty}), source)
+    invalid = draft_data(write_scope=[])
+    with pytest.raises(ValueError):
+        parse_project_split(json.dumps({"cards": [invalid]}), source)
+    (card,) = parse_project_split(json.dumps({"cards": [draft_data()]}), source)
+    assert card == draft()
+
+
+@pytest.mark.parametrize(
+    ("version", "prompt_hash"),
+    [
+        (
+            "planning-draft-v4",
+            "06eacc26d3ec53f8e3e2daee6a4ab546eb9dc48ec7338d40557355a508619a73",
+        ),
+        (
+            "planning-draft-v5",
+            "5183a112c255d643e3c41c10640cb66a0e3a58fbd3685d9fcc2398b2032de388",
+        ),
+    ],
+)
+def test_archived_project_split_preserves_its_prompt_and_minimum(version, prompt_hash):
+    source = planning_input()
+    prompt = planning_prompt(
+        "draft", source, "a" * 64, split=True, template_version=version
+    )
+    assert hashlib.sha256(prompt.encode()).hexdigest() == prompt_hash
+    with pytest.raises(ValueError, match="at least two cards"):
+        parse_project_split(
+            json.dumps({"cards": [draft_data()]}), source, template_version=version
+        )
+    cards = [
+        draft_data(),
+        draft_data(id="T-0101", write_scope=["src/other.py"], depends_on=["T-0100"]),
+    ]
+    parsed = parse_project_split(
+        json.dumps({"cards": cards}), source, template_version=version
+    )
+    assert [item.id for item in parsed] == ["T-0100", "T-0101"]
 
 
 def receipt(**changes) -> DependencyReceipt:

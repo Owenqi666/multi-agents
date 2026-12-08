@@ -29,6 +29,16 @@ test('accept：从目标走到接受，含一个直接阶段和一个分派阶�
     const taskReviewLog = await checkSessionLog(page, env.url, sessionArtifacts(taskRound, { seat: 1, review_attempt: 1 }), 'actual-claude');
     await page.goto(planUrl);
     await claim(page, 'summary', 'delegate');
+    const firstLeaf = page.locator('.leaf').first();
+    await firstLeaf.getByLabel('执行者：模型').selectOption('claude-sonnet-5-5');
+    await firstLeaf.getByLabel('执行者：档位').selectOption('low');
+    await expect(firstLeaf.getByLabel('实施交接模板')).toHaveCount(0);
+    await firstLeaf.getByLabel('复核后先停下，不马上实施').uncheck();
+    await firstLeaf.getByLabel('实施交接模板').selectOption('v2');
+    const launch = jobRequest(page, 'project.stage.leaf');
+    await act(page, '领取子卡', firstLeaf);
+    expect((await launch).postDataJSON().args).toMatchObject({ implementation_template: 'v2' });
+    await expect(firstLeaf).toContainText('implementation-handoff-v2');
     await leavesToIntegration(page);
     await integrationReview(page);
     const integrationApi = `${env.url}/api/resources/integration/${page.url().split('/').at(-1)}`;

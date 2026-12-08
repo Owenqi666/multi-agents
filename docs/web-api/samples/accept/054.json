@@ -14,7 +14,8 @@
         "execution_baseline": "2000001000000000000000000000000000000000",
         "dependencies": [],
         "created_at": "2000-01-01T00:00:27.000000+00:00",
-        "dispatch_error": null
+        "dispatch_error": null,
+        "implementation_template": "auto"
       },
       {
         "stage_run_id": "stage-100001b0000000000000000000000000",
@@ -35,7 +36,8 @@
           }
         ],
         "created_at": "2000-01-01T00:00:44.000000+00:00",
-        "dispatch_error": null
+        "dispatch_error": null,
+        "topology": "three-tier"
       }
     ]
   },

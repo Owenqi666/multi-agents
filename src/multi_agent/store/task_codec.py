@@ -25,6 +25,7 @@ from multi_agent.core.events import (
     Usage,
     thaw_json,
 )
+from multi_agent.core.handoff_routing import TemplateSelection
 from multi_agent.core.state import AttemptState, AttemptStatus, EvidenceSource
 from multi_agent.core.task_events import (
     TaskAttemptStarted,
@@ -176,6 +177,9 @@ def _started(value: dict[str, Any]) -> TaskAttemptStarted:
         value["started_at"],
         value["environment"],
         value.get("managed", False),
+        TemplateSelection(**value["template_selection"])
+        if "template_selection" in value
+        else None,
     )
 
 
@@ -188,6 +192,9 @@ def _rework_started(value: dict[str, Any]) -> TaskReworkStarted:
         value["started_at"],
         value["environment"],
         value["managed"],
+        TemplateSelection(**value["template_selection"])
+        if "template_selection" in value
+        else None,
         source=TaskReworkSource(
             task_run_id=source["task_run_id"],
             implementation_attempt=source["implementation_attempt"],
@@ -316,6 +323,11 @@ def _event_payload(event: TaskEvent) -> dict[str, Any]:
             "environment": thaw_json(event.environment),
             "managed": event.managed,
             "source": task_execution_value(event.source),
+            **(
+                {"template_selection": asdict(event.template_selection)}
+                if event.template_selection is not None
+                else {}
+            ),
         }
     if isinstance(event, TaskAttemptStarted):
         value: dict[str, Any] = {
@@ -328,6 +340,8 @@ def _event_payload(event: TaskEvent) -> dict[str, Any]:
         }
         if event.managed:
             value["managed"] = True
+        if event.template_selection is not None:
+            value["template_selection"] = asdict(event.template_selection)
         return value
     if isinstance(event, TaskExecutionPrepared):
         return {

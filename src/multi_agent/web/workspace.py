@@ -17,6 +17,7 @@ from multi_agent.cli.task_inputs import (
 )
 from multi_agent.core.dispatch import resolve_dispatch
 from multi_agent.core.planning import DEFAULT_TASK_DRAFT, DEFAULT_TASK_PLAN_REVIEW
+from multi_agent.core.project_roles import stage_roles
 from multi_agent.core.tasks import FrozenProjectRules, ImplementationConfig, TaskCard
 from multi_agent.store.database import ArchivedDatabase
 
@@ -29,11 +30,18 @@ _MODELS = (
     ("Opus", "claude", "claude-opus-5-5", _CLAUDE_EFFORTS),
     ("Sonnet", "claude", "claude-sonnet-5-5", _CLAUDE_EFFORTS),
 )
-_IMPLEMENTATION = ("Sol", "Terra", "Sonnet")
+_MIDDLE = ("Sol", "Opus")
+_LEAF = ("Terra", "Sonnet")
+_TOP = ("Astra", "Fable")
+_IMPLEMENTATION = _MIDDLE + _LEAF
 _ROLES = (
-    ("advisor", "需求顾问", ("Astra", "Fable")),
-    ("planner", "项目规划", ("Astra", "Fable")),
+    ("advisor", "需求顾问", _TOP),
+    ("planner", "项目规划", _TOP),
     ("stage_lead", "阶段负责人", ("Sol",)),
+    ("stage_splitter", "中层拆卡", _MIDDLE),
+    ("top_level_splitter", "顶层拆卡", _TOP),
+    ("leaf_executor", "末层子卡实施", _LEAF),
+    ("middle_executor", "中层子卡实施", _MIDDLE),
     ("implementation", "实施", _IMPLEMENTATION),
     ("fallback", "实施备选", _IMPLEMENTATION),
     ("review", "独立审核", tuple(family for family, _, _, _ in _MODELS)),
@@ -188,8 +196,14 @@ def _stage_defaults() -> dict[str, Any]:
     parser = argparse.ArgumentParser()
     add_stage_parser(parser.add_subparsers(required=True))
     args = parser.parse_args(["stage", "start", "plan", "stage"])
-    model, effort = args.sol
-    provider, review_model, review_effort = args.card_review
+    direct, reviewer = stage_roles(args.mode)
+    delegation = {}
+    for topology in ("three-tier", "two-tier"):
+        splitter, card_review = stage_roles("delegate", topology=topology)
+        delegation[topology] = {
+            "splitter": asdict(splitter),
+            "card_review": asdict(card_review),
+        }
     return {
         "source": "cli_default",
         "stage_mode": args.mode,
@@ -197,12 +211,9 @@ def _stage_defaults() -> dict[str, Any]:
             "draft": asdict(DEFAULT_TASK_DRAFT),
             "plan_review": asdict(DEFAULT_TASK_PLAN_REVIEW),
         },
-        "sol": {"model": model, "effort": effort},
-        "card_review": {
-            "provider": provider,
-            "model": review_model,
-            "effort": review_effort,
-        },
+        "sol": {"model": direct.model, "effort": direct.effort},
+        "card_review": asdict(reviewer),
+        "delegation": delegation,
     }
 
 
@@ -331,7 +342,12 @@ def _rules(repository: Path, head: str | None) -> dict[str, Any]:
         "implementation": [],
         "default_implementation": None,
         "task_types": [],
-        "applies_to": ["implementation", "fallback"],
+        "applies_to": [
+            "implementation",
+            "fallback",
+            "leaf_executor",
+            "middle_executor",
+        ],
         "error": None,
     }
     if head is None:

@@ -2,13 +2,15 @@
 // the next step the readback offers. Buttons follow next_action and the gate fields only.
 
 import { useState } from 'react';
-import type { ArtifactRef, Job, TaskView } from '../api/types';
+import type { ArtifactRef, HandoffChoice, Job, TaskView } from '../api/types';
 import { useArchiveMode, useWorkspace } from '../api/workspace';
 import { shortId, timeText, VERIFICATION_LABEL } from '../app/labels';
 import { Link, to } from '../app/router';
 import { ActionButton } from '../components/Action';
 import { Badge, endingText, jobEnding } from '../components/Badge';
 import { ReadFrame } from '../components/ReadNote';
+import { handoffArgs, handoffLabel, HandoffEvidence, HandoffPicker } from '../components/HandoffTemplate';
+import { DispatchForm } from './TaskPlanPage';
 import { TaskAttemptEvidence } from './TaskAttemptEvidence';
 import { TaskSessionLogs } from './SessionLogs';
 import { currentTaskReview, ReviewRetry, RoundSummary, useCommands, useSeats } from './bits';
@@ -20,7 +22,9 @@ const PHASE: Record<string, string> = {
   planning_required: '需要先规划',
 };
 
-export function TaskPanel({ task, detail = false, sessionArtifacts }: { task: TaskView; detail?: boolean; sessionArtifacts?: readonly ArtifactRef[] }) {
+export function TaskPanel({ task, detail = false, sessionArtifacts, frozenHandoff }: { task: TaskView; frozenHandoff?: HandoffChoice; detail?: boolean; sessionArtifacts?: readonly ArtifactRef[] }) {
+  const stageHandoff = frozenHandoff ?? task.implementation_template;
+  const [handoff, setHandoff] = useState<HandoffChoice>();
   const ws = useWorkspace();
   const archive = useArchiveMode();
   const next = archive ? null : task.next_action;
@@ -72,6 +76,7 @@ export function TaskPanel({ task, detail = false, sessionArtifacts }: { task: Ta
               <li key={i}>
                 <span>{a.request.kind === 'task_rework_started' ? tx('返工') : tx('第 {0} 次实施', i + 1)}</span>
                 <Evidence reportedModel={a.runtime?.reported_model} reportedEffort={a.runtime?.reported_effort} request={a.request.decision.choice} />
+                <HandoffEvidence request={a.request} />
                 <span className="stamp">{timeText(a.request.started_at)}</span>
                 {a.runtime?.status ? <span className="stamp">{a.runtime.status}</span> : null}
               </li>
@@ -80,8 +85,11 @@ export function TaskPanel({ task, detail = false, sessionArtifacts }: { task: Ta
         ) : null}
         <div className="form-actions">
           {detail ? null : <Link className="btn" href={to('tasks', task.task_run_id)}>{tx('实施详情')}</Link>}
-          {kind === 'run' && !task.attempts.length ? (
-            <ActionButton action="task.run" primary label={tx('开始实施')} args={() => ({ planning_run_id: task.planning_run_id })} />
+          {kind === 'run' && !task.attempts.length && !task.implementation_limits ? (
+            <>
+              {stageHandoff ? <span className="stamp">{tx('阶段交接选择')} · {handoffLabel(stageHandoff)}</span> : <HandoffPicker value={handoff} onChange={setHandoff} />}
+              <ActionButton action="task.run" primary label={tx('开始实施')} args={() => ({ planning_run_id: task.planning_run_id, ...handoffArgs(stageHandoff ? undefined : handoff) })} />
+            </>
           ) : null}
           {kind === 'run' && task.attempts.length ? (
             <ActionButton action="task.retry" primary label={tx('重试实施')} args={() => ({ planning_run_id: task.planning_run_id })} />
@@ -89,6 +97,10 @@ export function TaskPanel({ task, detail = false, sessionArtifacts }: { task: Ta
           {kind === 'budget_exhausted' || kind === 'reconciliation_required' || (kind === 'user_decision' && !lastRound) ? <p className="action-why"><NextNote next={next} /></p> : null}
         </div>
       </Section>
+
+      {kind === 'run' && !task.attempts.length && task.implementation_limits ? (
+        <DispatchForm planId={task.planning_run_id} stale={false} limits={task.implementation_limits} />
+      ) : null}
 
       {sessionArtifacts ? <TaskSessionLogs attempts={task.attempts} artifacts={sessionArtifacts} /> : null}
 

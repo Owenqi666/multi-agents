@@ -14,6 +14,7 @@ from multi_agent.core.planning import (
     ProjectedDependency,
     ProjectedDraft,
     ProjectedPlanningProvenance,
+    ScratchDependency,
     UserDecision,
     VerifiedPlanningProvenance,
     planning_json,
@@ -59,6 +60,7 @@ def _input(value: dict[str, Any]) -> PlanningInput:
         review_request=PlanningRequest(**value["review_request"]),
         dependencies=tuple(DependencyReceipt(**item) for item in value["dependencies"]),
         decisions=tuple(UserDecision(**item) for item in value["decisions"]),
+        scratch_workspace_id=value.get("scratch_workspace_id"),
     )
 
 
@@ -227,6 +229,13 @@ def _projected(value: dict[str, Any]) -> ProjectedDraft:
             "executor": ImplementationChoice(**value["executor"]),
             "dependencies": tuple(
                 ProjectedDependency(**item) for item in value["dependencies"]
+            ),
+            "scratch_dependencies": (
+                tuple(
+                    ScratchDependency(**item) for item in value["scratch_dependencies"]
+                )
+                if "scratch_dependencies" in value
+                else None
             ),
         }
     )

@@ -26,7 +26,11 @@ from multi_agent.core.events import Completed, Error, ProcessExited, thaw_json
 from multi_agent.core.planning import (
     PlanningAttempt,
     PlanningPhase,
+    PlanningProvenance,
+    PlanningRequest,
     PlanningState,
+    ScratchDependency,
+    VerifiedPlanningProvenance,
     planning_hash,
     planning_json,
     planning_value,
@@ -52,6 +56,35 @@ _NOFOLLOW = os.O_NOFOLLOW | os.O_NONBLOCK
 _MANIFEST = "execution.json"
 _MARKER = ".seal-attempt.json"
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def frozen_implementation_planner(
+    store: PlanningStore, planning: PlanningState | VerifiedPlanningProvenance
+) -> tuple[PlanningRequest, str | None]:
+    """Read the card's draft or its exact parent split, including a usable provider report."""
+    request = planning.planning_input.draft_request
+    attempt: PlanningAttempt | None
+    if isinstance(planning, PlanningProvenance):
+        attempt = planning.draft
+    elif planning.projection is not None:
+        projection = planning.projection
+        parent = store.load_planning(projection.split_run_id)
+        attempt = parent.current("draft")
+        if (
+            attempt is None
+            or attempt.number != projection.split_attempt
+            or parent.planning_input.draft_request != request
+        ):
+            raise ValueError(
+                "the frozen split attempt differs from the projected handoff"
+            )
+    else:
+        assert isinstance(planning, PlanningState)
+        attempt = planning.current("draft")
+    return (
+        request,
+        attempt.runtime.reported_model if attempt and attempt.usable else None,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -703,7 +736,9 @@ def inspect_project_split(
         raise ValueError("a verified parent stage split is required")
     manifest = inspect_planning_execution(store, run_id, "draft", attempt.number)
     cards = parse_project_split(
-        planning_json(attempt.runtime.result), state.planning_input
+        planning_json(attempt.runtime.result),
+        state.planning_input,
+        template_version=attempt.request.prompt_template_version,
     )
     if PlanningSplitValidated(cards) not in attempt.events:
         raise ValueError("validated stage definitions differ from sealed split output")
@@ -716,6 +751,24 @@ def split_entry_hash(attempt: PlanningAttempt, index: int) -> str:
     )
 
 
+def scratch_dependency(
+    store: PlanningStore, run_id: str | None, card_id: str
+) -> ScratchDependency:
+    from .scratch_execution import read_scratch_delivery
+
+    receipt = read_scratch_delivery(store, run_id) if run_id is not None else None
+    if (
+        run_id is None
+        or not receipt
+        or receipt["status"] != "completed"
+        or not receipt["verified"]
+        or receipt["card_id"] != card_id
+        or receipt["planning_run_id"] != run_id
+    ):
+        raise ValueError(f"leaf {card_id} has no verified scratch artifacts")
+    return ScratchDependency(card_id, run_id, planning_hash(receipt["artifacts"]))
+
+
 def inspect_projected_draft(
     store: PlanningStore,
     run_id: str,
@@ -726,7 +779,7 @@ def inspect_projected_draft(
     source = state.projection
     card = state.card
     assert source is not None and card is not None
-    store.require_latest_projection(run_id, card.id, source)
+    store.require_latest_projection(run_id, state)
     attempt, cards, manifest = inspect_project_split(store, source.split_run_id)
     index = source.entry_index
     if (
@@ -743,9 +796,17 @@ def inspect_projected_draft(
         or set(card.depends_on) != source.dependency_ids
     ):
         raise ValueError("the projected card differs from the selected split entry")
+    for expected in source.scratch_dependencies or ():
+        if (
+            scratch_dependency(store, expected.planning_run_id, expected.card_id)
+            != expected
+        ):
+            raise ValueError(
+                f"scratch prerequisite {expected.card_id} differs from its frozen artifacts"
+            )
     if source.dependencies:
         _inspect_projected_prerequisites(
-            store, state, cards[index].baseline_commit, lease
+            store, state, store.delegated_stage_baseline(source.stage_run_id), lease
         )
 
 
@@ -833,6 +894,10 @@ def bind_planning_task(
 ) -> None:
     """Bind only the selected pair that was just verified, using a store CAS."""
     state = store.load_planning(planning_run_id)
+    if state.card is not None and state.card.write_scope_root == "stage_scratch":
+        raise ValueError(
+            "scratch artifacts must be delivered through the owning project stage leaf"
+        )
     if not state.can_bind:
         raise ValueError("planning evidence does not permit a task binding")
     provenance = state.provenance()

@@ -97,6 +97,15 @@ export interface Role {
   candidates: Candidate[];
 }
 
+export type HandoffChoice = 'auto' | 'v1' | 'v2';
+
+export interface ImplementationLimits {
+  allowed_models: string[] | null;
+  default_requires_override: boolean;
+}
+
+export type StageTopology = 'three-tier' | 'two-tier';
+
 export interface Workspace {
   repository: string;
   target_branch: string | null;
@@ -107,6 +116,7 @@ export interface Workspace {
     stage_mode: 'direct' | 'delegate';
     sol: { model: string; effort: string };
     card_review: RoleRequest;
+    delegation?: Record<StageTopology, { splitter: RoleRequest; card_review: RoleRequest }>;
     /** What single-card planning requests when the form names no model. */
     task_plan?: { draft?: RoleRequest | null; plan_review?: RoleRequest | null } | null;
   };
@@ -244,6 +254,25 @@ export interface Goal {
   confirmed_goal: string;
   confirmed_at: string;
   consultation?: { consultation_id: Id; adoption: 'accepted' | 'edited'; source_snapshot_id: Id };
+  owner?: WholeTaskOwner;
+}
+
+export interface WholeTaskOwner {
+  goal_id: Id;
+  status: string;
+  implementation: RoleRequest | null;
+  candidate: string | null;
+  checkpoint_candidate?: string | null;
+  public_verification?: { candidate: string; status: 'passed' | 'failed' | 'unverified'; reason?: string | null; commands?: { name: string; exit_code: number | null }[] } | null;
+  attempts: { attempt: number; status: string; summary?: string | null; support_requests?: string[] }[];
+  public_evidence?: { candidate: string; text: string } | null;
+  review: {
+    candidate: string;
+    seat: RoleRequest;
+    outcome: 'approved' | 'needs_work' | 'unverified';
+    summary: string;
+    findings: string[];
+  } | null;
 }
 
 export interface PlanStage {
@@ -274,11 +303,14 @@ export interface ProjectPlan {
 }
 
 export interface StageRun {
+  scratch_workspace_id?: string;
   stage_run_id: Id;
   plan_id: Id;
   stage_id: string;
   planning_run_id: Id;
   mode: 'direct' | 'delegate';
+  topology?: StageTopology | null;
+  implementation_template?: HandoffChoice;
   execution_baseline: string;
   dependencies: unknown[];
   created_at: string;
@@ -344,12 +376,14 @@ export interface PlanningView {
   planning_kind?: 'stage_split';
   standalone?: boolean;
   dispatch_configurable?: boolean;
+  implementation_limits?: ImplementationLimits;
   retry_configurable?: boolean;
   questions?: PlanningQuestion[];
   budget?: Record<string, { limit: number; used: number; remaining: number }> | null;
   details?: { input?: PlanningInputView; validation_error?: string | null; source_errors?: string[] };
   draft_projection?: {
     executor?: RoleRequest;
+    scratch_dependencies?: { card_id: string; planning_run_id: Id; artifacts_hash: string }[];
     dependencies?: {
       card_id: string;
       planning_run_id: Id;
@@ -362,6 +396,15 @@ export interface PlanningView {
 
 export interface ImplementationAttempt {
   request: {
+    prompt_template_version?: string;
+    template_selection?: {
+      request: HandoffChoice | null;
+      reason: string;
+      source_kind: string;
+      planner_provider: string;
+      planner_model: string;
+      reported_planner_model: string | null;
+    };
     decision: {
       choice: RoleRequest;
       requested?: RoleRequest | null;
@@ -465,6 +508,8 @@ export interface ReviewRound {
 }
 
 export interface TaskView {
+  implementation_limits?: ImplementationLimits;
+  implementation_template?: HandoffChoice;
   planning_run_id: Id;
   task_run_id: Id;
   implementation_attempt: number | null;
@@ -490,10 +535,18 @@ export interface Leaf {
   implementation_attempt?: number | null;
   candidate_verified: boolean;
   review_ready: boolean;
+  scratch_delivery?: {
+    status: string;
+    verified: boolean;
+    root: string;
+    artifacts_hash?: string;
+    artifacts: { path: string; sha256: string; bytes: number }[];
+  } | null;
   blocked_reason: string | null;
   planning?: PlanningView | null;
   implementation?: TaskView | null;
   prior_planning_run_ids?: Id[];
+  leaf_revision?: { rejected_planning_run_id: Id; split_run_id: Id; split_phase: string; can_resume: boolean; blocked_reason?: string };
 }
 
 export interface IntegrationRework {
@@ -550,6 +603,7 @@ export interface DirectStage extends StageRun, StageGates {
 
 export interface DelegateStage extends StageRun, StageGates {
   mode: 'delegate';
+  leaf_dispatch_blocked?: boolean;
   planning: PlanningView;
   split_verified: boolean;
   leaves: Leaf[];

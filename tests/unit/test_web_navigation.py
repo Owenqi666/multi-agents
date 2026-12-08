@@ -3,7 +3,7 @@
 import json
 import sys
 
-from test_web_project_flow import _get, _job
+from test_web_project_flow import FABLE, OPUS, SOL, _get, _job
 from test_web_workspace import _commit_all, _git, _serve, _workspace
 
 from multi_agent.web import server
@@ -49,6 +49,10 @@ def test_web_navigation_workspace_branches_and_defaults(tmp_path):
                 "provider": "claude",
                 "model": "claude-opus-5-5",
                 "effort": "high",
+            },
+            "delegation": {
+                "three-tier": {"splitter": SOL, "card_review": OPUS},
+                "two-tier": {"splitter": FABLE, "card_review": SOL},
             },
         }
 

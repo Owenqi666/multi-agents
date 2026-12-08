@@ -34,6 +34,8 @@ def _project(value: Any, definitions: dict[str, Any]) -> Any:
 
 def codex_task_card_schema(canonical: dict[str, Any]) -> dict[str, Any]:
     schema = cast(dict[str, Any], _project(canonical, canonical["$defs"]))
+    if "write_scope_root" in schema["properties"]:
+        schema["properties"]["write_scope"]["minItems"] = 1
     # Strict schemas require each object's declared fields. The host accepts
     # both canonical question shapes, and proposed tests can be an empty list.
     schema["required"].append("proposed_tests")

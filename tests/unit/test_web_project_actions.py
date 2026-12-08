@@ -7,11 +7,13 @@ import sys
 import pytest
 
 from multi_agent.cli.main import parser
+from multi_agent.store.project_store import ProjectStore
 from multi_agent.web import actions
 from multi_agent.web.workspace import Workspace
 
 ASTRA = {"provider": "codex", "model": "gpt-6.2-astra", "effort": "low"}
 FABLE = {"provider": "claude", "model": "claude-fable-5-2", "effort": "high"}
+OPUS = {"provider": "claude", "model": "claude-opus-5-5", "effort": "high"}
 
 
 @pytest.fixture
@@ -19,12 +21,20 @@ def action_context(tmp_path, monkeypatch):
     workspace = Workspace(tmp_path / "repo", tmp_path / "data")
     directory = workspace.data_dir / "web-jobs" / "job-id" / "input"
     directory.mkdir(parents=True)
+    with ProjectStore(workspace.database):
+        pass
     owned = []
     monkeypatch.setattr(
         actions,
         "require_owned",
         lambda _, kind, identifier: owned.append((kind, identifier)),
     )
+    # These tests exercise argv with synthetic IDs. Real HTTP policy checks use
+    # persisted planning records in test_web_task_evidence.
+    monkeypatch.setattr(
+        actions, "_check_implementation_handoffs", lambda *_, **__: None
+    )
+    monkeypatch.setattr(actions, "_check_leaf_handoff", lambda *_, **__: None)
 
     def prepare(action, **fields):
         return actions.prepare_action(
@@ -38,6 +48,112 @@ def action_context(tmp_path, monkeypatch):
         )
 
     return workspace, directory, owned, prepare
+
+
+@pytest.mark.parametrize(
+    "choice",
+    ["auto", "v1", "v2", "implementation-managed-v1", "implementation-handoff-v2"],
+)
+def test_first_implementation_selection_reaches_cli(action_context, choice):
+    _, _, _, prepare = action_context
+    args = parser().parse_args(
+        prepare("task.run", planning_run_id="plan", implementation_template=choice)[4:]
+    )
+    assert args.implementation_template == choice
+    direct = prepare(
+        "project.stage.start",
+        plan_id="plan",
+        stage_id="build",
+        mode="direct",
+        implementation_template=choice,
+    )
+    assert parser().parse_args(direct[4:]).implementation_template == choice
+    leaf = prepare(
+        "project.stage.leaf",
+        stage_run_id="stage",
+        card_id="T-0100",
+        implementation_template=choice,
+    )
+    assert parser().parse_args(leaf[4:]).implementation_template == choice
+
+
+def test_leaf_revision_can_stop_after_independent_review(action_context):
+    _, _, _, prepare = action_context
+    argv = prepare(
+        "project.stage.leaf",
+        stage_run_id="stage",
+        card_id="T-0100",
+        revise=True,
+        review_only=True,
+    )
+    args = parser().parse_args(argv[4:])
+    assert args.revise and args.review_only
+
+
+def test_owner_actions_bind_goal_candidate_and_private_feedback(action_context):
+    _, directory, owned, prepare = action_context
+    sha = "a" * 40
+    selected = {**OPUS, "provider": "claude-code"}
+    start = parser().parse_args(
+        prepare("project.owner.run", goal_id="goal", implementation=selected)[4:]
+    )
+    assert start.implementation == list(selected.values())
+    for action, extra in (
+        ("project.owner.run", {}),
+        ("project.owner.review", {"seat": ASTRA}),
+    ):
+        args = parser().parse_args(
+            prepare(
+                action,
+                goal_id="goal",
+                candidate=sha,
+                feedback="Observed on this SHA.\n",
+                **extra,
+            )[4:]
+        )
+        assert args.candidate == sha
+        assert args.feedback.parent == directory
+        assert args.feedback.read_text() == "Observed on this SHA.\n"
+        assert stat.S_IMODE(args.feedback.stat().st_mode) == 0o600
+        if extra:
+            assert args.seat == list(ASTRA.values())
+        args.feedback.unlink()
+    assert owned == [("goal", "goal")] * 3
+
+
+def test_batch_selection_validates_members_and_supports_mixed_overrides(action_context):
+    _, _, _, prepare = action_context
+    fields = {"planning_run_ids": ["a", "b", "c"], "implementation_template": "auto"}
+    argv = prepare(
+        "task.run_batch", **fields, implementation_templates={"b": "v1", "c": "v2"}
+    )
+    assert argv.count("--leaf-template") == 2
+    parsed = parser().parse_args(argv[4:])
+    assert parsed.implementation_template == "auto"
+    assert parsed.leaf_template == [["b", "v1"], ["c", "v2"]]
+    for overrides in ({"other": "v1"}, {"b": "unknown"}, {"c": None}, ["a"]):
+        with pytest.raises(ValueError):
+            prepare("task.run_batch", **fields, implementation_templates=overrides)
+
+
+def test_only_first_execution_can_choose_a_handoff(action_context):
+    _, _, _, prepare = action_context
+    for action, fields in (
+        ("task.retry", {"planning_run_id": "plan"}),
+        ("project.stage.resume", {"stage_run_id": "stage"}),
+        (
+            "project.stage.start",
+            {"plan_id": "plan", "stage_id": "build", "mode": "delegate"},
+        ),
+        (
+            "project.stage.leaf",
+            {"stage_run_id": "stage", "card_id": "T-0100", "review_only": True},
+        ),
+    ):
+        with pytest.raises(ValueError):
+            prepare(action, **fields, implementation_template="v2")
+    with pytest.raises(ValueError):
+        prepare("task.run", planning_run_id="plan", implementation_template="unknown")
 
 
 def test_project_consult_uses_private_exact_text_and_ordered_advisors(action_context):
@@ -63,6 +179,50 @@ def test_project_consult_uses_private_exact_text_and_ordered_advisors(action_con
     assert parsed.original_goal.read_bytes() == original.encode()
     assert stat.S_IMODE(parsed.original_goal.stat().st_mode) == 0o600
     assert owned == [("project", "project-known")]
+
+
+@pytest.mark.parametrize(
+    ("topology", "splitter"),
+    [("three-tier", OPUS), ("two-tier", ASTRA), ("two-tier", FABLE)],
+)
+def test_stage_splitter_http_request_reaches_cli_parser(
+    action_context, topology, splitter
+):
+    _, _, _, prepare = action_context
+    argv = prepare(
+        "project.stage.start",
+        plan_id="plan",
+        stage_id="build",
+        mode="delegate",
+        topology=topology,
+        splitter=splitter,
+    )
+    parsed = parser().parse_args(argv[4:])
+    assert parsed.topology == topology
+    assert parsed.splitter == [splitter[key] for key in ("provider", "model", "effort")]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"mode": "delegate", "topology": "two-tier", "splitter": OPUS},
+        {"mode": "delegate", "topology": "three-tier", "splitter": ASTRA},
+        {"mode": "delegate", "splitter": OPUS, "card_review": OPUS},
+        {
+            "mode": "delegate",
+            "splitter": OPUS,
+            "sol": {"model": "gpt-6.2-sol", "effort": "high"},
+        },
+        {"mode": "direct", "topology": "two-tier"},
+        {"mode": "direct", "splitter": FABLE},
+    ],
+)
+def test_stage_rejects_incompatible_roles_before_submitting_a_job(
+    action_context, fields
+):
+    _, _, _, prepare = action_context
+    with pytest.raises(ValueError):
+        prepare("project.stage.start", plan_id="plan", stage_id="build", **fields)
 
 
 @pytest.mark.parametrize(

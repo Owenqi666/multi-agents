@@ -4,7 +4,22 @@ Multi-agents is a local macOS workbench for building and reviewing software with
 
 You can plan a multi-stage project, start with a single task, or review existing work by choosing two Git commits or pasting a patch. Each instance serves one user and one repository. The interface is available in English and Chinese.
 
-[Try the offline demo](#explore-the-recorded-demo) · [Explore the architecture](#how-a-browser-action-reaches-a-model) · [Run on your own repository](#run-against-your-own-repository)
+[Try the offline demo](#explore-the-recorded-demo) · [Run on your own repository](#run-against-your-own-repository) · [Whole-task workflow release](#whole-task-workflow-release)
+
+## Whole-task workflow release
+
+The public baseline is tagged `workflow-v1.0.0-rc.1-public.1`. To use that exact version, run `git switch --detach workflow-v1.0.0-rc.1-public.1` after cloning. The tag versions the workflow independently of the Python package.
+
+From a confirmed goal, choose **Open whole-task workspace**, select an owner and an independent reviewer, then choose **Run whole-task workflow**. The owner delivers a Git commit. The host runs public checks against that commit, and review findings go back to the same owner. The workspace shows the patch, test results and review decision. For staged projects, the workbench can choose the implementation handoff format automatically or use your v1/v2 override. [Whole-task UI and CLI](docs/workbench.md#run-a-whole-task-with-an-owner) · [Handoff selection](docs/workbench.md#choose-the-first-implementation-handoff)
+
+Two previously seen FeatureBench tasks received targeted follow-up work before independent CPU grading. These scores describe the delivered patches. Performance on new tasks under a matched budget remains open.
+
+| Task | Official target tests | Official preservation tests | Official result |
+| --- | ---: | ---: | --- |
+| D01 | 18/18 | 101/101 scored | Solved |
+| D02 | 22/29 | 66/78 | Unresolved |
+
+D01 had six additional skips outside the scored denominator. D02's twelve preservation errors also occurred on the baseline. The [independent-review preview](https://github.com/Owenqi666/multi-agents/tree/codex/workflow-review-preview) exposes the exact test assertions to the reviewer and lets it request a boundary check. In a D02 replay the reviewer signed the original patch after a passing scalar check. All 107 official test outcomes matched the preceding replay. [Evaluation method](docs/featurebench.md)
 
 ## Follow a change from request to acceptance
 
@@ -59,7 +74,11 @@ uv run python -m multi_agent.web --repository "$REPO" --data-dir "$DATA" --port 
 
 Open the printed URL. On **New goal**, check provider login status, inspect the rules and registered test commands for your chosen baseline, or copy a rules template. Commit your rules to `.multi-agent/rules.yaml` on that baseline. The setup check lists the commands. The first test run checks whether they execute in the test environment. [Project setup guide](docs/workbench.md#set-the-project-rules)
 
+For an end-to-end change, confirm the goal and open its **whole-task workspace**. Choose an owner and independent reviewer to implement, test and revise a cumulative patch under one time limit. [Whole-task workflow](docs/workbench.md#run-a-whole-task-with-an-owner)
+
 ## Verification
+
+To submit frozen candidate commits to an independent coding benchmark, use the [FeatureBench prediction exporter](docs/featurebench.md).
 
 ```sh
 scripts/verify.sh

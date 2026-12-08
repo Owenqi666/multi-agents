@@ -12,8 +12,8 @@ from pathlib import Path
 from offline_fixture import (
     AMOUNT,
     BANNER,
-    CLAUDE_MODELS,
-    CODEX_MODELS,
+    CLAUDE_MODEL_EFFORTS,
+    CODEX_MODEL_EFFORTS,
     DRAFT,
     EVIDENCE_PLANS,
     PLANNING_QUESTION,
@@ -178,11 +178,24 @@ def _standalone_review(root, provider, frozen):
     }, "success"
 
 
-def _implement(root, scenario, prompt):
+def implementation_inputs(prompt):
+    """Read the single fixture path and report binding from either rendered format."""
+    if prompt.startswith("Implementation template: implementation-handoff-v2\n"):
+        scope = prompt.split("## Host-enforced workspace and scope\n", 1)[
+            1
+        ].splitlines()
+        task_hash = scope[scope.index("task_hash") + 1]
+        path = scope[scope.index("card.write_scope") + 1].removeprefix("- ")
+        return task_hash, path, False, False
     value = json.loads(prompt.split(_INPUT, 1)[1])
     integration_rework = "original_member" in value
     parent = value["original_member"] if integration_rework else value
     (path,) = parent["task_input"]["card"]["write_scope"]
+    return value["task_hash"], path, "rework" in value, integration_rework
+
+
+def _implement(root, scenario, prompt):
+    task_hash, path, _, integration_rework = implementation_inputs(prompt)
     planned = {
         AMOUNT: "AMOUNT = 1\n",
         STATUS: DRAFT if scenario == "rework" and not integration_rework else READY,
@@ -194,7 +207,7 @@ def _implement(root, scenario, prompt):
         marker = root / "runtime" / f"implementation-{os.getpid()}"
         marker.write_text(path, encoding="utf-8")
     return {
-        "task_hash": value["task_hash"],
+        "task_hash": task_hash,
         "outcome": "completed",
         "summary": f"Delivered {path} in the offline fixture.",
         "required_paths": [],
@@ -271,16 +284,17 @@ def _emit_codex_usage(emit, thread_id, turn_id):
 
 
 def _transport_source():
-    # The same audited transport is used by the existing adapter tests. The
-    # offline fixture admits low and supplies the complete synthetic catalog.
+    # Use the same per-model efforts for discovery and synthetic turns.
     source = (_FAKES / "fake_cli.py").read_text()
-    allow_low = {
+    effort_checks = {
         'assert args[args.index("--effort") + 1] == "high"': (
-            'assert args[args.index("--effort") + 1] in ("low", "high")'
+            'assert args[args.index("--effort") + 1] in offline_efforts[args[args.index("--model") + 1]]'
         ),
-        'assert params["effort"] == "high"': 'assert params["effort"] in ("low", "high")',
+        'assert params["effort"] == "high"': (
+            'assert params["effort"] in offline_efforts[params["model"]]'
+        ),
     }
-    for old, new in allow_low.items():
+    for old, new in effort_checks.items():
         if source.count(old) != 1:
             raise RuntimeError(f"unexpected fake transport effort check: {old}")
         source = source.replace(old, new)
@@ -291,10 +305,10 @@ def _transport_source():
             "id": model,
             "hidden": False,
             "supportedReasoningEfforts": [
-                {"reasoningEffort": effort} for effort in ("low", "high")
+                {"reasoningEffort": effort} for effort in efforts
             ],
         }
-        for model in (*CODEX_MODELS, *CLAUDE_MODELS)
+        for model, efforts in (CODEX_MODEL_EFFORTS | CLAUDE_MODEL_EFFORTS).items()
     ]
     source = (
         source[:first]
@@ -411,7 +425,7 @@ def main():
         if profile == "multi-agent-owned-implementation":
             os.environ["FAKE_IMPLEMENTATION"] = "1"
     elif provider == "claude" and arguments[:1] == ["-p"]:
-        if arguments[arguments.index("--model") + 1] not in CLAUDE_MODELS:
+        if arguments[arguments.index("--model") + 1] not in CLAUDE_MODEL_EFFORTS:
             raise ValueError("unexpected offline Claude model")
         prompt = arguments[1]
         if prompt.startswith("Implementation template:"):
@@ -433,6 +447,9 @@ def main():
     runpy.run_path(
         str(root / "runtime" / f"{provider}-transport.py"),
         init_globals={
+            "offline_efforts": CODEX_MODEL_EFFORTS
+            if provider == "codex"
+            else CLAUDE_MODEL_EFFORTS,
             "offline_response": codex_response,
             "offline_evidence": scenario == TASK_EVIDENCE,
             "offline_usage": _emit_codex_usage,

@@ -1,6 +1,12 @@
 // Words for actions, phases and states, in the interface's voice.
 
-import { getLang, translated } from '../i18n';
+import type { StageRun } from '../api/types';
+import { getLang, translated, tx } from '../i18n';
+export function stageModeLabel(stage: Pick<StageRun, 'mode' | 'topology'>): string {
+  if (stage.mode === 'direct') return tx('直接模式');
+  return stage.topology === 'two-tier' ? tx('两层分派') : tx('三层分派');
+}
+
 export const ACTION_LABEL: Record<string, string> = translated({
   'environment.refresh': '检查环境',
   'project.consult': '需求咨询',
@@ -8,6 +14,9 @@ export const ACTION_LABEL: Record<string, string> = translated({
   'project.confirm': '确认目标',
   'project.plan': '生成计划',
   'project.revise': '修订计划',
+  'project.owner.run': '整题实施',
+  'project.owner.work': '运行整题工作流',
+  'project.owner.review': '整题独审',
   'project.stage.start': '领取阶段',
   'project.stage.resume': '恢复阶段',
   'project.stage.leaf': '领取子卡',

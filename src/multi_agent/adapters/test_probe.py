@@ -81,6 +81,7 @@ def _source_hashes() -> dict[str, str]:
             "CommandExecOutputDeltaNotification.json",
             "CommandExecTerminateParams.json",
             "CommandExecTerminateResponse.json",
+            "AccountUpdatedNotification.json",
             "ConfigWarningNotification.json",
             "RemoteControlStatusChangedNotification.json",
         )

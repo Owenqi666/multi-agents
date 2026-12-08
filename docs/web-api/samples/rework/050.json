@@ -199,7 +199,7 @@
             "grace": 2.0,
             "max_attempts": 2,
             "provider": "claude",
-            "timeout": 180.0
+            "timeout": 300.0
           }
         },
         "review_checkpoint_hash": "3000051000000000000000000000000000000000000000000000000000000000",

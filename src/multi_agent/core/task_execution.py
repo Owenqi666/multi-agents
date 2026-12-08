@@ -49,6 +49,9 @@ def task_execution_value(value: Any) -> Any:
         result = {
             field.name: task_execution_value(getattr(value, field.name))
             for field in fields(value)
+            if not (
+                field.metadata.get("omit_none") and getattr(value, field.name) is None
+            )
         }
         if hasattr(value, "kind"):
             result["kind"] = value.kind

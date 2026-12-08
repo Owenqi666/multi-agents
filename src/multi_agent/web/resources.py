@@ -15,7 +15,9 @@ from typing import Any, cast
 from multi_agent.adapters.runtime_decode import CodexReroute, codex_reroutes
 from multi_agent.cli.integration_cli import _view as integration_view
 from multi_agent.cli.integration_verification import verification_view
-from multi_agent.cli.project_stage import stage_view
+from multi_agent.cli.planning_evidence import frozen_implementation_planner
+from multi_agent.cli.project_owner import owner_view
+from multi_agent.cli.project_stage import list_stage_views, stage_view
 from multi_agent.cli.review_inputs import load_review_input
 from multi_agent.cli.runner import confirmation_seats, view_round
 from multi_agent.cli.snapshot import MAX_SNAPSHOT_BYTES, _diff, _git, _path
@@ -24,8 +26,20 @@ from multi_agent.cli.task_evidence import MAX_MANIFEST_BYTES
 from multi_agent.cli.task_review_cli import view_task_review
 from multi_agent.cli.task_test_cli import _existing_lease, view_task_test
 from multi_agent.cli.task_test_evidence import inspect_task_test_command
+from multi_agent.core.dispatch import (
+    ImplementationChoice,
+    ProtectedScopeError,
+    RuleConflict,
+    resolve_dispatch,
+)
 from multi_agent.core.events import thaw_json
 from multi_agent.core.integration import IntegrationCandidate
+from multi_agent.core.project_plan import StageRun
+from multi_agent.core.project_roles import (
+    ImplementationHandoffError,
+    is_top_level_planner,
+    validate_implementation_handoff,
+)
 from multi_agent.core.review_input import (
     ExecutedReviewInput,
     IntegrationReviewInput,
@@ -206,6 +220,8 @@ def require_owned(workspace: Workspace, kind: str, identifier: str) -> None:
 
 def _resource_options(kind: str, query: _Query) -> dict[str, str]:
     allowed = {"history"} if kind in _HISTORY else set()
+    if kind == "goal":
+        allowed.add("owner")
     if kind in {"plan", "task"}:
         allowed.add("implementation")
     if kind in _SESSION_LOG_KINDS:
@@ -213,6 +229,8 @@ def _resource_options(kind: str, query: _Query) -> dict[str, str]:
     if kind == "task-test":
         allowed = {"implementation_attempt", "test_attempt"}
     options = _query(query, allowed)
+    if "owner" in options and options["owner"] != "1":
+        raise ValueError("owner must be 1")
     if "history" in options and options["history"] != "1":
         raise ValueError("history must be 1")
     if "implementation" in options and options["implementation"] != "1":
@@ -228,6 +246,49 @@ def _test_attempts(options: dict[str, str]) -> tuple[int, int | None]:
     )
     test = options.get("test_attempt")
     return implementation, _number(test, "test_attempt") if test is not None else None
+
+
+def stage_for_planning(store: ProjectStore, identifier: str) -> StageRun | None:
+    if (
+        store._connection.execute("PRAGMA user_version").fetchone()[0]
+        < _ARCHIVE_SCHEMA["stage"]
+    ):
+        return None
+    return store.stage_for_planning(identifier)
+
+
+def _implementation_limits(store: ProjectStore, identifier: str) -> dict[str, Any]:
+    planning = store.load_planning(identifier)
+    if planning.projection is not None or planning.split or planning.card is None:
+        return {}
+    planner, reported = frozen_implementation_planner(store, planning)
+    if not is_top_level_planner(planner, reported):
+        return {}
+    limits: dict[str, Any] = {
+        "allowed_models": None,
+        "default_requires_override": False,
+    }
+    try:
+        decision = resolve_dispatch(planning.card, planning.planning_input.frozen_rules)
+    except (RuleConflict, ProtectedScopeError):
+        return {"implementation_limits": limits}
+    allowed = []
+    for model in decision.allowed_models:
+        choice = ImplementationChoice(
+            decision.choice.provider, model, decision.choice.effort
+        )
+        try:
+            validate_implementation_handoff(
+                planner, choice, reported_planner_model=reported
+            )
+        except ImplementationHandoffError:
+            continue
+        allowed.append(model)
+    limits.update(
+        allowed_models=allowed,
+        default_requires_override=decision.choice.model not in allowed,
+    )
+    return {"implementation_limits": limits}
 
 
 def _resource_data(
@@ -246,14 +307,10 @@ def _resource_data(
                 report_retry_budget="implementation" in options,
             )
             if "implementation" in options:
-                schema = store._connection.execute("PRAGMA user_version").fetchone()[0]
                 standalone = (
                     "draft_projection" not in plan
                     and "planning_kind" not in plan
-                    and (
-                        schema < _ARCHIVE_SCHEMA["stage"]
-                        or store.stage_for_planning(identifier) is None
-                    )
+                    and stage_for_planning(store, identifier) is None
                 )
                 plan["standalone"] = standalone
                 writable = workspace.archive is None and standalone
@@ -265,11 +322,27 @@ def _resource_data(
                     and next_action == "run"
                 )
                 plan["retry_configurable"] = writable and next_action == "plan_retry"
+                if plan["dispatch_configurable"]:
+                    plan.update(_implementation_limits(store, identifier))
             return plan
         if kind == "task":
             task = _task_view(store, database, identifier, history)
             if "implementation" in options:
                 _task_attempt_evidence(workspace, task)
+                if (
+                    not task["attempts"]
+                    and task["planning_run_id"]
+                    and workspace.archive is None
+                ):
+                    stage = stage_for_planning(store, task["planning_run_id"])
+                    if stage is not None and stage.mode == "direct":
+                        task["implementation_template"] = (
+                            stage.implementation_template or "v1"
+                        )
+                    elif stage is None:
+                        task.update(
+                            _implementation_limits(store, task["planning_run_id"])
+                        )
             return task
         if kind == "integration":
             record = store.load_integration(identifier)
@@ -316,19 +389,28 @@ def _resource_data(
             case "consultation":
                 return projects.show_consultation(identifier)
             case "goal":
-                return projects.show_goal(identifier)
+                goal = projects.show_goal(identifier)
+                if "owner" in options and workspace.archive is None:
+                    goal["owner"] = owner_view(projects, identifier, workspace.data_dir)
+                return goal
             case "project-plan":
                 return projects.show_plan(identifier)
             case "project-stages":
-                return {
-                    "kind": "project_stages",
-                    "plan_id": identifier,
-                    "stages": [
-                        asdict(stage) for stage in projects.list_stages(identifier)
-                    ],
-                }
+                return list_stage_views(projects, identifier)
             case "stage":
-                return stage_view(projects, database, projects.load_stage(identifier))
+                stage = projects.load_stage(identifier)
+                view = stage_view(projects, database, stage)
+                if (
+                    workspace.archive is None
+                    and view.get("topology") == "three-tier"
+                    and any(not leaf["candidate_verified"] for leaf in view["leaves"])
+                ):
+                    planner, reported = frozen_implementation_planner(
+                        projects, projects.load_planning(stage.planning_run_id)
+                    )
+                    if is_top_level_planner(planner, reported):
+                        view["leaf_dispatch_blocked"] = True
+                return view
     raise ValueError("invalid resource kind")
 
 

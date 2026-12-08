@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { setTransport } from '../api/client';
 import { jobs } from '../api/jobs';
 import type { Job, ReviewRound, Workspace } from '../api/types';
-import { candidatesFor, effortsFor } from '../components/ModelPicker';
+import { candidatesFor, effortsFor, ModelPicker, requestFrom } from '../components/ModelPicker';
 import { collabHistory, collabStage, delegateStage, directStage, jobs as jobSamples } from '../fixtures/specimen';
 import { RoundSummary } from '../pages/bits';
 import { JobPage } from '../pages/JobPages';
@@ -145,7 +145,7 @@ describe('阶段：直接和分派，有和没有返工', () => {
 
   it('delegate stage without rework: leaves listed, no loop drawn', async () => {
     const { container } = await stagePage('sr-review-pages-01', delegateStage);
-    expect(screen.getByText('分派模式')).toBeTruthy();
+    expect(screen.getByText('三层分派')).toBeTruthy();
     expect(screen.getByText('review-list')).toBeTruthy();
     expect(screen.getByText('diff-viewer')).toBeTruthy();
     expect(container.querySelector('svg.track')?.textContent).not.toContain('返工后回到测试');
@@ -154,6 +154,33 @@ describe('阶段：直接和分派，有和没有返工', () => {
 });
 
 describe('模型选择器', () => {
+  it('renders only the levels reported by a narrower runtime catalog', () => {
+    render(<ModelPicker ws={workspace} role="review" label="审核"
+      value={{ model: 'gpt-6.2-sol', effort: 'high' }} onChange={() => undefined} />);
+    const select = screen.getByRole('combobox', { name: '审核：档位' }) as HTMLSelectElement;
+    expect(Array.from(select.options, (option) => option.value)).toEqual(['low', 'high']);
+  });
+
+  it.each([
+    { reported: [], offered: [] },
+    { reported: ['future-level'], offered: [] },
+    { reported: ['future-level', 'medium'], offered: ['medium'] },
+    { reported: null, offered: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
+  ])('distinguishes reported efforts $reported from a missing catalog', ({ reported, offered }) => {
+    const ws = structuredClone(workspace);
+    const [sol] = candidatesFor(ws, 'review', ['Sol']);
+    sol!.efforts = reported;
+    const choice = { model: sol!.model, effort: 'medium' };
+    render(<ModelPicker ws={ws} role="review" label="审核" value={choice} onChange={() => undefined} />);
+    const select = screen.getByRole('combobox', { name: '审核：档位' }) as HTMLSelectElement;
+    expect(Array.from(select.options, (option) => option.value).filter(Boolean)).toEqual(offered);
+    expect(select.disabled).toBe(offered.length === 0);
+    expect(requestFrom(ws, 'review', choice)).toEqual(
+      offered.includes('medium') ? { provider: 'codex', ...choice } : null,
+    );
+    expect(requestFrom(ws, 'review', { ...choice, effort: 'future-level' })).toBeNull();
+  });
+
   it('offers only the agreed families even when the catalog lists Luna and Haiku', () => {
     const families = candidatesFor(workspace, 'review').map((c) => c.family);
     expect(families).toEqual(['Sol', 'Opus']);
@@ -164,8 +191,10 @@ describe('模型选择器', () => {
     expect(effortsFor(opus)).toContain('low');
   });
 
-  it('lets leaf executors be only Terra or Sonnet', () => {
-    expect(candidatesFor(workspace, 'implementation', ['Terra', 'Sonnet']).map((c) => c.family)).toEqual(['Terra', 'Sonnet']);
+  it('recovers historical three-tier leaf choices from the old implementation catalog', () => {
+    expect(candidatesFor(workspace, 'leaf_executor').map((c) => c.family)).toEqual(['Terra', 'Sonnet']);
+    expect(requestFrom(workspace, 'leaf_executor', { model: 'claude-sonnet-5-5', effort: 'low' })?.provider).toBe('claude-code');
+    expect(candidatesFor(workspace, 'middle_executor')).toEqual([]);
   });
 
   it('keeps the card reviewer off Sol’s model', () => {

@@ -22,6 +22,7 @@ from uuid import uuid4
 from multi_agent.cli import snapshot
 from multi_agent.cli.errors import CLIRefusal
 from multi_agent.core.events import FailureCategory
+from multi_agent.core.integration import IntegrationCandidate
 from multi_agent.core.integration_rework import IntegrationRepairDelta
 from multi_agent.core.path_patterns import normalize_path, path_matches
 from multi_agent.core.tasks import FrozenProjectRules, TaskCard
@@ -127,6 +128,27 @@ def _acquire_executor(fd: int) -> None:
                     "repository already has an implementation executor",
                 ) from error
         sleep(min(remaining, _WRITER_RETRY_SECONDS))
+
+
+@contextmanager
+def existing_executor_lease(
+    repository: Path, *, source: Path
+) -> Iterator[ExecutorLease]:
+    """Verify evidence under an existing repository lock without creating any files."""
+    fd = os.open(
+        repository / "multi-agent-executor.lock",
+        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+    )
+    lease = ExecutorLease(source, repository, fd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("test executor lock is not a regular file")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _check_lease(lease)
+        yield lease
+    finally:
+        lease.active = False
+        os.close(fd)
 
 
 @contextmanager
@@ -625,8 +647,8 @@ def _delivery_paths(
     repository: Path,
     comparison: str,
     inspection: WorkspaceInspection,
-    card: TaskCard,
-    frozen_rules: FrozenProjectRules,
+    write_scope: tuple[str, ...] | None,
+    protected: tuple[str, ...],
 ) -> tuple[str, ...]:
     baseline = {f.path: f for f in _baseline_files(repository, comparison)}
     current = {f.path: f for f in inspection.files}
@@ -640,11 +662,11 @@ def _delivery_paths(
     rejected = tuple(
         path
         for path in changed
-        if not any(path_matches(path, pattern) for pattern in card.write_scope)
-        or any(
-            path_matches(path, pattern)
-            for pattern in frozen_rules.rules.protected_paths
+        if (
+            write_scope is not None
+            and not any(path_matches(path, p) for p in write_scope)
         )
+        or any(path_matches(path, p) for p in protected)
     )
     if rejected:
         raise DeliveryRejected(rejected)
@@ -667,13 +689,45 @@ def freeze_delivery(
         raise ValueError(
             "delivery inputs do not match the original workspace baseline/repository"
         )
-    inspection = inspect_workspace(lease, record)
-    changed = _delivery_paths(
-        lease.repository, record.task_baseline, inspection, card, frozen_rules
+    return _publish_delivery(
+        lease, record, card.id, card.write_scope, frozen_rules.rules.protected_paths
     )
-    ref = _candidate_ref(lease, record)
-    tree = _write_tree(lease.repository, inspection.files)
-    candidate = (
+
+
+@_boundary
+def snapshot_owner_test_tree(
+    lease: ExecutorLease,
+    record: WorkspaceRecord,
+    frozen_rules: FrozenProjectRules | None,
+    *,
+    extra_protected: tuple[str, ...] = (),
+) -> IntegrationCandidate:
+    """Freeze the live owner edits for isolated tests, without publishing a delivery."""
+    from multi_agent.adapters.public_test_bridge import REQUEST, RESPONSE, SELECTION
+
+    inspected = inspect_workspace(lease, record)
+    files = tuple(
+        f
+        for f in inspected.files
+        if "/" in f.path or not f.path.startswith((REQUEST, RESPONSE, SELECTION))
+    )
+    protected = (
+        ".multi-agent/**",
+        *(frozen_rules.rules.protected_paths if frozen_rules else ()),
+        *extra_protected,
+    )
+    _delivery_paths(
+        lease.repository, record.task_baseline, _inspection(files), None, protected
+    )
+    tree = _write_tree(lease.repository, files)
+    if (
+        tree
+        == _git(lease.repository, "rev-parse", record.start_commit + "^{tree}")
+        .decode()
+        .strip()
+    ):
+        return IntegrationCandidate(record.start_commit, record.start_commit, tree)
+    commit = (
         _git(
             lease.repository,
             "commit-tree",
@@ -681,11 +735,65 @@ def freeze_delivery(
             "-p",
             record.start_commit,
             "-m",
-            f"Task {card.id} candidate ({record.owner_token})",
+            "Owner public test snapshot",
         )
-        .decode("ascii")
+        .decode()
         .strip()
     )
+    return IntegrationCandidate(commit, commit, tree)
+
+
+@_boundary
+def freeze_owner_delivery(
+    lease: ExecutorLease,
+    record: WorkspaceRecord,
+    owner: str,
+    protected: tuple[str, ...],
+) -> WorkspaceDelivery:
+    """Publish the whole project's cumulative change after enforcing its original protected paths."""
+    _owned(lease, record)
+    return _publish_delivery(lease, record, owner, None, protected)
+
+
+def _publish_delivery(
+    lease: ExecutorLease,
+    record: WorkspaceRecord,
+    label: str,
+    scope: tuple[str, ...] | None,
+    protected: tuple[str, ...],
+) -> WorkspaceDelivery:
+    inspection = inspect_workspace(lease, record)
+    changed = _delivery_paths(
+        lease.repository, record.task_baseline, inspection, scope, protected
+    )
+    if scope is None and not changed:
+        raise ValueError(
+            "whole-task delivery has no change relative to the project baseline"
+        )
+    ref = _candidate_ref(lease, record)
+    tree = _write_tree(lease.repository, inspection.files)
+    if (
+        scope is None
+        and tree
+        == _git(lease.repository, "rev-parse", record.start_commit + "^{tree}")
+        .decode()
+        .strip()
+    ):
+        candidate = record.start_commit
+    else:
+        candidate = (
+            _git(
+                lease.repository,
+                "commit-tree",
+                tree,
+                "-p",
+                record.start_commit,
+                "-m",
+                f"Task {label} candidate ({record.owner_token})",
+            )
+            .decode("ascii")
+            .strip()
+        )
     _owned(lease, record)
     _git(
         lease.repository,
@@ -722,7 +830,11 @@ def freeze_integration_repair(
     if inspection.digest != final_digest:
         raise ValueError("integration repair workspace changed after settlement")
     paths = _delivery_paths(
-        lease.repository, record.start_commit, inspection, card, frozen_rules
+        lease.repository,
+        record.start_commit,
+        inspection,
+        card.write_scope,
+        frozen_rules.rules.protected_paths,
     )
     if not paths:
         raise ValueError("implementation produced no integration repair")

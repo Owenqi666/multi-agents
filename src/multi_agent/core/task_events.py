@@ -1,10 +1,11 @@
 """Validated host lifecycle inputs and normalized runtime events for a task."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import ClassVar
 
 from .dispatch import DispatchDecision
 from .events import AdapterEvent, CancelRequested, Error, JSONValue, freeze_json
+from .handoff_routing import TemplateSelection
 from .task_execution import (
     TaskDispatchPolicy,
     TaskExecutionContext,
@@ -23,6 +24,9 @@ class TaskAttemptStarted:
     started_at: str
     environment: JSONValue = None
     managed: bool = False
+    template_selection: TemplateSelection | None = field(
+        default=None, metadata={"omit_none": True}
+    )
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "environment", freeze_json(self.environment))

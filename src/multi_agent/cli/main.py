@@ -162,9 +162,12 @@ def parser() -> argparse.ArgumentParser:
     followup.add_argument("--codex-bin", default="codex")
     followup.add_argument("--claude-bin", default="claude")
     benchmark = commands.add_parser(
-        "benchmark", help="prepare fixed samples or score imported human judgments"
+        "benchmark",
+        help="prepare review samples, score judgments or export predictions",
     )
-    benchmark.add_argument("operation", choices=("prepare", "template", "score"))
+    benchmark.add_argument(
+        "operation", choices=("prepare", "template", "score", "export-featurebench")
+    )
     benchmark.add_argument("arguments", nargs=argparse.REMAINDER)
     add_task_test_parser(commands)
     add_task_review_parser(commands)
@@ -355,6 +358,8 @@ def _main(args: argparse.Namespace) -> int:
     ) as error:
         return report_refusal(error, notes=False)
     print(json.dumps(output, ensure_ascii=False, indent=2, allow_nan=False))
+    if args.command == "project" and args.project_action == "owner":
+        return int(args.owner_action != "show" and output["status"] == "failed")
     if args.command == "project" and args.project_action in ("plan", "consult"):
         if args.project_action == "consult" and any(
             item["error"] and item["error"]["failure_category"] == "cancelled"

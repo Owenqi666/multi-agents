@@ -698,6 +698,11 @@ def main(argv: list[str]) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     preparing = commands.add_parser("prepare")
     preparing.add_argument("--out", type=Path, required=True)
+    exporting = commands.add_parser(
+        "export-featurebench", help="export committed candidates as FeatureBench JSONL"
+    )
+    exporting.add_argument("--instances", type=Path, required=True)
+    exporting.add_argument("--results", type=Path, required=True)
     for command in ("template", "score"):
         subparser = commands.add_parser(command)
         subparser.add_argument("--manifest", type=Path, required=True)
@@ -706,6 +711,11 @@ def main(argv: list[str]) -> int:
             subparser.add_argument("--judgments", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
+        if args.command == "export-featurebench":
+            from .featurebench_export import export_predictions
+
+            export_predictions(args.instances, args.results, sys.stdout)
+            return 0
         if args.command == "prepare":
             output = prepare(args.out, args.data_dir)
         else:

@@ -12,6 +12,10 @@ from types import SimpleNamespace
 import pytest
 
 from multi_agent.cli.review_inputs import load_review_input
+from multi_agent.cli.task_prompt import (
+    TASK_HANDOFF_VERSION,
+    TASK_IMPLEMENTATION_VERSION,
+)
 from multi_agent.core.task_execution import prepared_for_task, task_execution_hash
 from multi_agent.core.task_test_execution import prepared_for_test
 from multi_agent.store.task_review_store import TaskReviewStore
@@ -257,7 +261,8 @@ def plan_arguments(workflow):
     )
 
 
-def test_phase_two_end_to_end(workflow):
+@pytest.mark.parametrize("template", [None, "v1"])
+def test_phase_two_end_to_end(workflow, template):
     # Every stage uses a real module process and explicitly fake external CLI.
     # This fixture inserts no synthetic successful planning/implementation rows.
     planned = module_cli(*plan_arguments(workflow))
@@ -283,8 +288,23 @@ def test_phase_two_end_to_end(workflow):
         },
     )
     first = successful(
-        *run_arguments(workflow, result["planning_run_id"], implementation)
+        *run_arguments(
+            workflow,
+            result["planning_run_id"],
+            implementation,
+            timeout=None,
+            grace=None,
+        ),
+        *(("--implementation-template", template) if template else ()),
     )
+    first_request = first["attempts"][0]["request"]
+    assert first_request["prompt_template_version"] == (
+        TASK_HANDOFF_VERSION if template is None else TASK_IMPLEMENTATION_VERSION
+    )
+    assert first_request["template_selection"]["reason"] == (
+        "auto_opus_sonnet" if template is None else "explicit"
+    )
+    assert first_request["template_selection"]["planner_model"] == "claude-opus-5-5"
     assert first["candidate"] and first["verification"] == "verified"
     assert first["implementation_attempt"] == 1
     assert first["next_action"]["kind"] == "task_test"
@@ -322,6 +342,9 @@ def test_phase_two_end_to_end(workflow):
         workflow.base / "rework",
     )
     assert repaired["task_run_id"] == task_run_id
+    rework_request = repaired["attempts"][1]["request"]
+    assert rework_request["template_selection"]["reason"] == "formal_rework"
+    assert rework_request["prompt_template_version"] == "rework-managed-v1"
     assert repaired["source_review_round_id"] == reviewed["round_id"]
     assert repaired["parent_candidate"] == old_candidate
     assert repaired["implementation_attempt"] == 2
@@ -388,6 +411,7 @@ def test_phase_two_end_to_end(workflow):
         assert last_prepared.workspace.start_commit == old_candidate
         assert last_prepared.workspace.task_baseline == workflow.baseline
         assert last_prepared.policy == first_prepared.policy
+        assert (first_prepared.policy.timeout, first_prepared.policy.grace) == (180, 2)
         assert last_prepared.dispatch_policy == first_prepared.dispatch_policy
         assert last_prepared.policy.provider == "claude"
         assert last_prepared.workspace.root != first_prepared.workspace.root
@@ -409,6 +433,7 @@ def test_phase_two_end_to_end(workflow):
         if row["kind"] == "implementation"
     ]
     assert len(writes) == 2 and all(row["provider"] == "claude" for row in writes)
+    assert writes[0]["prompt"] == first_prepared.prompt
     assert writes[1]["before"]["frontend/status.js"] == FIRST_BYTES.hex()
     assert (
         FAILED_STDOUT.hex() in writes[1]["prompt"]
@@ -463,7 +488,14 @@ def test_phase_two_end_to_end(workflow):
 
 
 def run_arguments(
-    workflow, plan_id, implementation, *, directory="implementation", **options
+    workflow,
+    plan_id,
+    implementation,
+    *,
+    directory="implementation",
+    timeout=20,
+    grace=0.2,
+    **options,
 ):
     result = [
         "task",
@@ -478,6 +510,9 @@ def run_arguments(
     ]
     if options.get("retry"):
         return [*result, "--retry"]
+    for flag, value in (("--timeout", timeout), ("--grace", grace)):
+        if value is not None:
+            result.extend((flag, str(value)))
     return [
         *result,
         "--implementation",
@@ -486,15 +521,83 @@ def run_arguments(
         "high",
         "--max-attempts",
         str(options.get("max_attempts", 2)),
-        "--timeout",
-        "20",
-        "--grace",
-        "0.2",
         "--claude-bin",
         implementation,
         "--codex-bin",
         workflow.executables["codex"],
     ]
+
+
+@pytest.mark.parametrize(
+    ("draft_model", "provider", "actor"),
+    [
+        ("claude-fable-5-2", "codex", "gpt-6.2-sol"),
+        ("claude-opus-5-5", "claude-code", "claude-opus-5-5"),
+        ("claude-opus-5-5", "codex", "gpt-6.1-terra"),
+    ],
+)
+def test_ordinary_provisional_routes_run_through_reviewed_plan_and_frozen_dispatch(
+    workflow, draft_model, provider, actor
+):
+    workflow.rules["implementation"][0].update(
+        provider=provider, default_model=actor, allowed_models=[actor]
+    )
+    (workflow.repository / ".multi-agent/rules.yaml").write_text(
+        json.dumps(workflow.rules)
+    )
+    git(
+        workflow.repository,
+        "commit",
+        "--quiet",
+        "-am",
+        "freeze receiver for ordinary task",
+    )
+    workflow.baseline = git(workflow.repository, "rev-parse", "HEAD")
+    if provider == "codex":
+        transport = workflow.base / "bin/codex-transport.py"
+        transport.write_text(
+            transport.read_text().replace(
+                'name = "model-2" if "cursor" in params',
+                f'name = "{actor}" if "cursor" in params',
+            )
+        )
+    plan = list(plan_arguments(workflow))
+    plan[plan.index("--draft") + 1] = draft_model
+    planned = successful(*plan)
+    binary_provider = "claude" if provider == "claude-code" else "codex"
+    binary = executable(
+        workflow,
+        binary_provider,
+        "implementation",
+        task_hash=task_execution_hash(planned["card"]),
+        writes={"frontend/status.js": FIXED_BYTES.hex()},
+    )
+    task = successful(
+        "task",
+        "run",
+        planned["planning_run_id"],
+        "--database",
+        workflow.database,
+        "--repository",
+        workflow.repository,
+        "--directory",
+        workflow.base / "implementation",
+        f"--{binary_provider}-bin",
+        binary,
+    )
+    assert task["verification"] == "verified" and task["candidate"]
+    frozen = successful(
+        "task", "show", "--task", task["task_run_id"], "--database", workflow.database
+    )["attempts"][0]["request"]
+    assert frozen["decision"]["choice"] == {
+        "provider": provider,
+        "model": actor,
+        "effort": "high",
+    }
+    assert frozen["prompt_template_version"] == TASK_HANDOFF_VERSION
+    assert frozen["template_selection"]["reason"] == "auto_single_card_v2"
+    assert frozen["template_selection"]["source_kind"] == "ordinary"
+    assert frozen["template_selection"]["planner_model"] == draft_model
 
 
 def suite_arguments(

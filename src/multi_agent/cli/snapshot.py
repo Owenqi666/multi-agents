@@ -230,7 +230,7 @@ def _files(repo: Path, revision: str, side: str) -> tuple[FrozenFile, ...]:
     )
 
 
-def _diff(repo: Path, baseline: str, candidate: str) -> str:
+def _diff(repo: Path, baseline: str, candidate: str, *, binary: bool = False) -> str:
     objects = (
         _git(repo, "rev-parse", "--path-format=absolute", "--git-path", "objects")
         .decode("utf-8")
@@ -256,9 +256,9 @@ def _diff(repo: Path, baseline: str, candidate: str) -> str:
         (directory / "objects" / "info" / "alternates").write_text(
             objects + "\n", encoding="utf-8"
         )
-        result = _git(
-            directory,
+        arguments = (
             "diff",
+            *(("--binary",) if binary else ()),
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
@@ -275,6 +275,17 @@ def _diff(repo: Path, baseline: str, candidate: str) -> str:
             candidate,
             "--",
         )
+        result = _git(directory, *arguments)
+        if binary:
+            try:
+                return result.decode("utf-8")
+            except UnicodeDecodeError:
+                # Git can classify a non-UTF-8 blob as text. Render a binary
+                # patch in our temporary repo so JSON transport preserves it.
+                info = directory / "info"
+                info.mkdir(exist_ok=True)
+                (info / "attributes").write_bytes(b"* -diff\n")
+                return _git(directory, *arguments).decode("utf-8")
     # A non-UTF-8 patch can contain byte-oriented source. Files themselves retain
     # text=None and their object IDs; replacement characters here are not source.
     return result.decode("utf-8", errors="replace")
@@ -436,7 +447,9 @@ def _materialize(
     destination.chmod(0o555)
 
 
-def materialize_review_input(value: ReviewInput, destination: Path) -> None:
+def materialize_review_input(
+    value: ReviewInput, destination: Path, *, list_criterion_scenarios: bool = False
+) -> None:
     """Render one complete reviewer cwd without reading archived host paths."""
     if destination.is_symlink() or (
         destination.exists()
@@ -458,6 +471,15 @@ def materialize_review_input(value: ReviewInput, destination: Path) -> None:
             },
         )
         review_input = value.to_dict()
+        if list_criterion_scenarios:
+            for row in review_input["acceptance_evidence"]["rows"]:
+                row["registered_scenario_ids"] = list(
+                    dict.fromkeys(
+                        scenario["id"]
+                        for obligation in row["obligations"]
+                        for scenario in obligation["scenarios"]
+                    )
+                )
         review_input["snapshot_id"] = value.snapshot_id
         review_input["source"].pop("files")
         review_input["source"].pop("diff")

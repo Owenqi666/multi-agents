@@ -23,6 +23,18 @@ def fixture(root, scenario):
     # Keep real registration and capture. Give the log a known second page.
     amount_test = "assert Path('backend/amount.py').read_text() == 'AMOUNT = 1\\n'\n"
     if scenario == "claim":
+        rules_path = repo / ".multi-agent" / "rules.yaml"
+        rules = json.loads(rules_path.read_text())
+        frontend = next(
+            rule for rule in rules["implementation"] if "frontend/**" in rule["paths"]
+        )
+        frontend["paths"] = [runtime.BANNER]
+        frontend["allowed_models"] = [frontend["default_model"], "claude-opus-5-5"]
+        codex = next(
+            rule for rule in rules["implementation"] if rule["provider"] == "codex"
+        )
+        codex["paths"].append(runtime.STATUS)
+        rules_path.write_text(json.dumps(rules, indent=2) + "\n")
         amount_test = "assert Path('artifact.bin').read_text().startswith('export const status')\n"
     (repo / "checks" / "test.py").write_text(
         "from pathlib import Path\n"
@@ -106,12 +118,10 @@ def review(frozen):
 def offline_response(root, scenario, provider, prompt):
     if prompt.startswith("Implementation template:"):
         report, mode = runtime._implement(root, scenario, prompt)
-        payload = json.loads(prompt.split(runtime._INPUT, 1)[1])
-        card = payload.get("original_member", payload)["task_input"]["card"]
-        (path,) = card["write_scope"]
-        if path == runtime.STATUS and "rework" not in payload:
+        _, path, rework, integration_rework = runtime.implementation_inputs(prompt)
+        if path == runtime.STATUS and not rework:
             Path(path).write_text(runtime.DRAFT)
-        if path == runtime.BANNER and "original_member" in payload:
+        if path == runtime.BANNER and integration_rework:
             Path(path).write_text('export const banner = "reviewed";\n')
         return report, mode
     if (targets := Path("confirmation-targets.json")).is_file():

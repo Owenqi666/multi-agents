@@ -63,10 +63,12 @@ test('review-fixes：上游返工后重新冻结下游子卡，并补跑任务�
     await pick(upstream, '执行者', 'claude-sonnet-5-5', 'low');
     await upstream.getByLabel(chooseReview, { exact: true }).check();
     await pick(upstream, '子卡复核', OVERRIDE_REVIEW.model, OVERRIDE_REVIEW.effort);
+    await upstream.getByLabel('复核后先停下，不马上实施', { exact: true }).uncheck();
     const claimUpstream = jobRequest(page, 'project.stage.leaf');
     await act(page, '领取子卡', upstream);
-    expect((await claimUpstream).postDataJSON().args).toMatchObject({ card_id: 'T-0800', card_review: OVERRIDE_REVIEW });
-    await act(page, '实施', upstream);
+    const upstreamArgs = (await claimUpstream).postDataJSON().args;
+    expect(upstreamArgs).toMatchObject({ card_id: 'T-0800', card_review: OVERRIDE_REVIEW });
+    expect(upstreamArgs).not.toHaveProperty('review_only');
     await pick(downstream, '执行者', 'claude-sonnet-5-5', 'low');
     await expect(downstream.getByLabel(chooseReview, { exact: true })).not.toBeChecked();
     const claimDownstream = jobRequest(page, 'project.stage.leaf');
@@ -117,7 +119,15 @@ test('review-fixes：上游返工后重新冻结下游子卡，并补跑任务�
     await expect(downstream.locator('.raw pre')).toContainText(oldCandidate);
     await act(page, '实施', downstream);
     await expect(page.getByRole('button', { name: '合并子卡' })).toBeEnabled();
-    expect((await readback<DelegateStage>(page, stageApi)).can_integrate).toBe(true);
+    const delivered = await readback<DelegateStage>(page, stageApi);
+    expect(delivered.can_integrate).toBe(true);
+    for (const leaf of delivered.leaves) {
+      for (const attempt of leaf.implementation!.attempts) {
+        expect(attempt.events).toEqual(expect.arrayContaining([
+          expect.objectContaining({ policy: expect.objectContaining({ timeout: 300, grace: 2 }) }),
+        ]));
+      }
+    }
     await act(page, '合并子卡');
     await expect(page).toHaveURL(/\/integrations\//);
 

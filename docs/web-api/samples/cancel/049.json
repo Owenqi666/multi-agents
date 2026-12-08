@@ -31,15 +31,27 @@
     "model_efforts": {
       "gpt-6.2-astra": [
         "low",
-        "high"
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
       ],
       "gpt-6.2-sol": [
         "low",
-        "high"
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
       ],
       "gpt-6.1-terra": [
         "low",
-        "high"
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
       ],
       "gpt-6.2-luna": [
         "low",
@@ -47,19 +59,32 @@
       ],
       "gpt-6.1-sol": [
         "low",
-        "high"
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
       ],
       "claude-fable-5-2": [
         "low",
-        "high"
+        "medium",
+        "high",
+        "xhigh",
+        "max"
       ],
       "claude-opus-5-5": [
         "low",
-        "high"
+        "medium",
+        "high",
+        "xhigh",
+        "max"
       ],
       "claude-sonnet-5-5": [
         "low",
-        "high"
+        "medium",
+        "high",
+        "xhigh",
+        "max"
       ],
       "claude-haiku-5-5": [
         "low",

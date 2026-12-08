@@ -27,6 +27,14 @@ def warning(**changes):
     }
 
 
+def account(**changes):
+    return {
+        "method": "account/updated",
+        "params": {"authMode": "chatgpt", "planType": "pro"},
+        **changes,
+    }
+
+
 def remote(**changes):
     return {
         "method": "remoteControl/status/changed",
@@ -78,6 +86,10 @@ def redacted_notice(message):
         for name in ("installationId", "serverName"):
             if isinstance(expected["params"].get(name), str):
                 expected["params"][name] = "<REDACTED>"
+    if expected["method"] == "account/updated" and isinstance(
+        expected["params"].get("planType"), str
+    ):
+        expected["params"]["planType"] = "<REDACTED>"
     return expected
 
 
@@ -265,7 +277,7 @@ def test_task_test_notifications_preserve_configuration_audit(runtime_setup, mod
 
 
 def test_task_test_notifications_preserve_deadline(runtime_setup, monkeypatch):
-    command_messages = notices("command")
+    command_messages = [*notices("command"), account()]
     helpers.configure(
         runtime_setup,
         mode="wait",
@@ -303,7 +315,7 @@ def test_task_test_notifications_preserve_deadline(runtime_setup, monkeypatch):
         try:
             await asyncio.wait({pending, reached}, return_when=asyncio.FIRST_COMPLETED)
             assert entered.is_set(), "command notifications were never accepted"
-            assert seen_deadlines == [deadline, deadline]
+            assert seen_deadlines == [deadline] * len(command_messages)
             result = await pending
             assert not rescue_used
             assert result.timeout_observed
@@ -328,10 +340,13 @@ def test_task_test_notifications_preserve_deadline(runtime_setup, monkeypatch):
 
 
 def test_task_test_notifications_bind_notification_schemas(tmp_path):
+    from multi_agent.adapters.test_runtime import _informational_notification
+
     path = probe.prepare_plan(tmp_path / "unexecuted-plan")
     plan = json.loads(path.read_text())
     expected = (
         "protocol/codex/schema/ServerNotification.json",
+        "protocol/codex/schema/v2/AccountUpdatedNotification.json",
         "protocol/codex/schema/v2/ConfigWarningNotification.json",
         "protocol/codex/schema/v2/RemoteControlStatusChangedNotification.json",
     )
@@ -341,3 +356,111 @@ def test_task_test_notifications_bind_notification_schemas(tmp_path):
             == hashlib.sha256((ROOT / relative).read_bytes()).hexdigest()
         )
     assert not (path.parent / "native-test-boundary").exists()
+    definitions = json.loads(
+        (SCHEMAS / "v2/AccountUpdatedNotification.json").read_bytes()
+    )["definitions"]
+    auth_modes = [v["enum"][0] for v in definitions["AuthMode"]["oneOf"]]
+    for field, values in (
+        ("authMode", auth_modes),
+        ("planType", definitions["PlanType"]["enum"]),
+    ):
+        for value in [*values, None]:
+            assert _informational_notification(
+                account(params={field: value}), pending_command=True
+            )
+    assert _informational_notification(account(params={}), pending_command=True)
+
+
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_pending_command_keeps_its_own_result_after_account_updates(
+    runtime_setup, exit_code
+):
+    command = replace(
+        runtime_setup.command,
+        args=("-c", f"print('command ran'); raise SystemExit({exit_code})"),
+    )
+    checkout = replace(
+        runtime_setup.checkout,
+        input=replace(runtime_setup.checkout.input, commands=(command,)),
+    )
+    messages = [
+        account(),
+        account(),
+        account(params={"authMode": None, "planType": None}),
+    ]
+    helpers.configure(runtime_setup, notifications={"command": messages})
+    runtime = helpers.adapter(runtime_setup, checkout=checkout)
+
+    result = asyncio.run(runtime.run(command, sequence=1))
+
+    assert (
+        not result.problems and result.request_settled and not result.timeout_observed
+    )
+    assert result.reported_exit_code == result.exit_code == exit_code
+    assert (runtime.log_dir / "stdout.bin").read_bytes() == b"command ran\n"
+    requests = command_requests(runtime_setup)
+    assert len(requests) == 1 and requests[0]["id"] == result.request_id
+    assert requests[0]["params"]["processId"] == result.process_id
+    rows = wire_rows(runtime)
+    notifications = [
+        r
+        for r in rows
+        if r["kind"] == "recv"
+        and r.get("message", {}).get("method") == "account/updated"
+    ]
+    assert [r["message"] for r in notifications] == [
+        redacted_notice(m) for m in messages
+    ]
+    reply = next(
+        r
+        for r in rows
+        if r["kind"] == "recv" and r.get("message", {}).get("id") == result.request_id
+    )
+    assert notifications[-1]["seq"] < reply["seq"]
+    helpers.settled(result)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        account(id=14),
+        account(id=None),
+        account(result={}),
+        account(error={"code": -1}),
+        account(method="account/other"),
+        account(params=[]),
+        account(params={"authMode": "unrecognized"}),
+        account(params={"planType": []}),
+        account(params={"authMode": "chatgpt", "threadId": "foreign"}),
+        account(processId="foreign"),
+        {
+            "method": "command/exec/outputDelta",
+            "params": {
+                "processId": "foreign",
+                "stream": "stdout",
+                "capReached": False,
+                "deltaBase64": "YQ==",
+            },
+        },
+        {"id": 719, "result": {"exitCode": 0, "stdout": "", "stderr": ""}},
+    ],
+)
+def test_account_notice_does_not_authorize_other_messages(runtime_setup, message):
+    helpers.configure(runtime_setup, notifications={"command": [account(), message]})
+    runtime = helpers.adapter(runtime_setup)
+
+    result = asyncio.run(runtime.run(runtime_setup.command, sequence=1))
+
+    assert result.problems and not result.timeout_observed
+    assert len(command_requests(runtime_setup)) == 1
+    helpers.settled(result)
+
+
+@pytest.mark.parametrize("phase", ["preflight", "after-final"])
+def test_command_account_notice_scope_is_limited(runtime_setup, phase):
+    helpers.configure(runtime_setup, notifications={phase: [account()]})
+    runtime = helpers.adapter(runtime_setup)
+    result = asyncio.run(runtime.run(runtime_setup.command, sequence=1))
+    assert result.problems and not result.timeout_observed
+    assert len(command_requests(runtime_setup)) == (1 if phase == "after-final" else 0)
+    helpers.settled(result)

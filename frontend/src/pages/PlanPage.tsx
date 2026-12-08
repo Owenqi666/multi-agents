@@ -1,18 +1,19 @@
 // 项目计划: read the plan, revise it (each save makes a new version), walk older versions,
 // and claim stages in direct or delegate mode.
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api/client';
 import { jobs } from '../api/jobs';
 import { lockBusy, useRead } from '../api/reads';
-import type { PlanStage, Project, ProjectPlan, Stage, StageRun, Workspace } from '../api/types';
+import type { HandoffChoice, PlanStage, Project, ProjectPlan, Stage, StageRun, StageTopology, Workspace } from '../api/types';
 import { useArchiveMode, useWorkspace } from '../api/workspace';
-import { shortId, timeText } from '../app/labels';
+import { shortId, stageModeLabel, timeText } from '../app/labels';
 import { Link, navigate, to } from '../app/router';
 import { ActionButton } from '../components/Action';
+import { handoffArgs, HandoffPicker } from '../components/HandoffTemplate';
 import { Badge } from '../components/Badge';
 import { EmptyState } from '../components/EmptyState';
-import { ModelPicker, type PickerChoice } from '../components/ModelPicker';
+import { candidatesFor, ModelPicker, requestFrom, type PickerChoice } from '../components/ModelPicker';
 import { ReadFrame } from '../components/ReadNote';
 import { EnvironmentHint } from './GoalPages';
 import { ArtifactLinks, Evidence, Facts, Page, Raw, Section, useLocate, useResource } from './common';
@@ -90,23 +91,65 @@ function usePrerequisiteDelivery(plan: ProjectPlan | null, runs: StageRuns | nul
 }
 
 function ClaimForm({ plan, stage, ws, blocker }: { plan: ProjectPlan; stage: PlanStage; ws: Workspace; blocker: string | null }) {
-  const d = ws.defaults;
-  const [mode, setMode] = useState<'direct' | 'delegate'>(d?.stage_mode ?? 'direct');
+  const [mode, setMode] = useState<'direct' | 'delegate'>(ws.defaults?.stage_mode ?? 'direct');
+  const [topology, setTopology] = useState<StageTopology>('three-tier');
   const [baseline, setBaseline] = useState('');
-  const [sol, setSol] = useState<PickerChoice | null>(d ? { model: d.sol.model, effort: d.sol.effort } : null);
-  const [review, setReview] = useState<PickerChoice | null>(d ? { model: d.card_review.model, effort: d.card_review.effort } : null);
-  const onSol = useCallback((v: PickerChoice | null) => setSol(v), []);
-  const onReview = useCallback((v: PickerChoice | null) => setReview(v), []);
-  const reviewer = ws.presets.roles.find((r) => r.id === 'review')?.candidates.find((c) => c.model === review?.model);
-  const same = sol && review && sol.model === review.model;
+  const supportsTwoTier = ws.presets.roles.some((r) => r.id === 'top_level_splitter');
   return (
     <div className="claim">
       <div className="seg small" role="radiogroup" aria-label={tx('阶段模式')}>
         <button type="button" role="radio" aria-checked={mode === 'direct'} className={mode === 'direct' ? 'on' : ''} onClick={() => setMode('direct')}>{tx('直接：Sol 拟卡并实施')}</button>
-        <button type="button" role="radio" aria-checked={mode === 'delegate'} className={mode === 'delegate' ? 'on' : ''} onClick={() => setMode('delegate')}>{tx('分派：拆成子卡交给 Terra、Sonnet')}</button>
+        <button type="button" role="radio" aria-checked={mode === 'delegate'} className={mode === 'delegate' ? 'on' : ''} onClick={() => setMode('delegate')}>{tx('分派：拆成子卡')}</button>
       </div>
-      <ModelPicker ws={ws} role="stage_lead" value={sol} onChange={onSol} label={tx('阶段负责人')} />
-      <ModelPicker ws={ws} role="review" value={review} onChange={onReview} label={tx('卡片复核')} exclude={sol?.model ?? null} />
+      {mode === 'delegate' && supportsTwoTier ? (
+        <div className="seg small" role="radiogroup" aria-label={tx('分派层级')}>
+          <button type="button" role="radio" aria-checked={topology === 'three-tier'} className={topology === 'three-tier' ? 'on' : ''}
+            onClick={() => setTopology('three-tier')}>{tx('三层：Sol 或 Opus 拆卡，Terra 或 Sonnet 实施')}</button>
+          <button type="button" role="radio" aria-checked={topology === 'two-tier'} className={topology === 'two-tier' ? 'on' : ''}
+            onClick={() => setTopology('two-tier')}>{tx('两层：Astra 或 Fable 拆卡，Sol 或 Opus 实施')}</button>
+        </div>
+      ) : null}
+      <ClaimSettings key={mode === 'direct' ? mode : topology}
+        {...{ plan, stage, ws, blocker, mode, topology, baseline, setBaseline }} />
+    </div>
+  );
+}
+
+function ClaimSettings({ plan, stage, ws, blocker, mode, topology, baseline, setBaseline }: {
+  plan: ProjectPlan; stage: PlanStage; ws: Workspace; blocker: string | null;
+  mode: 'direct' | 'delegate'; topology: StageTopology; baseline: string; setBaseline: (value: string) => void;
+}) {
+  const [handoff, setHandoff] = useState<HandoffChoice>();
+  const [stageScratch, setStageScratch] = useState(false);
+  const role = mode === 'direct' ? 'stage_lead' : topology === 'two-tier' ? 'top_level_splitter' : 'stage_splitter';
+  const defaults = mode === 'delegate' ? ws.defaults?.delegation?.[topology] : undefined;
+  const [lead, setLead] = useState<PickerChoice | null>(defaults?.splitter ?? ws.defaults?.sol ?? null);
+  const splitter = requestFrom(ws, role, lead);
+  const defaultReview = defaults?.card_review ?? ws.defaults?.card_review;
+  const options = candidatesFor(ws, 'review', undefined, lead?.model);
+  const preferred = options.find((c) => c.family === (splitter?.provider === 'claude' ? 'Sol' : 'Opus'));
+  const [override, setOverride] = useState<PickerChoice | null>();
+  const preferredRequest = [defaultReview, ws.defaults?.delegation?.['three-tier']?.card_review, ws.defaults?.delegation?.['two-tier']?.card_review]
+    .find((r) => r && r.model === preferred?.model);
+  const initial = mode === 'direct' ? defaultReview : preferred && {
+    model: preferred.model,
+    effort: preferredRequest?.effort ?? 'high',
+  };
+  const review = override === undefined ? initial ?? null : override;
+  const reviewer = requestFrom(ws, 'review', review);
+  const same = splitter && reviewer && splitter.model === reviewer.model;
+  const legacy = !ws.presets.roles.some((r) => r.id === 'stage_splitter');
+  return (
+    <>
+      <ModelPicker ws={ws} role={role} value={lead} onChange={(v) => {
+        if (lead?.model !== v?.model) setOverride(undefined);
+        setLead(v);
+      }} label={tx('阶段负责人')} />
+      <ModelPicker ws={ws} role="review" value={review} onChange={setOverride} label={tx('卡片复核')} exclude={lead?.model ?? null} />
+      {mode === 'direct' ? <HandoffPicker value={handoff} onChange={setHandoff} /> : null}
+      {mode === 'delegate' ? (
+        <label><input type="checkbox" checked={stageScratch} onChange={(e) => setStageScratch(e.target.checked)} /> {tx('只读核查：将产物写入阶段专属的仓外目录')}</label>
+      ) : null}
       {stage.depends_on.length ? (
         <>
           <div className="form-row">
@@ -117,16 +160,19 @@ function ClaimForm({ plan, stage, ws, blocker }: { plan: ProjectPlan; stage: Pla
           <span className="action-why">{tx('当前置候选分属不同提交时，可以填写包含所有前置交付的合并提交。')}</span>
         </>
       ) : null}
-      <ActionButton action="project.stage.start" primary label={tx('领取这个阶段')} disabled={!!blocker || !sol || !reviewer || !!same}
+      <ActionButton action="project.stage.start" primary label={tx('领取这个阶段')} disabled={!!blocker || !splitter || !reviewer || !!same}
         reason={blocker ?? (same ? tx('卡片复核不能和阶段负责人是同一个模型。') : tx('先选好阶段负责人和卡片复核。'))}
-        args={() => sol && review && reviewer ? {
-          plan_id: plan.plan_id, stage_id: stage.stage_id, mode, sol: { model: sol.model, effort: sol.effort },
-          card_review: { provider: reviewer.provider, model: reviewer.model, effort: review.effort },
+        args={() => splitter && reviewer ? {
+          plan_id: plan.plan_id, stage_id: stage.stage_id, mode,
+          ...(mode === 'direct' || legacy ? { sol: { model: splitter.model, effort: splitter.effort } } : { topology, splitter }),
+          card_review: reviewer,
+          ...(mode === 'delegate' && stageScratch ? { stage_scratch: true } : {}),
+          ...(mode === 'direct' ? handoffArgs(handoff) : {}),
           ...(baseline.trim() ? { baseline: baseline.trim() } : {}),
         } : null}
         onDone={(job) => { const id = job.resources?.find((r) => r.kind === 'stage')?.id; if (id) navigate(to('stages', id)); }} />
       {mode === 'direct' ? <p className="stamp">{tx('直接模式的一次作业包含拟卡、复核和实施，可能要好几分钟。')}</p> : null}
-    </div>
+    </>
   );
 }
 
@@ -183,6 +229,7 @@ export function PlanPage({ id, stage = null }: { id: string; stage?: string | nu
                 [tx('项目'), <Link href={to('projects', p.goal.project_id)}>{tx('打开项目')}</Link>],
               ]} />
             </Section>
+            {!archive && <Link className="btn" href={to('goals', p.goal.goal_id)}>{tx('打开整题工作区')}</Link>}
             {p.status === 'failed' ? <EmptyState compact title={tx('这一版计划没有生成')} body={tx('可以回到项目再生成一次；失败的记录保留在这里。')} action={<Link className="btn" href={to('projects', p.goal.project_id)}>{tx('回到项目')}</Link>} /> : null}
             {read.data?.artifacts.length ? (
               <Section title={tx('规划日志')}>
@@ -215,7 +262,7 @@ export function PlanPage({ id, stage = null }: { id: string; stage?: string | nu
                             {s.depends_on.length ? <span className="stamp">{tx('依赖')} {joinList(s.depends_on)}</span> : null}</div>
                           {s.goal ? <p className="muted">{s.goal}</p> : null}
                           {claimed ? (
-                            <p className="row"><Badge tone="ok">{tx('已领取 · {0}', claimed.mode === 'direct' ? tx('直接') : tx('分派'))}</Badge>
+                            <p className="row"><Badge tone="ok">{tx('已领取 · {0}', stageModeLabel(claimed))}</Badge>
                               <Link className="btn small" href={to('stages', claimed.stage_run_id)}>{tx('打开阶段')}</Link>
                               {claimed.dispatch_error ? <span className="action-why problem">{claimed.dispatch_error}</span> : null}</p>
                           ) : !archive && p.status === 'succeeded' && ws.data ? (

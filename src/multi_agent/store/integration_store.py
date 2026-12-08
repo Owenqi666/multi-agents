@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from collections.abc import Iterator
 from typing import Any, cast
 
 from multi_agent.core import Disposition, transitions
@@ -28,7 +29,11 @@ from multi_agent.core.integration_verification import (
     IntegrationTestRequest,
 )
 from multi_agent.core.planning import DependencyReceipt
-from multi_agent.core.task_execution import task_execution_hash, task_execution_json
+from multi_agent.core.task_execution import (
+    task_execution_hash,
+    task_execution_json,
+    task_execution_value,
+)
 from multi_agent.core.task_test_execution import TaskTestPolicy
 from multi_agent.core.tasks import FrozenProjectRules
 from multi_agent.core.workspaces import WorkspaceDelivery
@@ -234,6 +239,78 @@ class IntegrationStore(TaskReviewStore):
             int(self._connection.execute("PRAGMA user_version").fetchone()[0])
             >= _VERIFICATION_SCHEMA
         )
+
+    def acceptance_plan(self, integration_id: str) -> dict[str, Any] | None:
+        if self._connection.execute("PRAGMA user_version").fetchone()[0] < 24:
+            return None
+        row = self._connection.execute(
+            """SELECT plan,registered_ns FROM integration_acceptance_plans WHERE integration_id=?
+               ORDER BY revision DESC LIMIT 1""",
+            (integration_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        plan = json.loads(row["plan"])
+        return {
+            "plan": plan,
+            "registered_ns": row["registered_ns"],
+            "probes": {
+                p: row["registered_ns"]
+                for p in (
+                    *[s["probe_sha256"] for s in plan["scenarios"]],
+                    *plan.get("required_probes", []),
+                )
+            },
+        }
+
+    def acceptance_required(self, integration_id: str) -> bool:
+        if self._connection.execute("PRAGMA user_version").fetchone()[0] < 24:
+            return False
+        return any(
+            self.acceptance_plan(i) is not None
+            for i in self.integration_ancestry(integration_id)
+        )
+
+    def inherited_acceptance_probes(self, integration_id: str) -> list[str]:
+        """A replacement candidate must execute its ancestry's explicit regression gates."""
+        return list(
+            dict.fromkeys(
+                probe
+                for ancestor in self.integration_ancestry(integration_id)[1:]
+                if (registration := self.acceptance_plan(ancestor)) is not None
+                for probe in registration["plan"].get("required_probes", [])
+            )
+        )
+
+    def register_acceptance_plan(
+        self, integration_id: str, plan: dict[str, Any], previous: dict[str, Any] | None
+    ) -> None:
+        import time
+
+        with self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            self._require_unaccepted(integration_id)
+            current = self.acceptance_plan(integration_id)
+            if current and current["plan"] == plan:
+                return
+            if current != previous:
+                raise ValueError("acceptance registration changed concurrently")
+            if not set(self.inherited_acceptance_probes(integration_id)) <= set(
+                plan.get("required_probes", [])
+            ):
+                raise ValueError(
+                    "cannot drop a required behavioral probe from the integration lineage"
+                )
+            self._connection.execute(
+                """INSERT INTO integration_acceptance_plans
+                   SELECT ?,COALESCE(MAX(revision),0)+1,?,? FROM integration_acceptance_plans WHERE integration_id=?""",
+                (
+                    integration_id,
+                    task_execution_json(plan),
+                    time.time_ns(),
+                    integration_id,
+                ),
+            )
 
     def integration_parent(self, integration_id: str) -> str | None:
         row = self._connection.execute(
@@ -454,6 +531,51 @@ class IntegrationStore(TaskReviewStore):
                 receipt.snapshot_id,
             ):
                 raise ValueError("acceptance requires the current integration review")
+            if self.acceptance_required(integration_id):
+                active = self.acceptance_plan(integration_id)
+                raw = thaw_json(self.load_snapshot(receipt.snapshot_id))
+                gate = raw.get("acceptance_evidence") if isinstance(raw, dict) else None
+                if (
+                    not active
+                    or not isinstance(gate, dict)
+                    or gate.get("plan") != active["plan"]
+                    or gate.get("passed") is not True
+                    or (
+                        isinstance(raw, dict)
+                        and "behavior_evidence" in raw
+                        and (
+                            not isinstance(raw["behavior_evidence"], dict)
+                            or raw["behavior_evidence"].get("passed") is not True
+                        )
+                    )
+                ):
+                    raise ValueError(
+                        "acceptance requires the current registered and verified behavioral criteria"
+                    )
+                from multi_agent.adapters.report_validation import validate_report
+                from multi_agent.core.acceptance_assessment import adjudicate
+                from multi_agent.core.state import AttemptStatus
+
+                state = self._read_round(receipt.review_round_id)
+                reviewed = adjudicate(
+                    gate,
+                    {
+                        s.config.key: validate_report(
+                            s.attempts[-1].result, acceptance=True
+                        )
+                        for s in state.seats
+                        if s.attempts
+                        and s.attempts[-1].status == AttemptStatus.SUCCEEDED
+                    },
+                    (s.config.key for s in state.seats),
+                    behavior_evidence=cast(dict[str, Any], raw).get(
+                        "behavior_evidence"
+                    ),
+                )
+                if not reviewed["passed"]:
+                    raise ValueError(
+                        "acceptance requires independent coverage of each original criterion"
+                    )
             if (
                 self._integration_review_checkpoint(receipt.review_round_id)
                 != receipt.review_checkpoint_hash
@@ -496,12 +618,17 @@ class IntegrationStore(TaskReviewStore):
         return cast(
             sqlite3.Row | None,
             self._connection.execute(
-                "SELECT * FROM integration_reworks WHERE lineage_id = ?", (root,)
+                "SELECT * FROM integration_reworks WHERE lineage_id = ? ORDER BY rowid DESC LIMIT 1",
+                (root,),
             ).fetchone(),
         )
 
     def require_current_integration_revision(self, integration_id: str) -> None:
-        row = self._lineage_rework(integration_id)
+        root = self.integration_ancestry(integration_id)[-1]
+        row = self._connection.execute(
+            "SELECT child_id FROM integration_reworks WHERE lineage_id=? AND child_id IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+            (root,),
+        ).fetchone()
         if (
             row is not None
             and row["child_id"] is not None
@@ -512,7 +639,9 @@ class IntegrationStore(TaskReviewStore):
             )
 
     def integration_rework(self, integration_id: str) -> dict[str, Any] | None:
-        row = self._lineage_rework(integration_id)
+        row = self._connection.execute(
+            "SELECT * FROM integration_reworks WHERE source_id = ?", (integration_id,)
+        ).fetchone() or self._lineage_rework(integration_id)
         if row is None:
             return None
         result = row["result_payload"]
@@ -539,18 +668,50 @@ class IntegrationStore(TaskReviewStore):
         | None
     ):
         self.require_current_integration_revision(integration_id)
-        activity = self.integration_rework(integration_id)
-        if activity is None or activity["child_id"] is None:
+        root = self.integration_ancestry(integration_id)[-1]
+        activity = self._connection.execute(
+            "SELECT * FROM integration_reworks WHERE lineage_id=? AND child_id IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+            (root,),
+        ).fetchone()
+        if activity is None:
             return None
-        data = activity["result"]["delta"]
+        data = json.loads(activity["result_payload"])["delta"]
         return (
             self.load_integration(activity["source_id"]),
             self.load_integration(activity["child_id"]),
-            _decode_member(activity["request"]["member"]),
+            _decode_member(json.loads(activity["request_payload"])["member"]),
             IntegrationRepairDelta(
                 data["base"], data["commit"], data["tree"], tuple(data["paths"])
             ),
         )
+
+    def prior_repair_steps(
+        self, integration_id: str
+    ) -> Iterator[
+        tuple[
+            IntegrationRecord,
+            IntegrationRecord,
+            IntegrationMember,
+            IntegrationRepairDelta,
+        ]
+    ]:
+        """Return chronologically earlier approved deltas when rebuilding all original members."""
+        root = self.integration_ancestry(integration_id)[-1]
+        rows = self._connection.execute(
+            "SELECT source_id, child_id, request_payload, result_payload FROM integration_reworks "
+            "WHERE lineage_id = ? AND child_id IS NOT NULL ORDER BY rowid",
+            (root,),
+        ).fetchall()
+        for row in rows[:-1]:
+            data = json.loads(row["result_payload"])["delta"]
+            yield (
+                self.load_integration(row["source_id"]),
+                self.load_integration(row["child_id"]),
+                _decode_member(json.loads(row["request_payload"])["member"]),
+                IntegrationRepairDelta(
+                    data["base"], data["commit"], data["tree"], tuple(data["paths"])
+                ),
+            )
 
     def candidate_confirmed_reviews(self, record: IntegrationRecord) -> tuple[str, ...]:
         if not isinstance(record.result, IntegrationCandidate):
@@ -600,15 +761,34 @@ class IntegrationStore(TaskReviewStore):
         self._check_current_member(request.member)
 
     def reserve_integration_rework(
-        self, record: IntegrationRecord, request: IntegrationReworkRequest
+        self,
+        record: IntegrationRecord,
+        request: IntegrationReworkRequest,
+        *,
+        continue_current: bool = False,
     ) -> None:
         with self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             self._check_rework_source(record, request)
             prior = self._lineage_rework(record.integration_id)
-            transitions.reserve_integration_rework(
-                prior["rework_id"] if prior is not None else None
-            )
+            if continue_current:
+                if prior is None or prior["child_id"] != record.integration_id:
+                    raise ValueError(
+                        "continued repair requires the current rejected child, once per source"
+                    )
+                previous = json.loads(prior["request_payload"])
+                if previous["member"] != task_execution_value(
+                    request.member
+                ) or previous["requested_actor"] != task_execution_value(
+                    request.requested_actor
+                ):
+                    raise ValueError(
+                        "continued repair must preserve the original frozen member and actor"
+                    )
+            else:
+                transitions.reserve_integration_rework(
+                    prior["rework_id"] if prior is not None else None
+                )
             self._connection.execute(
                 """INSERT INTO integration_reworks (
                     rework_id, lineage_id, source_id, review_round_id, request_payload
@@ -631,7 +811,10 @@ class IntegrationStore(TaskReviewStore):
     ) -> Disposition:
         with self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
-            row = self._lineage_rework(record.integration_id)
+            row = self._connection.execute(
+                "SELECT * FROM integration_reworks WHERE rework_id = ? AND source_id = ?",
+                (request.rework_id, record.integration_id),
+            ).fetchone()
             if (
                 row is None
                 or row["rework_id"] != request.rework_id

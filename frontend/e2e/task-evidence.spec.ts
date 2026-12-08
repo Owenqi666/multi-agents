@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import type { RoleRequest } from '../src/api/types';
+import type { ImplementationAttempt, RoleRequest } from '../src/api/types';
 import { checkSessionLog, sessionArtifacts, sessionResource } from './session-logs';
 import { act, jobRequest, NetworkLog, OfflineEnv, pick, readback, refreshEnvironments } from './support';
 
@@ -9,6 +9,7 @@ const SONNET = { provider: 'claude-code', model: 'claude-sonnet-5-5', effort: 'h
 
 interface Attempt {
   request: {
+    template_selection?: ImplementationAttempt['request']['template_selection'];
     worktree: string;
     decision: {
       requested: RoleRequest | null;
@@ -77,10 +78,11 @@ test('独立单卡冻结用户排序的备选链，重试改派后可读回每�
     await expect(page.getByLabel('备选 2：模型', { exact: true })).toHaveValue(TERRA.model);
     await expect(page.getByLabel('备选 3：模型', { exact: true })).toHaveCount(0);
 
+    await page.getByRole('combobox', { name: '实施交接模板', exact: true }).selectOption('v2');
     const firstRequest = jobRequest(page, 'task.run');
     await act(page, '开始实施');
     expect((await firstRequest).postDataJSON().args).toEqual({
-      planning_run_id: plans.codex,
+      planning_run_id: plans.codex, implementation_template: 'v2',
       implementation: SOL,
       fallbacks: [SONNET, TERRA],
     });
@@ -89,6 +91,8 @@ test('独立单卡冻结用户排序的备选链，重试改派后可读回每�
     const failed = await taskReadback(page, codexTask);
     expect(failed.phase).toBe('failed');
     expect(failed.attempts).toHaveLength(1);
+    expect(failed.attempts[0]!.request).toMatchObject({ prompt_template_version: 'implementation-handoff-v2', template_selection: { request: 'v2', reason: 'explicit' } });
+    await expect(attemptView(page, 1)).toContainText('implementation-handoff-v2');
     expect(preparation(failed.attempts[0]!)).toMatchObject({ requested: SOL, fallbacks: [SONNET, TERRA] });
     expect(failed.attempts[0]!.runtime.failure_category).toBe('model_unavailable');
     expect(failed.attempts[0]!.usage_evidence).toBeNull();
@@ -109,6 +113,7 @@ test('独立单卡冻结用户排序的备选链，重试改派后可读回每�
     const second = completed.attempts[1]!;
     expect(first).toEqual(failed.attempts[0]);
     expect(second.request.worktree).not.toBe(first.request.worktree);
+    expect(second.request).toMatchObject({ prompt_template_version: 'implementation-handoff-v2', template_selection: { reason: 'frozen_retry' } });
     expect(preparation(second)).toEqual(preparation(first));
     expect(second.request.decision).toMatchObject({
       requested: SOL,
@@ -153,12 +158,18 @@ test('独立单卡冻结用户排序的备选链，重试改派后可读回每�
     const defaultArgs = (await defaultRequest).postDataJSON().args;
     expect(defaultArgs.planning_run_id).toBe(plans.claude);
     expect(defaultArgs.implementation).toBeUndefined();
+    expect(defaultArgs.implementation_template).toBeUndefined();
     expect(defaultArgs.fallbacks ?? []).toEqual([]);
     await expect(page).toHaveURL(/\/tasks\//);
     const claudeTask = await taskReadback(page, page.url());
     expect(claudeTask).toMatchObject({ phase: 'awaiting_delivery', verification: 'verified' });
     expect(claudeTask.candidate).toMatch(/^[a-f0-9]{40}$/);
     const claude = claudeTask.attempts[0]!;
+    expect(claude.request).toMatchObject({
+      prompt_template_version: 'implementation-handoff-v2',
+      template_selection: { request: 'auto', reason: 'auto_opus_sonnet', source_kind: 'ordinary', planner_model: 'claude-opus-5-5' },
+    });
+    await expect(attemptView(page, 1)).toContainText('普通卡 Opus → Sonnet 已在两张卡上复现');
     expect(claude.request.decision).toMatchObject({
       requested: null,
       choice: { ...SONNET, effort: 'low' },
@@ -174,6 +185,40 @@ test('独立单卡冻结用户排序的备选链，重试改派后可读回每�
     const claudeSessions = await sessionResource<TaskReadback>(page, env.url, 'task', page.url().split('/').at(-1)!);
     const sonnetLog = await checkSessionLog(page, env.url, sessionArtifacts(claudeSessions, { implementation_attempt: 1 }), 'actual-claude');
 
+    await openPlan(page, env.url, plans.top);
+    await expect(page.getByText('顶层草拟者无法使用冻结规则的默认执行者。请选择规则允许的 Sol 或 Opus。')).toBeVisible();
+    const jobIds = async () => {
+      const r = await page.request.get(`${env.url}/api/jobs`);
+      expect(r.ok()).toBeTruthy();
+      return ((await r.json()).items as { job_id: string }[]).map((job) => job.job_id).sort();
+    };
+    const before = await jobIds();
+    const rejected = [];
+    for (const args of [
+      { planning_run_id: plans.top },
+      { planning_run_id: plans.top, implementation_template: 'v1', implementation: SONNET },
+      { planning_run_id: plans.top, implementation_template: 'v2', implementation: { ...SONNET, model: 'claude-opus-5-5' }, fallbacks: [TERRA] },
+    ]) {
+      const refused = await page.request.post(`${env.url}/api/jobs`, { headers: { Origin: env.url }, data: { action: 'task.run', args } });
+      expect(refused.status()).toBe(409);
+      rejected.push({ args, status: refused.status(), response: await refused.json() });
+    }
+    expect(await jobIds()).toEqual(before);
+    await expect(page.getByLabel('实施模型：模型').locator('option')).toHaveText([/Opus/]);
+    await page.getByRole('button', { name: '添加备选' }).click();
+    await expect(page.getByLabel('备选 1：模型').locator('option')).toHaveText([/Opus/]);
+    await page.getByRole('button', { name: '删除备选 1' }).click();
+    await page.getByRole('combobox', { name: '实施交接模板', exact: true }).selectOption('v1');
+    const middleRequest = jobRequest(page, 'task.run');
+    await act(page, '开始实施');
+    const middleArgs = (await middleRequest).postDataJSON().args;
+    expect(middleArgs).toMatchObject({ planning_run_id: plans.top, implementation_template: 'v1', implementation: { model: 'claude-opus-5-5' } });
+    await expect(page).toHaveURL(/\/tasks\//);
+    const middle = await taskReadback(page, page.url());
+    expect(middle.verification).toBe('verified');
+    expect(middle.attempts[0]!.request).toMatchObject({ prompt_template_version: 'implementation-managed-v1',
+      decision: { choice: { model: 'claude-opus-5-5' } }, template_selection: { source_kind: 'ordinary', planner_model: 'claude-fable-5-2' } });
+
     await net.ready();
     expect(net.lockViolations()).toEqual([]);
     if (process.env.WORKBENCH_E2E_EVIDENCE) await net.record('task-evidence', {
@@ -183,6 +228,8 @@ test('独立单卡冻结用户排序的备选链，重试改派后可读回每�
       fallback_selection: second.request.decision,
       session_logs: { failed_sol_log: null, terra: terraLog, sonnet: sonnetLog },
       codex: { candidate: completed.candidate, worktree: second.request.worktree, usage: second.usage_evidence, reroutes: second.runtime_reroutes },
+      handoffs: { explicit: first.request.template_selection, frozen: second.request.template_selection, automatic: claude.request.template_selection },
+      top_tier: { rejected, queued_jobs_unchanged: true, request: middleArgs, frozen: middle.attempts[0]!.request, verification: middle.verification },
       claude: { candidate: claudeTask.candidate, worktree: claude.request.worktree, usage: claude.usage_evidence },
     });
   } catch (error) {

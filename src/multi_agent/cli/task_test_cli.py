@@ -2,9 +2,7 @@
 
 import argparse
 import asyncio
-import fcntl
 import json
-import os
 import sqlite3
 import stat
 import sys
@@ -21,12 +19,11 @@ from multi_agent.core.transitions import task_test_phase, task_test_retry_ready
 from multi_agent.store.task_test_store import TaskTestStore
 
 from .errors import report_refusal
-from .task_context import _check_lease
 from .task_test_context import capture_task_test_policy
 from .task_test_evidence import inspect_task_test_command
 from .task_test_inputs import prepare_task_test_input
 from .task_test_runner import execute_task_tests
-from .workspaces import ExecutorLease
+from .workspaces import ExecutorLease, existing_executor_lease
 
 
 def add_parser(commands: Any) -> None:
@@ -73,20 +70,8 @@ def _existing_lease(
         raise ValueError("test source has no managed implementation")
     repository = Path(prepared.workspace.repository)
     source = Path(prepared.workspace.source)
-    fd = os.open(
-        repository / "multi-agent-executor.lock",
-        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-    )
-    lease = ExecutorLease(source, repository, fd)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError("test executor lock is not a regular file")
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _check_lease(lease)
+    with existing_executor_lease(repository, source=source) as lease:
         yield lease
-    finally:
-        lease.active = False
-        os.close(fd)
 
 
 def view_task_test(

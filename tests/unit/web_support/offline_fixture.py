@@ -32,19 +32,22 @@ EVIDENCE_PLANS = {
     "codex": ("T-0810", AMOUNT, "Implement the standalone amount.\n"),
     "claude": ("T-0811", STATUS, "Implement the standalone status.\n"),
 }
-CODEX_MODELS = (
-    "gpt-6.2-astra",
-    "gpt-6.2-sol",
-    "gpt-6.1-terra",
-    "gpt-6.2-luna",
-    "gpt-6.1-sol",
-)
-CLAUDE_MODELS = (
-    "claude-fable-5-2",
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
-    "claude-haiku-5-5",
-)
+_CODEX_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
+_CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+# Luna and Haiku remain narrow synthetic entries for the family filter.
+CODEX_MODEL_EFFORTS = {
+    "gpt-6.2-astra": _CODEX_EFFORTS,
+    "gpt-6.2-sol": _CODEX_EFFORTS,
+    "gpt-6.1-terra": _CODEX_EFFORTS,
+    "gpt-6.2-luna": ("low", "high"),
+    "gpt-6.1-sol": _CODEX_EFFORTS,
+}
+CLAUDE_MODEL_EFFORTS = {
+    "claude-fable-5-2": _CLAUDE_EFFORTS,
+    "claude-opus-5-5": _CLAUDE_EFFORTS,
+    "claude-sonnet-5-5": _CLAUDE_EFFORTS,
+    "claude-haiku-5-5": ("low", "high"),
+}
 
 
 def project_document():
@@ -88,6 +91,11 @@ def _rules(scenario):
                 "provider": "claude-code",
                 "default_model": "claude-sonnet-5-5",
                 "default_effort": "low",
+                **(
+                    {"allowed_models": ["claude-sonnet-5-5", "claude-opus-5-5"]}
+                    if scenario == TASK_EVIDENCE
+                    else {}
+                ),
             },
             {
                 "paths": [AMOUNT],

@@ -78,6 +78,7 @@ def _record_args(args: dict[str, Any] | None) -> dict[str, Any] | None:
     for field in (
         "original_goal",
         "confirmed_goal",
+        "feedback",
         "requirements",
         "diff",
         "question",

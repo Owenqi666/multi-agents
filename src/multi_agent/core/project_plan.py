@@ -1,6 +1,6 @@
 """Versioned project inputs and a single representation of the plan document."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import NotRequired, TypedDict
 
 
@@ -80,9 +80,11 @@ class StageDependency(TypedDict):
     plan_id: NotRequired[str]
     task_run_id: NotRequired[str]
     implementation_attempt: NotRequired[int]
-    candidate: str
-    test_attempt: int
-    review_round_id: str
+    scratch: NotRequired[str]
+    scratch_baseline: NotRequired[str]
+    candidate: NotRequired[str]
+    test_attempt: NotRequired[int]
+    review_round_id: NotRequired[str]
     integration: NotRequired[StageIntegrationProof]
 
 
@@ -97,3 +99,14 @@ class StageRun:
     dependencies: tuple[StageDependency, ...]
     created_at: str
     dispatch_error: str | None = None
+    implementation_template: str | None = None
+    scratch_identity: tuple[int, int] | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        result = asdict(self)
+        del result["scratch_identity"]
+        if self.scratch_identity is not None:
+            result["scratch_workspace_id"] = self.stage_run_id
+        if self.implementation_template is None:
+            del result["implementation_template"]
+        return result

@@ -47,6 +47,44 @@ async function showPlan(record: PlanningView) {
 }
 
 describe('已复核独立单卡的实施配置', () => {
+  it('uses the frozen top-tier restrictions for the default, explicit model and fallbacks', async () => {
+    const post = await showPlan({
+      ...plan,
+      implementation_limits: { allowed_models: [sol.model], default_requires_override: true },
+    });
+    expect(screen.queryByLabelText('指定实施模型')).toBeNull();
+    const primary = screen.getByLabelText('实施模型：模型') as HTMLSelectElement;
+    await waitFor(() => expect(primary.value).toBe(sol.model));
+    expect([...primary.options].map((option) => option.value)).toEqual([sol.model]);
+    fireEvent.click(screen.getByRole('button', { name: '添加备选' }));
+    const backup = screen.getByLabelText('备选 1：模型') as HTMLSelectElement;
+    expect([...backup.options].map((option) => option.value)).toEqual([sol.model]);
+    fireEvent.click(screen.getByRole('button', { name: '删除备选 1' }));
+    fireEvent.change(screen.getByRole('combobox', { name: '实施交接模板' }), { target: { value: 'v2' } });
+    fireEvent.click(screen.getByRole('button', { name: '开始实施' }));
+    await waitFor(() => expect(post).toHaveBeenCalledWith({ action: 'task.run', args: {
+      planning_run_id: 'plan-1', implementation: sol, implementation_template: 'v2',
+    } }));
+    await jobs.waitFor(done.job_id);
+  });
+
+  it('disables first execution when the frozen rules offer no legal middle-tier model', async () => {
+    await showPlan({ ...plan, implementation_limits: { allowed_models: [], default_requires_override: true } });
+    expect(screen.getByText(/冻结规则未允许这张卡使用中层执行者/)).toBeTruthy();
+    expect((screen.getByRole('button', { name: '开始实施' }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: '添加备选' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('keeps a legal frozen default available to a top-tier planner', async () => {
+    const post = await showPlan({
+      ...plan, implementation_limits: { allowed_models: [sol.model], default_requires_override: false },
+    });
+    expect(screen.getByLabelText('指定实施模型')).toBeTruthy();
+    expect(screen.queryByLabelText('实施模型：模型')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '开始实施' }));
+    await waitFor(() => expect(post).toHaveBeenCalledWith({ action: 'task.run', args: { planning_run_id: 'plan-1' } }));
+    await jobs.waitFor(done.job_id);
+  });
   it('sends the current order and effort after moving and removing backups', async () => {
     const post = await showPlan(plan);
     fireEvent.click(screen.getByLabelText('指定实施模型'));
@@ -68,6 +106,15 @@ describe('已复核独立单卡的实施配置', () => {
     await waitFor(() => expect(post).toHaveBeenCalledWith({
       action: 'task.run', args: { planning_run_id: 'plan-1', implementation: sol, fallbacks: [sonnet, terra] },
     }));
+    await jobs.waitFor(done.job_id);
+  });
+
+  it.each(['auto', 'v1', 'v2'])('submits an explicit %s handoff independently of the model settings', async (choice) => {
+    const post = await showPlan(plan);
+    const picker = screen.getByLabelText('实施交接模板');
+    fireEvent.change(picker, { target: { value: choice } });
+    fireEvent.click(screen.getByRole('button', { name: '开始实施' }));
+    await waitFor(() => expect(post).toHaveBeenCalledWith({ action: 'task.run', args: { planning_run_id: 'plan-1', implementation_template: choice } }));
     await jobs.waitFor(done.job_id);
   });
 
@@ -94,6 +141,8 @@ it('separates attempted dispatch, reported usage and runtime reroutes for each i
     {
       request: {
         kind: 'task_attempt_started', worktree: '/repo-data/new/workspace', started_at: null,
+        prompt_template_version: 'implementation-handoff-v2',
+        template_selection: { source_kind: 'ordinary', planner_provider: 'claude', planner_model: 'claude-opus-5-5', reported_planner_model: null, request: 'v2', reason: 'frozen_retry' },
         decision: {
           choice: terra, requested: sol, reason: 'enabled_ordered_fallback',
           selection_history: [{ choice: sol, outcome: 'known_unavailable' }, { choice: terra, outcome: 'selected_request' }],
@@ -105,7 +154,11 @@ it('separates attempted dispatch, reported usage and runtime reroutes for each i
       runtime_reroutes: [{ source: 'model/rerouted', from_model: 'original', to_model: 'rerouted', reason: 'highRiskCyberActivity' }],
     },
     {
-      request: { kind: 'task_rework_started', decision: { choice: sonnet, requested: null }, started_at: null },
+      request: {
+        kind: 'task_rework_started', decision: { choice: sonnet, requested: null }, started_at: null,
+        prompt_template_version: 'rework-managed-v1',
+        template_selection: { source_kind: 'ordinary', planner_provider: 'claude', planner_model: 'claude-opus-5-5', reported_planner_model: 'reported-opus', request: null, reason: 'formal_rework' },
+      },
       runtime: {
         number: 3, status: 'succeeded', reported_model: 'claude-reported', reported_effort: null,
         result: { outcome: 'scope_blocked', required_paths: ['.multi-agent/rules.yaml'], summary: 'The runner has no working python3.', task_hash: 'h' },
@@ -139,6 +192,12 @@ it('separates attempted dispatch, reported usage and runtime reroutes for each i
   expect(current.getByText('rerouted').closest('dd')?.previousElementSibling?.textContent).toBe('运行时改派');
 
   const rework = within(screen.getByRole('heading', { name: '返工' }).closest('li')!);
+  expect(old.queryByText('交接依据')).toBeNull();
+  expect(current.getByText('implementation-handoff-v2')).toBeTruthy();
+  expect(current.getByText('规划实报').textContent).toContain('未确认');
+  expect(rework.getByText('正式返工模板')).toBeTruthy();
+  expect(rework.getByText('交接依据').nextElementSibling?.textContent).toContain('claude / claude-opus-5-5');
+  expect(rework.getByText('reported-opus')).toBeTruthy();
   expect(rework.getByText('claude-reported')).toBeTruthy();
   expect(rework.getByText('Claude 客户端估算（USD）').nextElementSibling?.textContent).toBe('0');
   expect(rework.getByText('constructor').nextElementSibling?.textContent).toBe('2');

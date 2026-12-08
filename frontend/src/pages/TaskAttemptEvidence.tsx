@@ -2,6 +2,7 @@ import type { ImplementationAttempt, RoleRequest } from '../api/types';
 import { timeText } from '../app/labels';
 import { Badge, Unconfirmed, type BadgeTone } from '../components/Badge';
 import { Evidence, Facts } from './common';
+import { HandoffEvidence } from '../components/HandoffTemplate';
 import { tx } from '../i18n';
 
 const DECISION_REASON: Record<string, string> = {
@@ -106,7 +107,8 @@ function RuntimeReroutes({ reroutes }: { reroutes: ImplementationAttempt['runtim
 
 export function TaskAttemptEvidence({ attempt, number }: { attempt: ImplementationAttempt; number: number }) {
   const { request, runtime } = attempt;
-  const { decision } = request;
+  const { decision, template_selection: selection } = request;
+  const origin: Record<string, string> = { ordinary: '单卡规划', project_direct: '直接模式', delegated: '分派模式' };
   const fallbacks = attempt.events?.find((event) => event.kind === 'task_execution_prepared')?.dispatch_policy?.fallbacks;
   const requested = decision.requested === null ? tx('按冻结规则默认派发')
     : decision.requested ? <Choice value={decision.requested} /> : <Unconfirmed what={tx('实施请求')} />;
@@ -118,6 +120,12 @@ export function TaskAttemptEvidence({ attempt, number }: { attempt: Implementati
         {runtime?.status ? <span className="stamp">{runtime.status}</span> : null}
       </header>
       <Facts rows={[
+        ...(request.prompt_template_version ? [[tx('实施交接模板'), <HandoffEvidence request={request} />] as [string, React.ReactNode]] : []),
+        ...(selection ? [[tx('交接依据'), <span className="row">
+          <span>{tx(origin[selection.source_kind] ?? selection.source_kind)}</span>
+          <span>{tx('规划请求')} <code>{selection.planner_provider} / {selection.planner_model}</code></span>
+          <span>{tx('规划实报')} <code>{selection.reported_planner_model ?? tx('未确认')}</code></span>
+        </span>] as [string, React.ReactNode]] : []),
         [tx('实施者报告'), <Report result={runtime?.result} />],
         [tx('工作树'), request.worktree ? <code className="task-data">{request.worktree}</code> : <Unconfirmed what={tx('工作树')} />],
         [tx('请求'), requested],

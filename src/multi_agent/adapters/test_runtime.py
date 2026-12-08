@@ -102,11 +102,15 @@ def _positive(value: float, name: str) -> None:
         raise ValueError(f"{name} must be finite and positive")
 
 
-def _informational_notification(message: dict[str, Any]) -> bool:
-    # Codex 0.169.0 ServerNotification and the two v2 notification schemas.
+def _informational_notification(
+    message: dict[str, Any], *, pending_command: bool = False
+) -> bool:
+    # Codex 0.169.0 ServerNotification and the v2 notification schemas.
     # Unknown fields remain in the wire log; RPC role conflicts are not notices.
     method = message.get("method")
-    if method not in ("configWarning", "remoteControl/status/changed"):
+    if method not in ("configWarning", "remoteControl/status/changed") and not (
+        pending_command and method == "account/updated"
+    ):
         return False
     params = message.get("params")
     timestamp = message.get("emittedAtMs")
@@ -136,6 +140,15 @@ def _informational_notification(message: dict[str, Any]) -> bool:
                             for key in ("line", "column")
                         )
                     )
+    elif method == "account/updated":
+        # This account-wide notice has no RPC, thread, session or process identity.
+        valid = (
+            message.keys() <= {"jsonrpc", "method", "params", "emittedAtMs"}
+            and message.get("jsonrpc", "2.0") == "2.0"
+            and params.keys() <= {"authMode", "planType"}
+            and params.get("authMode") in _ACCOUNT_AUTH_MODES
+            and params.get("planType") in _ACCOUNT_PLAN_TYPES
+        )
     else:
         valid = all(
             isinstance(params.get(key), str)
@@ -149,6 +162,43 @@ def _informational_notification(message: dict[str, Any]) -> bool:
     if method == "remoteControl/status/changed" and params["status"] != "disabled":
         raise TestProtocolError("test remote control is not disabled")
     return True
+
+
+# AccountUpdatedNotification.json makes both enum fields optional and nullable.
+_ACCOUNT_AUTH_MODES = (
+    None,
+    "apikey",
+    "chatgpt",
+    "chatgptAuthTokens",
+    "headers",
+    "agentIdentity",
+    "personalAccessToken",
+    "bedrockApiKey",
+    "bedrockAccessKeys",
+)
+_ACCOUNT_PLAN_TYPES = (
+    None,
+    "free",
+    "go",
+    "plus",
+    "pro",
+    "prolite",
+    "promax",
+    "team",
+    "self_serve_business_prolite",
+    "self_serve_business_usage_based",
+    "business",
+    "ent26",
+    "enterprise_cbp_automation",
+    "enterprise_cbp_usage_based",
+    "enterprise",
+    "edu",
+    "edu_plus",
+    "edu_pro",
+    "sci",
+    "sci_plus",
+    "unknown",
+)
 
 
 class TaskTestRuntimeAdapter:
@@ -560,7 +610,11 @@ class TaskTestRuntimeAdapter:
     def _consume_message(self, message: Any) -> bool:
         if not isinstance(message, dict):
             raise TestProtocolError("test runtime returned non-object JSON-RPC")
-        if _informational_notification(message):
+        if _informational_notification(
+            message,
+            pending_command=self._result.request_attempted
+            and not self._result.request_settled,
+        ):
             return False
         if message.get("method") == "command/exec/outputDelta" and "id" not in message:
             if self._result.response is not None:

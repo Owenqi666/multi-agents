@@ -31,6 +31,32 @@
       "provider": "claude",
       "model": "claude-opus-5-5",
       "effort": "high"
+    },
+    "delegation": {
+      "three-tier": {
+        "splitter": {
+          "provider": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "high"
+        },
+        "card_review": {
+          "provider": "claude",
+          "model": "claude-opus-5-5",
+          "effort": "high"
+        }
+      },
+      "two-tier": {
+        "splitter": {
+          "provider": "claude",
+          "model": "claude-fable-5-2",
+          "effort": "high"
+        },
+        "card_review": {
+          "provider": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "high"
+        }
+      }
     }
   },
   "read_only": false,
@@ -107,7 +133,11 @@
             "model": "gpt-6.2-astra",
             "efforts": [
               "low",
-              "high"
+              "medium",
+              "high",
+              "xhigh",
+              "max",
+              "ultra"
             ],
             "source": "runtime_catalog",
             "effort_source": "runtime_catalog"
@@ -142,7 +172,11 @@
             "model": "gpt-6.2-astra",
             "efforts": [
               "low",
-              "high"
+              "medium",
+              "high",
+              "xhigh",
+              "max",
+              "ultra"
             ],
             "source": "runtime_catalog",
             "effort_source": "runtime_catalog"
@@ -176,10 +210,170 @@
             "model": "gpt-6.2-sol",
             "efforts": [
               "low",
-              "high"
+              "medium",
+              "high",
+              "xhigh",
+              "max",
+              "ultra"
             ],
             "source": "runtime_catalog",
             "effort_source": "runtime_catalog"
+          }
+        ]
+      },
+      {
+        "id": "stage_splitter",
+        "label": "中层拆卡",
+        "families": [
+          "Sol",
+          "Opus"
+        ],
+        "candidates": [
+          {
+            "family": "Sol",
+            "provider": "codex",
+            "model": "gpt-6.2-sol",
+            "efforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max",
+              "ultra"
+            ],
+            "source": "runtime_catalog",
+            "effort_source": "runtime_catalog"
+          },
+          {
+            "family": "Opus",
+            "provider": "claude",
+            "model": "claude-opus-5-5",
+            "efforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "source": "workbench_preset",
+            "effort_source": "workbench_preset"
+          }
+        ]
+      },
+      {
+        "id": "top_level_splitter",
+        "label": "顶层拆卡",
+        "families": [
+          "Astra",
+          "Fable"
+        ],
+        "candidates": [
+          {
+            "family": "Astra",
+            "provider": "codex",
+            "model": "gpt-6.2-astra",
+            "efforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max",
+              "ultra"
+            ],
+            "source": "runtime_catalog",
+            "effort_source": "runtime_catalog"
+          },
+          {
+            "family": "Fable",
+            "provider": "claude",
+            "model": "claude-fable-5-2",
+            "efforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "source": "workbench_preset",
+            "effort_source": "workbench_preset"
+          }
+        ]
+      },
+      {
+        "id": "leaf_executor",
+        "label": "末层子卡实施",
+        "families": [
+          "Terra",
+          "Sonnet"
+        ],
+        "candidates": [
+          {
+            "family": "Terra",
+            "provider": "codex",
+            "model": "gpt-6.1-terra",
+            "efforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max",
+              "ultra"
+            ],
+            "source": "runtime_catalog",
+            "effort_source": "runtime_catalog"
+          },
+          {
+            "family": "Sonnet",
+            "provider": "claude",
+            "model": "claude-sonnet-5-5",
+            "efforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "source": "workbench_preset",
+            "effort_source": "workbench_preset"
+          }
+        ]
+      },
+      {
+        "id": "middle_executor",
+        "label": "中层子卡实施",
+        "families": [
+          "Sol",
+          "Opus"
+        ],
+        "candidates": [
+          {
+            "family": "Sol",
+            "provider": "codex",
+            "model": "gpt-6.2-sol",
+            "efforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max",
+              "ultra"
+            ],
+            "source": "runtime_catalog",
+            "effort_source": "runtime_catalog"
+          },
+          {
+            "family": "Opus",
+            "provider": "claude",
+            "model": "claude-opus-5-5",
+            "efforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "source": "workbench_preset",
+            "effort_source": "workbench_preset"
           }
         ]
       },
@@ -188,6 +382,7 @@
         "label": "实施",
         "families": [
           "Sol",
+          "Opus",
           "Terra",
           "Sonnet"
         ],
@@ -198,10 +393,28 @@
             "model": "gpt-6.2-sol",
             "efforts": [
               "low",
-              "high"
+              "medium",
+              "high",
+              "xhigh",
+              "max",
+              "ultra"
             ],
             "source": "runtime_catalog",
             "effort_source": "runtime_catalog"
+          },
+          {
+            "family": "Opus",
+            "provider": "claude",
+            "model": "claude-opus-5-5",
+            "efforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "source": "workbench_preset",
+            "effort_source": "workbench_preset"
           },
           {
             "family": "Terra",
@@ -209,7 +422,11 @@
             "model": "gpt-6.1-terra",
             "efforts": [
               "low",
-              "high"
+              "medium",
+              "high",
+              "xhigh",
+              "max",
+              "ultra"
             ],
             "source": "runtime_catalog",
             "effort_source": "runtime_catalog"
@@ -235,6 +452,7 @@
         "label": "实施备选",
         "families": [
           "Sol",
+          "Opus",
           "Terra",
           "Sonnet"
         ],
@@ -245,10 +463,28 @@
             "model": "gpt-6.2-sol",
             "efforts": [
               "low",
-              "high"
+              "medium",
+              "high",
+              "xhigh",
+              "max",
+              "ultra"
             ],
             "source": "runtime_catalog",
             "effort_source": "runtime_catalog"
+          },
+          {
+            "family": "Opus",
+            "provider": "claude",
+            "model": "claude-opus-5-5",
+            "efforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "source": "workbench_preset",
+            "effort_source": "workbench_preset"
           },
           {
             "family": "Terra",
@@ -256,7 +492,11 @@
             "model": "gpt-6.1-terra",
             "efforts": [
               "low",
-              "high"
+              "medium",
+              "high",
+              "xhigh",
+              "max",
+              "ultra"
             ],
             "source": "runtime_catalog",
             "effort_source": "runtime_catalog"
@@ -295,7 +535,11 @@
             "model": "gpt-6.2-astra",
             "efforts": [
               "low",
-              "high"
+              "medium",
+              "high",
+              "xhigh",
+              "max",
+              "ultra"
             ],
             "source": "runtime_catalog",
             "effort_source": "runtime_catalog"
@@ -306,7 +550,11 @@
             "model": "gpt-6.2-sol",
             "efforts": [
               "low",
-              "high"
+              "medium",
+              "high",
+              "xhigh",
+              "max",
+              "ultra"
             ],
             "source": "runtime_catalog",
             "effort_source": "runtime_catalog"
@@ -317,7 +565,11 @@
             "model": "gpt-6.1-terra",
             "efforts": [
               "low",
-              "high"
+              "medium",
+              "high",
+              "xhigh",
+              "max",
+              "ultra"
             ],
             "source": "runtime_catalog",
             "effort_source": "runtime_catalog"
@@ -432,7 +684,9 @@
       "task_types": [],
       "applies_to": [
         "implementation",
-        "fallback"
+        "fallback",
+        "leaf_executor",
+        "middle_executor"
       ],
       "error": null
     }
@@ -458,15 +712,27 @@
       "model_efforts": {
         "gpt-6.2-astra": [
           "low",
-          "high"
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
         ],
         "gpt-6.2-sol": [
           "low",
-          "high"
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
         ],
         "gpt-6.1-terra": [
           "low",
-          "high"
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
         ],
         "gpt-6.2-luna": [
           "low",
@@ -474,19 +740,32 @@
         ],
         "gpt-6.1-sol": [
           "low",
-          "high"
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
         ],
         "claude-fable-5-2": [
           "low",
-          "high"
+          "medium",
+          "high",
+          "xhigh",
+          "max"
         ],
         "claude-opus-5-5": [
           "low",
-          "high"
+          "medium",
+          "high",
+          "xhigh",
+          "max"
         ],
         "claude-sonnet-5-5": [
           "low",
-          "high"
+          "medium",
+          "high",
+          "xhigh",
+          "max"
         ],
         "claude-haiku-5-5": [
           "low",

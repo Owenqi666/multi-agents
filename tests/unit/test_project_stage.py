@@ -1,6 +1,7 @@
 """Exercise direct delivery through the real project and legacy task CLIs."""
 
 import json
+import sqlite3
 import sys
 from copy import deepcopy
 
@@ -30,7 +31,7 @@ def _model_card(stage_id, dependencies):
     }
 
 
-def _planned_project(workflow, stages=None):
+def _planned_project(workflow, stages=None, *, planner_model="claude-opus-5-5"):
     document = {
         "title": "Project",
         "architecture": "One code path",
@@ -60,7 +61,7 @@ def _planned_project(workflow, stages=None):
         goal["goal_id"],
         "--planner",
         "claude",
-        "claude-opus-5-5",
+        planner_model,
         "high",
         "--claude-bin",
         planner,
@@ -447,3 +448,168 @@ def test_project_baseline_can_use_verified_integrated_member(workflow, monkeypat
             (dependency,),
             descendant,
         )
+
+
+@pytest.mark.parametrize("entry", ["resume", "run", "v14-resume"])
+def test_direct_first_template_survives_bound_interruption(
+    workflow, monkeypatch, entry
+):
+    from multi_agent.cli import project_stage
+    from multi_agent.cli.main import parser
+    from multi_agent.cli.planning_evidence import bind_planning_task
+
+    workflow.database = workflow.base / "reviews.sqlite3"
+    config = workflow.rules["implementation"][0]
+    config.update(
+        provider="codex", default_model="gpt-6.2-sol", allowed_models=["gpt-6.2-sol"]
+    )
+    (workflow.repository / ".multi-agent/rules.yaml").write_text(
+        json.dumps(workflow.rules)
+    )
+    workflow_helpers.git(
+        workflow.repository, "commit", "--quiet", "-am", "accept direct Sol"
+    )
+    workflow.baseline = workflow_helpers.git(workflow.repository, "rev-parse", "HEAD")
+    plan = _planned_project(workflow)
+    stage = ("--data-dir", workflow.base, "project", "stage")
+    args = parser().parse_args(
+        list(
+            map(
+                str,
+                (
+                    *stage,
+                    "start",
+                    plan["plan_id"],
+                    "write",
+                    *(
+                        ("--implementation-template", "v2")
+                        if entry != "v14-resume"
+                        else ()
+                    ),
+                    *_direct_inputs(workflow),
+                ),
+            )
+        )
+    )
+
+    def stop_after_binding(store, database, record, repo):
+        bind_planning_task(
+            store, record.planning_run_id, "bound-no-attempt", record.created_at
+        )
+        return project_stage.stage_view(store, database, record)
+
+    with monkeypatch.context() as patch, ProjectStore(workflow.database) as store:
+        patch.setattr(project_stage, "_implement", stop_after_binding)
+        saved = project_stage.dispatch_stage(args, store, workflow.database)
+    if entry == "v14-resume":
+        # Recreate the historical v14 stage schema before its first resume.
+        with sqlite3.connect(workflow.database) as conn:
+            conn.execute("DROP TABLE scratch_stage_acceptances")
+            conn.execute("DROP TABLE integration_acceptance_plans")
+            conn.execute("DROP TABLE continued_member_contracts")
+            conn.execute("DROP TABLE continued_stage_acceptances")
+            conn.execute("DROP TABLE scratch_execution_contracts")
+            conn.execute("DROP TABLE scratch_fork_providers")
+            conn.execute("DROP TABLE scratch_leaf_deliveries")
+            conn.execute("ALTER TABLE project_stage_runs DROP COLUMN scratch_identity")
+            conn.execute("DROP TABLE project_leaf_revisions")
+            conn.execute(
+                "ALTER TABLE project_stage_runs DROP COLUMN implementation_template"
+            )
+            conn.execute("PRAGMA user_version = 14")
+        with ProjectStore.open_readonly(workflow.database) as store:
+            record = store.load_stage(saved["stage_run_id"])
+            archived = project_stage.stage_view(store, workflow.database, record)
+        assert "implementation_template" not in archived
+        assert "implementation_template" not in archived["implementation"]
+    else:
+        assert saved["implementation_template"] == "v2"
+        assert saved["implementation"]["implementation_template"] == "v2"
+    assert saved["implementation"]["attempts"] == []
+
+    run = (
+        "task",
+        "run",
+        saved["planning_run_id"],
+        "--database",
+        workflow.database,
+        "--repository",
+        workflow.repository,
+        "--directory",
+        workflow.base / "direct-recovery",
+    )
+    refused = workflow_helpers.module_cli(
+        *run, "--implementation-template", "v2" if entry == "v14-resume" else "v1"
+    )
+    assert (
+        refused.returncode == 2 and "frozen implementation template" in refused.stderr
+    )
+    task = (
+        workflow_helpers.successful(*stage, "resume", saved["stage_run_id"])[
+            "implementation"
+        ]
+        if entry != "run"
+        else workflow_helpers.successful(*run)
+    )
+    assert task["verification"] == "verified" and task["candidate"]
+    request = task["attempts"][0]["request"]
+    assert request["decision"]["choice"]["model"] == "gpt-6.2-sol"
+    assert request["prompt_template_version"] == (
+        "implementation-managed-v1"
+        if entry == "v14-resume"
+        else "implementation-handoff-v2"
+    )
+    assert request["template_selection"]["source_kind"] == "project_direct"
+    assert request["template_selection"]["reason"] == (
+        "legacy_direct" if entry == "v14-resume" else "explicit"
+    )
+
+
+def test_archived_show_and_stage_list_preserve_older_database_bytes(workflow):
+    import hashlib
+
+    plan = _planned_project(workflow)
+    database = workflow.base / "reviews.sqlite3"
+    run = StageRun(
+        "stage-archive",
+        plan["plan_id"],
+        "write",
+        "original-planning",
+        "direct",
+        workflow.baseline,
+        (),
+        "2026-11-19T00:00:00Z",
+    )
+    with ProjectStore(database) as store:
+        store.reserve_stage(
+            run,
+            PlanningInput(
+                "Inspect the saved stage",
+                freeze_project_rules(workflow.repository, workflow.baseline),
+                PlanningRequest("codex", "gpt-6.2-sol", "high"),
+                PlanningRequest("claude", "claude-opus-5-5", "high"),
+            ),
+        )
+    with sqlite3.connect(database) as conn:
+        conn.execute("DROP TABLE integration_acceptance_plans")
+        conn.execute("DROP TABLE continued_member_contracts")
+        conn.execute("PRAGMA user_version=22")
+    start = hashlib.sha256(database.read_bytes()).hexdigest()
+    args = ["--data-dir", workflow.base, "project"]
+    assert (
+        workflow_helpers.successful(*args, "show", plan["plan_id"])["plan_id"]
+        == plan["plan_id"]
+    )
+    assert (
+        workflow_helpers.successful(*args, "stage", "list", plan["plan_id"])["stages"][
+            0
+        ]["stage_run_id"]
+        == run.stage_run_id
+    )
+    assert (
+        workflow_helpers.successful(*args, "stage", "show", run.stage_run_id)[
+            "stage_run_id"
+        ]
+        == run.stage_run_id
+    )
+    assert hashlib.sha256(database.read_bytes()).hexdigest() == start

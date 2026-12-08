@@ -63,6 +63,10 @@ class PlanningSplitValidated:
     kind: ClassVar[str] = "planning_split_validated"
     cards: tuple[TaskCard, ...]
 
+    def __post_init__(self) -> None:
+        if not self.cards:
+            raise ValueError("a delegated stage must have at least one card")
+
 
 @dataclass(frozen=True, slots=True)
 class PlanningReviewValidated:

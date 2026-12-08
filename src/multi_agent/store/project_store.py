@@ -2,8 +2,9 @@
 
 import json
 import sqlite3
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Any, cast
+from uuid import uuid4
 
 from multi_agent.core.planning import (
     PlanningInput,
@@ -17,6 +18,11 @@ from multi_agent.core.project_plan import (
     ProjectPlan,
     StageRun,
     render_markdown,
+)
+from multi_agent.core.project_roles import (
+    split_topology,
+    stage_roles,
+    validate_projected_roles,
 )
 from multi_agent.core.state import AttemptStatus, Disposition
 from multi_agent.core.tasks import TaskCard
@@ -517,6 +523,69 @@ class ProjectStore(TaskReviewStore):
                 "INSERT INTO project_plan_revisions VALUES (?, ?)", (new_id, source_id)
             )
 
+    def continue_plan(
+        self, source_id: str, repository: str, common: str, created_at: str
+    ) -> str:
+        """Link the exact archived goal and plan to another repository in one transaction."""
+        db = self._connection
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            source = self._plan_row(source_id)
+            if source["document"] is None:
+                raise ValueError("continuation requires a successful source plan")
+            previous = self.load_goal(source["goal_id"])
+            if common == previous.git_common_dir:
+                raise ValueError("continuation requires an independent Git repository")
+            existing = db.execute(
+                """SELECT p.plan_id FROM project_plan_revisions r
+                   JOIN project_plans p USING (plan_id)
+                   JOIN project_goals g USING (goal_id)
+                   JOIN projects j USING (project_id)
+                   WHERE r.source_plan_id = ? AND j.git_common_dir = ? AND g.repository = ?""",
+                (source_id, common, repository),
+            ).fetchone()
+            if existing:
+                return str(existing["plan_id"])
+            project_id = f"project-{uuid4().hex}"
+            goal_id = f"goal-{uuid4().hex}"
+            plan_id = f"plan-{uuid4().hex}"
+            db.execute("INSERT INTO projects VALUES (?, ?)", (project_id, common))
+            db.execute(
+                """INSERT INTO project_goals VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    goal_id,
+                    project_id,
+                    repository,
+                    previous.baseline_commit,
+                    previous.original_goal,
+                    previous.confirmed_goal,
+                    created_at,
+                ),
+            )
+            evidence = {
+                "origin": "continuation",
+                "source_plan_id": source_id,
+                "source_goal_id": previous.goal_id,
+            }
+            db.execute(
+                """INSERT INTO project_plans (plan_id, goal_id, planner_request,
+                   source_snapshot_id, prompt_template_version, started_at, finished_at,
+                   evidence, document) VALUES (?, ?, 'null', ?, '', ?, ?, ?, ?)""",
+                (
+                    plan_id,
+                    goal_id,
+                    source["source_snapshot_id"],
+                    created_at,
+                    created_at,
+                    planning_json(evidence),
+                    source["document"],
+                ),
+            )
+            db.execute(
+                "INSERT INTO project_plan_revisions VALUES (?, ?)", (plan_id, source_id)
+            )
+            return plan_id
+
     def show_plan(self, plan_id: str) -> dict[str, Any]:
         row = self._plan_row(plan_id)
         document: ProjectPlan | None = (
@@ -543,7 +612,7 @@ class ProjectStore(TaskReviewStore):
         }
         if row["source_plan_id"] is not None:
             result.update(
-                origin="pm",
+                origin=(result["evidence"] or {}).get("origin", "pm"),
                 source_plan_id=row["source_plan_id"],
                 prompt_template_version=None,
             )
@@ -563,7 +632,7 @@ class ProjectStore(TaskReviewStore):
             ]
             source, revisions = self._plan_revision_source()
             plans = self._connection.execute(
-                f"""SELECT p.plan_id, g.goal_id, p.started_at, p.finished_at, {source},
+                f"""SELECT p.plan_id, g.goal_id, p.started_at, p.finished_at, p.evidence, {source},
                            p.document IS NOT NULL AS has_document, p.error IS NOT NULL AS has_error
                     FROM project_goals AS g JOIN project_plans AS p USING (goal_id)
                     {revisions}
@@ -587,7 +656,12 @@ class ProjectStore(TaskReviewStore):
                             error=bool(row["has_error"]),
                         ),
                         **(
-                            {"origin": "pm", "source_plan_id": row["source_plan_id"]}
+                            {
+                                "origin": (
+                                    json.loads(row["evidence"] or "null") or {}
+                                ).get("origin", "pm"),
+                                "source_plan_id": row["source_plan_id"],
+                            }
                             if row["source_plan_id"] is not None
                             else {}
                         ),
@@ -596,7 +670,25 @@ class ProjectStore(TaskReviewStore):
                 ],
             }
 
-    def reserve_stage(self, stage: StageRun, planning: PlanningInput) -> None:
+    def reserve_stage(
+        self,
+        stage: StageRun,
+        planning: PlanningInput,
+        *,
+        continued_member: dict[str, Any] | None = None,
+    ) -> None:
+        grant = stage.stage_run_id if stage.scratch_identity is not None else None
+        if planning.scratch_workspace_id != grant or (
+            grant and stage.mode != "delegate"
+        ):
+            raise ValueError("scratch grant must belong to the delegated stage")
+        if stage.mode == "delegate":
+            stage_roles(
+                "delegate",
+                topology=split_topology(planning.draft_request),
+                splitter=planning.draft_request,
+                reviewer=planning.review_request,
+            )
         with self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             self._insert_planning(stage.planning_run_id, planning, stage.created_at)
@@ -608,8 +700,8 @@ class ProjectStore(TaskReviewStore):
             self._connection.execute(
                 """INSERT INTO project_stage_runs (
                        stage_run_id, plan_id, stage_id, planning_run_id, mode,
-                       execution_baseline, dependencies, created_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                       execution_baseline, dependencies, created_at, implementation_template, scratch_identity
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     stage.stage_run_id,
                     stage.plan_id,
@@ -619,8 +711,16 @@ class ProjectStore(TaskReviewStore):
                     stage.execution_baseline,
                     planning_json(stage.dependencies),
                     stage.created_at,
+                    stage.implementation_template,
+                    planning_json(stage.scratch_identity) if grant else None,
                 ),
             )
+
+            if continued_member is not None:
+                self._connection.execute(
+                    "INSERT INTO continued_member_contracts VALUES (?, ?)",
+                    (stage.stage_run_id, planning_json(continued_member)),
+                )
 
     def load_stage(self, stage_run_id: str) -> StageRun:
         row = self._connection.execute(
@@ -630,6 +730,8 @@ class ProjectStore(TaskReviewStore):
             raise KeyError(f"unknown project stage run {stage_run_id}")
         values = dict(row)
         values["dependencies"] = tuple(json.loads(values["dependencies"]))
+        if values.get("scratch_identity") is not None:
+            values["scratch_identity"] = tuple(json.loads(values["scratch_identity"]))
         return StageRun(**values)
 
     def find_stage(self, plan_id: str, stage_id: str) -> StageRun | None:
@@ -662,6 +764,67 @@ class ProjectStore(TaskReviewStore):
             (reason, stage_run_id),
         )
 
+    def reserve_leaf_revision(
+        self,
+        stage: StageRun,
+        card_id: str,
+        rejected_id: str,
+        split_id: str,
+        value: PlanningInput,
+        created_at: str,
+    ) -> str:
+        with self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            existing = self.leaf_revision(stage.stage_run_id, card_id)
+            if existing is not None:
+                if existing["rejected_planning_run_id"] != rejected_id:
+                    raise ValueError(
+                        "the leaf already used its single upstream revision"
+                    )
+                return existing["split_run_id"]
+            rejected = self._read_planning(rejected_id)
+            continued = self.continued_member(stage.stage_run_id)
+            original_split = (
+                continued["split_run_id"] if continued else stage.planning_run_id
+            )
+            if (
+                self.leaf_runs(stage.stage_run_id).get(card_id) != rejected_id
+                or rejected.phase != PlanningPhase.REVISION_REQUIRED
+                or rejected.bound_task_run_id is not None
+                or rejected.card is None
+                or rejected.review_artifact is None
+                or rejected.review_artifact.task_hash != rejected.card.task_hash
+                or rejected.review_artifact.decision != "needs_revision"
+                or rejected.projection is None
+                or rejected.projection.split_run_id != original_split
+                or value.frozen_rules != rejected.planning_input.frozen_rules
+                or value.scratch_workspace_id
+                != rejected.planning_input.scratch_workspace_id
+            ):
+                raise ValueError(
+                    "an upstream revision requires the current rejected, unbound leaf"
+                )
+            self.require_latest_projection(rejected_id, rejected)
+            self._insert_planning(split_id, value, created_at)
+            self._connection.execute(
+                "INSERT INTO project_planning_sources VALUES (?, 'split', NULL)",
+                (split_id,),
+            )
+            self._connection.execute(
+                """INSERT INTO project_leaf_revisions
+                   (stage_run_id, card_id, rejected_planning_run_id, split_run_id)
+                   VALUES (?, ?, ?, ?)""",
+                (stage.stage_run_id, card_id, rejected_id, split_id),
+            )
+            return split_id
+
+    def reject_leaf_revision(self, split_id: str, reason: str) -> None:
+        self._connection.execute(
+            """UPDATE project_leaf_revisions SET blocked_reason = ?
+               WHERE split_run_id = ? AND blocked_reason IS NULL""",
+            (reason, split_id),
+        )
+
     def reserve_leaf(
         self,
         planning_run_id: str,
@@ -689,8 +852,101 @@ class ProjectStore(TaskReviewStore):
                     not item.stopped for item in old.review_attempts
                 ):
                     raise ValueError("only a stopped, unbound leaf can be frozen again")
+                if (
+                    old.projection is None
+                    or old.projection.executor != position.executor
+                    or old.planning_input.review_request != value.review_request
+                ):
+                    raise ValueError(
+                        "refreezing requires the original leaf executor and card reviewer"
+                    )
             split = self._read_planning(position.split_run_id)
             attempt = split.current("draft")
+            original_source = self.load_stage(position.stage_run_id).planning_run_id
+            workspace = split.planning_input.scratch_workspace_id
+            if (
+                workspace != value.scratch_workspace_id
+                or (workspace is not None and workspace != position.stage_run_id)
+                or (workspace is not None) != (card.write_scope_root == "stage_scratch")
+                or (workspace is not None and position.dependencies)
+                or (workspace is None and position.scratch_dependencies)
+                or position.dependency_ids != frozenset(card.depends_on)
+            ):
+                raise ValueError(
+                    "projected write scope differs from the frozen parent workspace"
+                )
+            revision = self.leaf_revision(position.stage_run_id, card.id)
+            if (
+                revision is not None
+                and replaces_run_id == revision["rejected_planning_run_id"]
+            ):
+                rejected = self._read_planning(revision["rejected_planning_run_id"])
+                assert rejected.projection is not None and rejected.card is not None
+                if position.split_run_id == revision["split_run_id"]:
+                    if (
+                        "blocked_reason" in revision
+                        or rejected.phase != PlanningPhase.REVISION_REQUIRED
+                        or card == rejected.card
+                        or card.write_scope != rejected.card.write_scope
+                        or card.depends_on != rejected.card.depends_on
+                        or card.baseline_commit != rejected.card.baseline_commit
+                        or position.dependencies != rejected.projection.dependencies
+                        or position.scratch_dependencies
+                        != rejected.projection.scratch_dependencies
+                    ):
+                        raise ValueError(
+                            "revised leaf differs from its authorized scope or source"
+                        )
+                elif (position.dependencies, position.scratch_dependencies) == (
+                    rejected.projection.dependencies,
+                    rejected.projection.scratch_dependencies,
+                ):
+                    raise ValueError(
+                        "leaf revision must use the registered replacement split"
+                    )
+            continued = self.continued_member(position.stage_run_id)
+            if continued is not None:
+                from multi_agent.core.tasks import reviewed_amendment
+
+                prior = self._read_planning(continued["source_planning"])
+                amended = bool(
+                    revision
+                    and replaces_run_id == revision["rejected_planning_run_id"]
+                    and position.split_run_id == revision["split_run_id"]
+                    and prior.card
+                    and reviewed_amendment(
+                        replace(prior.card, baseline_commit=continued["baseline"]), card
+                    )
+                )
+                if (
+                    not prior.card
+                    or not prior.projection
+                    or prior.card.task_hash != continued["source_card_sha256"]
+                    or (
+                        not amended
+                        and replace(prior.card, baseline_commit=continued["baseline"])
+                        != card
+                    )
+                    or position.executor != prior.projection.executor
+                    or position.dependencies != prior.projection.dependencies
+                    or (
+                        not amended
+                        and position.split_run_id != prior.projection.split_run_id
+                    )
+                    or value.review_request != prior.planning_input.review_request
+                ):
+                    raise ValueError(
+                        "continued projection differs from its original reviewed contract"
+                    )
+            if (
+                not continued
+                and position.split_run_id != original_source
+                and (
+                    revision is None
+                    or position.split_run_id != revision["split_run_id"]
+                )
+            ):
+                raise ValueError("the delegated split or projected card changed")
             if (
                 not split.split
                 or split.phase != PlanningPhase.READY
@@ -700,6 +956,9 @@ class ProjectStore(TaskReviewStore):
                 or card.task_hash != position.card_hash
             ):
                 raise ValueError("the delegated split or projected card changed")
+            validate_projected_roles(
+                split.planning_input.draft_request, value, position.executor, card
+            )
             self.require_current_projection_dependencies(position)
             self._insert_planning(planning_run_id, value, created_at)
             self._connection.execute(

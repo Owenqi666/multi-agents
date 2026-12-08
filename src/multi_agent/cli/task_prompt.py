@@ -5,6 +5,12 @@ from typing import Any, cast
 
 from multi_agent.core.dispatch import DispatchDecision
 from multi_agent.core.events import thaw_json
+from multi_agent.core.handoff_routing import (
+    IMPLEMENTATION_TEMPLATES,
+    TASK_HANDOFF_VERSION,
+    TASK_IMPLEMENTATION_VERSION,
+    TASK_REWORK_VERSION,
+)
 from multi_agent.core.planning import VerifiedPlanningProvenance
 from multi_agent.core.review_input import ExecutedReviewInput
 from multi_agent.core.task_execution import TaskDispatchPolicy, task_execution_json
@@ -12,8 +18,18 @@ from multi_agent.core.task_rework import TaskReworkSource
 from multi_agent.core.task_state import TaskInput
 from multi_agent.core.workspaces import WorkspaceRecord
 
-TASK_IMPLEMENTATION_VERSION = "implementation-managed-v1"
-TASK_REWORK_VERSION = "rework-managed-v1"
+from .task_handoff import implementation_handoff
+
+__all__ = [
+    "IMPLEMENTATION_TEMPLATES",
+    "MAX_REWORK_PROMPT_BYTES",
+    "TASK_HANDOFF_VERSION",
+    "TASK_IMPLEMENTATION_VERSION",
+    "TASK_REWORK_VERSION",
+    "task_output_schema",
+    "task_prompt",
+]
+
 MAX_REWORK_PROMPT_BYTES = 8 * 1024 * 1024
 
 _OUTPUT_SCHEMA: dict[str, Any] = {
@@ -65,13 +81,17 @@ def task_prompt(
         if template_version is None
         else template_version
     )
-    if version not in (TASK_IMPLEMENTATION_VERSION, TASK_REWORK_VERSION):
+    if version not in (*IMPLEMENTATION_TEMPLATES, TASK_REWORK_VERSION):
         raise ValueError("unsupported task implementation template version")
     if version == TASK_REWORK_VERSION:
         if rework_source is None or rework_input is None:
             raise ValueError("rework requires both its source and frozen review input")
     elif rework_source is not None or rework_input is not None:
         raise ValueError("ordinary implementation cannot carry a rework source")
+    if version == TASK_HANDOFF_VERSION:
+        return implementation_handoff(
+            task_input, provenance, workspace, version, task_output_schema()
+        )
     payload = {
         "task_hash": task_input.card.task_hash,
         "task_input": task_input,

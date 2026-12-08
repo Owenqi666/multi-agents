@@ -256,6 +256,21 @@ def test_integration_rework_requires_one_owner_and_qualified_confirmation(frozen
     with pytest.raises(ValueError, match="protected"):
         check_rework_paths(shared, owner, (".agents/private.md",))
     check_rework_paths(shared, owner, ("src/new-helper.py",))
+    # A verified finding on an existing, unchanged file can still belong to the card.
+    unchanged = replace(
+        record,
+        members=(replace(owner, delivery=replace(owner.delivery, changed_paths=())),),
+    )
+    with pytest.raises(ValueError, match="no unique member"):
+        select_rework_member(unchanged, review)
+    assert (
+        select_rework_member(unchanged, review, allow_scope_owner=True)[0]
+        == unchanged.members[0]
+    )
+    with pytest.raises(ValueError, match="protected"):
+        select_rework_member(
+            unchanged, review, allow_scope_owner=True, target_protected=("src/code.py",)
+        )
 
     child = runner.new_confirmation(store, parent)
     pending = check_integration_confirmation_link(store, parent, value, child)

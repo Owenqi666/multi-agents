@@ -582,6 +582,64 @@ def test_implementation_runtime_requires_first_and_single_claude_init(
     assert not any(isinstance(event, Completed) for event in events)
 
 
+RENDER_NOTICE = {
+    "type": "system",
+    "subtype": "ui_invalidate",
+    "event": "ui.render",
+    "uuid": "00000000-0000-4000-8000-000000000001",
+    "session_id": "00000000-0000-4000-8000-000000000002",
+}
+
+
+def test_claude_render_notices_before_init_are_inert(
+    owned_workspace, tmp_path, monkeypatch
+):
+    notices = [RENDER_NOTICE, RENDER_NOTICE]
+    monkeypatch.setenv("FAKE_IMPLEMENTATION_BEFORE_INIT", json.dumps(notices))
+    adapter, config, _ = _runtime(tmp_path, monkeypatch, owned_workspace, "claude")
+    events, result = asyncio.run(_collect(adapter, config))
+    assert isinstance(result.terminal, Completed)
+    assert sum(isinstance(event, SessionStarted) for event in events) == 1
+    wire = _log_records(tmp_path)
+    preamble = [r["seq"] for r in wire if r.get("message") == RENDER_NOTICE]
+    (validated,) = [
+        r["seq"] for r in wire if r["kind"] == "implementation_policy_reported"
+    ]
+    assert len(preamble) == 2 and max(preamble) < validated
+
+
+@pytest.mark.parametrize(
+    "mode,patch,extra",
+    [
+        ("implementation-preamble-only", {}, []),
+        ("implementation-missing-init", {}, []),
+        ("implementation-before-init", {}, []),
+        ("implementation-duplicate-init", {}, []),
+        ("success", {"permissionMode": "bypassPermissions"}, []),
+        ("success", {}, [{"type": "result", "subtype": "success"}]),
+        ("success", {}, [dict(RENDER_NOTICE, event="tool_use")]),
+        ("success", {}, [dict(RENDER_NOTICE, content=[{"type": "tool_use"}])]),
+        ("success", {}, [dict(RENDER_NOTICE, session_id={"type": "tool_use"})]),
+    ],
+)
+def test_claude_render_notice_never_authorizes_other_preinit_events_or_bad_init(
+    owned_workspace, tmp_path, monkeypatch, mode, patch, extra
+):
+    monkeypatch.setenv(
+        "FAKE_IMPLEMENTATION_BEFORE_INIT", json.dumps([RENDER_NOTICE, *extra])
+    )
+    monkeypatch.setenv("FAKE_IMPLEMENTATION_INIT_PATCH", json.dumps(patch))
+    adapter, config, _ = _runtime(
+        tmp_path, monkeypatch, owned_workspace, "claude", mode
+    )
+    events, result = asyncio.run(_collect(adapter, config))
+    assert isinstance(result.terminal, Error)
+    assert result.terminal.raw_type == "adapter.implementation_policy"
+    assert not any(isinstance(event, Completed) for event in events)
+    if mode != "implementation-duplicate-init":
+        assert not any(isinstance(event, SessionStarted) for event in events)
+
+
 def test_implementation_runtime_structured_tool_requires_requested_schema(
     owned_workspace, tmp_path, monkeypatch
 ):

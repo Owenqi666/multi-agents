@@ -258,6 +258,33 @@ def test_http_and_cli_share_stage_delivery_and_restart(workflow):
             card_review=OPUS,
         )["result"]
         stage_id = delegated["stage_run_id"]
+        legacy_sol = {"model": SOL["model"], "effort": SOL["effort"]}
+        repeated = _job(
+            service,
+            "project.stage.start",
+            plan_id=plan_id,
+            stage_id="summary",
+            mode="delegate",
+            sol=legacy_sol,
+        )["result"]
+        assert (
+            repeated
+            == delegated
+            == helpers.successful(
+                "--data-dir",
+                data,
+                "project",
+                "stage",
+                "start",
+                plan_id,
+                "summary",
+                "--mode",
+                "delegate",
+                "--sol",
+                SOL["model"],
+                SOL["effort"],
+            )
+        )
         assert not any(
             item["reason"] == "choose_stage"
             for item in _get(service, "attention")["items"]
@@ -424,6 +451,228 @@ def test_http_and_cli_share_stage_delivery_and_restart(workflow):
         runs = _get(restarted, "runs?kind=stage")["items"]
         assert {item["id"] for item in runs} == {stage_id, direct["stage_run_id"]}
     assert helpers.git(repo, "status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize(
+    ("topology", "splitter", "executor", "wrong_layer"),
+    [
+        ("two-tier", FABLE, {**OPUS, "provider": "claude-code"}, SONNET),
+        ("three-tier", OPUS, SONNET, {**OPUS, "provider": "claude-code"}),
+    ],
+)
+def test_http_splitter_and_batch_follow_the_frozen_roles(
+    workflow, topology, splitter, executor, wrong_layer
+):
+    codex, claude, _, _, files = _fixture(workflow)
+    programs = {"codex": str(codex), "claude": str(claude)}
+    data = workflow.base
+    goal_text = "Deliver the frontend status and banner in independent cards."
+    advice = {
+        "draft_goal": goal_text,
+        "background": [],
+        "assumptions": [],
+        "questions": [],
+        "remaining_disagreements": [],
+    }
+    document = {
+        "title": "Status and banner",
+        "architecture": "Independent components",
+        "shared_interfaces": [],
+        "stages": [_model_card("summary", [])],
+    }
+    with _serve(workflow.repository, data, programs) as service:
+        for binary in (codex, claude):
+            helpers.configure(binary, role="review", report=advice)
+        consultation = _job(
+            service,
+            "project.consult",
+            baseline=workflow.baseline,
+            original_goal=goal_text,
+            advisors=[FABLE, {**SOL, "model": "gpt-6.2-astra"}],
+        )["result"]
+        goal = _job(
+            service,
+            "project.confirm",
+            baseline=workflow.baseline,
+            original_goal=goal_text,
+            confirmed_goal=goal_text,
+            consultation_id=consultation["consultation_id"],
+            adoption="accepted",
+        )["result"]
+        helpers.configure(claude, role="review", report=document)
+        plan = _job(service, "project.plan", goal_id=goal["goal_id"], planner=FABLE)[
+            "result"
+        ]
+        revised_doc = {**document, "title": "Confirmed independent frontend updates"}
+        revised = _job(
+            service, "project.revise", plan_id=plan["plan_id"], document=revised_doc
+        )["result"]
+        assert revised["planner_request"] is None
+        start_args = {"plan_id": revised["plan_id"], "stage_id": "summary"}
+        cli_start = (
+            "--data-dir",
+            data,
+            "project",
+            "stage",
+            "start",
+            revised["plan_id"],
+            "summary",
+        )
+
+        def refused_start(service, fields, cli_flags, expected_status):
+            jobs = _get(service, "jobs")
+            status, refused = _request(
+                service,
+                "POST",
+                "/api/jobs",
+                {
+                    "action": "project.stage.start",
+                    "args": {**start_args, **fields},
+                },
+            )
+            assert status == expected_status, refused
+            assert _get(service, "jobs") == jobs
+            cli = helpers.module_cli(*cli_start, *cli_flags)
+            assert cli.returncode == 2 and refused["error"]["message"] in cli.stderr
+
+        # On a fresh stage the omitted mode is direct. With --mode delegate,
+        # an omitted topology selects three-tier even if a top-tier model is supplied.
+        fable_flags = ("--splitter", "claude", FABLE["model"], "high")
+        refused_start(service, {"splitter": FABLE}, fable_flags, 400)
+        refused_start(
+            service,
+            {"mode": "delegate", "splitter": FABLE},
+            ("--mode", "delegate", *fable_flags),
+            400,
+        )
+        refused_start(
+            service,
+            {"mode": "delegate", "card_review": SOL},
+            ("--mode", "delegate", "--card-review", "codex", SOL["model"], "high"),
+            400,
+        )
+        helpers.configure(
+            claude,
+            role="stage-delegate",
+            split_cards=[
+                {"id": f"T-09{i:02d}", "goal": f"Deliver {path}", "write_scope": [path]}
+                for i, path in enumerate(files)
+            ],
+        )
+        stage = _job(
+            service,
+            "project.stage.start",
+            plan_id=revised["plan_id"],
+            stage_id="summary",
+            mode="delegate",
+            topology=topology,
+            splitter=splitter,
+        )["result"]
+        stage_id = stage["stage_run_id"]
+        assert stage["split_verified"] and stage["topology"] == topology
+        assert stage["planning"]["details"]["input"]["draft_request"] == splitter
+
+    with _serve(workflow.repository, data, programs) as service:
+        stored = _get(service, f"resources/stage/{stage_id}")["data"]
+        assert stored["mode"] == "delegate" and stored["topology"] == topology
+        cli_list = helpers.successful(
+            "--data-dir", data, "project", "stage", "list", revised["plan_id"]
+        )
+        assert (
+            _get(service, f"resources/project-stages/{revised['plan_id']}")["data"]
+            == cli_list
+        )
+        assert cli_list["stages"][0]["topology"] == stored["topology"]
+        splitter_flags = (
+            "--splitter",
+            splitter["provider"],
+            splitter["model"],
+            splitter["effort"],
+        )
+        # The mode of a repeat start is still explicit for a delegated claim.
+        other_topology = "two-tier" if topology == "three-tier" else "three-tier"
+        for fields, cli_flags in (
+            ({"splitter": splitter}, splitter_flags),
+            (
+                {"mode": "delegate", "topology": other_topology},
+                ("--mode", "delegate", "--topology", other_topology),
+            ),
+            (
+                {"mode": "delegate", "splitter": {**splitter, "effort": "low"}},
+                ("--mode", "delegate", *splitter_flags[:-1], "low"),
+            ),
+            (
+                {"mode": "delegate", "card_review": {**SOL, "effort": "low"}},
+                ("--mode", "delegate", "--card-review", "codex", SOL["model"], "low"),
+            ),
+        ):
+            refused_start(service, fields, cli_flags, 409)
+        for repeated_args, cli_flags in (
+            ({"splitter": splitter}, splitter_flags),
+            ({"card_review": SOL}, ("--card-review", "codex", SOL["model"], "high")),
+        ):
+            repeated = _job(
+                service,
+                "project.stage.start",
+                plan_id=revised["plan_id"],
+                stage_id="summary",
+                mode="delegate",
+                **repeated_args,
+            )["result"]
+            assert (
+                repeated
+                == stored
+                == helpers.successful(*cli_start, "--mode", "delegate", *cli_flags)
+            )
+        status, _ = _request(
+            service,
+            "POST",
+            "/api/jobs",
+            {
+                "action": "project.stage.leaf",
+                "args": {
+                    "stage_run_id": stage_id,
+                    "card_id": stored["leaves"][0]["card_id"],
+                    "implementation": wrong_layer,
+                    "review_only": True,
+                },
+            },
+        )
+        assert status == 400
+        helpers.configure(codex, role="stage-delegate")
+        dispatches = {}
+        plans = []
+        for item in stored["leaves"]:
+            leaf = _job(
+                service,
+                "project.stage.leaf",
+                stage_run_id=stage_id,
+                card_id=item["card_id"],
+                implementation=executor,
+                review_only=True,
+            )["result"]
+            assert leaf["review_ready"]
+            card_plan = leaf["planning"]
+            assert card_plan["details"]["input"]["review_request"] == SOL
+            assert card_plan["draft_projection"]["executor"] == executor
+            (path,) = card_plan["card"]["write_scope"]
+            dispatches[card_plan["draft_projection"]["card_hash"]] = {
+                path: files[path].hex()
+            }
+            plans.append(leaf["planning_run_id"])
+        barrier = data / "batch-barrier"
+        barrier.mkdir()
+        helpers.configure(
+            claude, role="implementation", dispatches=dispatches, barrier=str(barrier)
+        )
+        batch = _job(
+            service, "task.run_batch", planning_run_ids=plans, implementation=executor
+        )["result"]
+        assert len(batch["tasks"]) == 2
+        for task in batch["tasks"]:
+            assert task["candidate"] and task["verification"] == "verified"
+            assert task["attempts"][0]["request"]["decision"]["choice"] == executor
+        assert _get(service, f"resources/stage/{stage_id}")["data"]["can_integrate"]
 
 
 def test_refused_plan_create_retains_its_frozen_input_after_restart(workflow):

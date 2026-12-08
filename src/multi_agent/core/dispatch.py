@@ -70,7 +70,10 @@ def resolve_dispatch(
     preflight is still required by the execution boundary.
     """
     rules = frozen.rules
-    for scope in card.write_scope:
+    # Only repository outputs take part in repository path ownership.
+    scratch = card.write_scope_root == "stage_scratch"
+    repo_scopes = () if scratch else card.write_scope
+    for scope in repo_scopes:
         for protected in rules.protected_paths:
             if patterns_intersect(scope, protected):
                 raise ProtectedScopeError(
@@ -81,15 +84,15 @@ def resolve_dispatch(
         for index, rule in enumerate(rules.implementation)
         if any(
             patterns_intersect(scope, pattern)
-            for scope in card.write_scope
+            for scope in repo_scopes
             for pattern in rule.paths
         )
     )
     all_patterns = tuple(
         pattern for rule in rules.implementation for pattern in rule.paths
     )
-    used_default = any(
-        not patterns_cover(scope, all_patterns) for scope in card.write_scope
+    used_default = scratch or any(
+        not patterns_cover(scope, all_patterns) for scope in repo_scopes
     )
     configs: list[ImplementationConfig] = [
         rules.implementation[index].config for index in matched

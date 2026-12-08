@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { StageIntegration } from '../api/types';
 import { collabHistory, collabStage, delegateStage, directStage, consultation, goal, plan } from '../fixtures/specimen';
-import { deriveStory } from './derive';
+import { tiersFor } from './weave';
+import { deriveStory, runningBeat, withRunningJob } from './derive';
 
 describe('deriveStory', () => {
   const direct = deriveStory({ consultation, goal, plan, stage: directStage });
@@ -38,6 +39,31 @@ describe('deriveStory', () => {
     expect(delegate.beats[3]!.fork).toBe('parallel');
     expect(delegate.beats[3]!.holders.map((h) => h.name)).toEqual(['Terra', 'Sonnet']);
     expect(delegate.loops).toEqual([]);
+  });
+
+  it('shows the requested splitter during delegation and the frozen topology on read-back', () => {
+    const splitter = { provider: 'claude', model: 'claude-fable-5-2', effort: 'high' };
+    const request = { action: 'project.stage.start', args: { mode: 'delegate', topology: 'two-tier', splitter } };
+    const job = runningBeat(request);
+    const running = withRunningJob(deriveStory({}), request);
+    expect(tiersFor(running).map((tier) => tier.label)).toEqual(['顶层拆卡', '中层实施']);
+    expect(job?.title).toBe('拆分');
+    expect(job?.holders[0]).toMatchObject({ requestedModel: splitter.model, reportedModel: null });
+    const two = deriveStory({ stage: { ...delegateStage, topology: 'two-tier' } });
+    // The fixture includes Terra and Sonnet evidence. A two-tier chart must keep any observed additional seats.
+    expect(tiersFor(two).at(-1)?.lanes.map(([tone]) => tone)).toEqual(['terra', 'sonnet']);
+    expect(two.beats[0]!.note).toContain('由 Sol 或 Opus 实施');
+    expect(deriveStory({ stage: delegateStage }).beats[0]!.note).toContain('由 Terra 或 Sonnet 实施');
+  });
+
+  it('keeps the frozen two-tier layout when a repeated start specifies only its splitter', () => {
+    const frozen = deriveStory({ stage: { ...delegateStage, topology: 'two-tier' } });
+    const repeated = withRunningJob(frozen, {
+      action: 'project.stage.start',
+      args: { mode: 'delegate', splitter: { provider: 'claude', model: 'claude-fable-5-2', effort: 'high' } },
+    });
+    expect(repeated.delegationTopology).toBe('two-tier');
+    expect(tiersFor(repeated)).toEqual(tiersFor(frozen));
   });
 
   it('draws only the steps that have records', () => {

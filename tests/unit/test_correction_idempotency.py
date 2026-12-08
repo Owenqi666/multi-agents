@@ -19,6 +19,7 @@ from multi_agent.cli import task_cli
 from multi_agent.cli.main import parser
 from multi_agent.cli.snapshot import freeze_diff
 from multi_agent.cli.workspaces import executor_lock
+from multi_agent.store.database import _migration_scripts
 from multi_agent.store.planning_store import PlanningStore
 from multi_agent.store.review_annotations import FindingAnchor, append_activity
 from multi_agent.store.task_review_store import TaskReviewStore
@@ -191,7 +192,10 @@ def test_pending_v14_correction_can_start_after_restart(workflow, exhaust_budget
             refused = _job(service, "plan.create", **request, exit_code=2)
         assert refused["error_kind"] == "refused"
     with TaskReviewStore.open_readonly(workspace.database) as store:
-        assert store._connection.execute("PRAGMA user_version").fetchone()[0] == 14
+        assert (
+            store._connection.execute("PRAGMA user_version").fetchone()[0]
+            == _migration_scripts()[-1][0]
+        )
     member = findings(workspace, "round")["groups"][0]["members"][0]
     identifier = member["activity"][0]["planning_run_id"]
     path = f"resources/plan/{identifier}?implementation=1"

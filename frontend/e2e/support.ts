@@ -18,7 +18,7 @@ export class OfflineEnv {
   private lines: string[] = [];
   private waiting: ((line: string) => void)[] = [];
   url = '';
-  standalonePlans: { codex: string; claude: string } | null = null;
+  standalonePlans: { codex: string; claude: string; top: string } | null = null;
   archive: { snapshotId: string; version: number; files: Record<string, string> } | null = null;
   /** The temporary target repository, for scenarios that move its branch from outside. */
   repository: string | null = null;

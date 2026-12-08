@@ -228,6 +228,20 @@
     },
     "conflict": null,
     "source_errors": [],
+    "acceptance_criteria": [
+      {
+        "task_run_id": "10000260000000000000000000000000",
+        "task_hash": "300002f000000000000000000000000000000000000000000000000000000000",
+        "ordinal": 1,
+        "text": "The named build and test suite passes"
+      },
+      {
+        "task_run_id": "100002f0000000000000000000000000",
+        "task_hash": "300003c000000000000000000000000000000000000000000000000000000000",
+        "ordinal": 1,
+        "text": "The named build and test suite passes"
+      }
+    ],
     "rebased_from": null,
     "test": {
       "attempt": 1,
@@ -442,7 +456,10 @@
                 "model_efforts": {
                   "claude-fable-5-2": [
                     "low",
-                    "high"
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max"
                   ],
                   "claude-haiku-5-5": [
                     "low",
@@ -450,23 +467,41 @@
                   ],
                   "claude-opus-5-5": [
                     "low",
-                    "high"
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max"
                   ],
                   "claude-sonnet-5-5": [
                     "low",
-                    "high"
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max"
                   ],
                   "gpt-6.1-sol": [
                     "low",
-                    "high"
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max",
+                    "ultra"
                   ],
                   "gpt-6.1-terra": [
                     "low",
-                    "high"
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max",
+                    "ultra"
                   ],
                   "gpt-6.2-astra": [
                     "low",
-                    "high"
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max",
+                    "ultra"
                   ],
                   "gpt-6.2-luna": [
                     "low",
@@ -474,7 +509,11 @@
                   ],
                   "gpt-6.2-sol": [
                     "low",
-                    "high"
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max",
+                    "ultra"
                   ]
                 },
                 "models": [

@@ -17,8 +17,9 @@ from typing import Any, cast
 from uuid import uuid4
 
 from multi_agent.adapters.runtime_decode import RuntimeFailure
-from multi_agent.core.dispatch import ImplementationChoice, resolve_dispatch
+from multi_agent.core.dispatch import ImplementationChoice
 from multi_agent.core.events import FailureCategory, thaw_json
+from multi_agent.core.handoff_routing import TEMPLATE_CHOICES, normalize_template
 from multi_agent.core.path_patterns import patterns_intersect
 from multi_agent.core.planning import (
     DEFAULT_TASK_DRAFT,
@@ -33,7 +34,9 @@ from multi_agent.core.planning import (
 from multi_agent.core.planning_execution import (
     PlanningExecutionPolicy,
     prepared_attempts,
+    prepared_for,
 )
+from multi_agent.core.project_roles import resolve_implementation_handoff
 from multi_agent.core.task_events import TaskReworkStarted
 from multi_agent.core.task_execution import (
     TaskDispatchPolicy,
@@ -51,6 +54,7 @@ from .errors import CLIRefusal, report_refusal
 from .planning_context import capture_planning_policy
 from .planning_evidence import (
     bind_planning_task,
+    frozen_implementation_planner,
     inspect_bound_planning,
     inspect_planning_execution,
     inspect_projected_draft,
@@ -82,6 +86,7 @@ from .task_test_cli import _existing_lease, view_task_test
 from .workspaces import ExecutorLease, executor_lock
 
 _STRATEGY = (
+    "implementation_template",
     "implementation",
     "fallback",
     "task_type",
@@ -131,6 +136,7 @@ def _implementation_settings(parser: argparse.ArgumentParser) -> None:
         "--fallback", nargs=3, action="append", metavar=("PROVIDER", "MODEL", "EFFORT")
     )
     parser.add_argument("--task-type")
+    parser.add_argument("--implementation-template", choices=TEMPLATE_CHOICES)
     _settings(parser)
 
 
@@ -165,6 +171,13 @@ def add_parser(commands: Any) -> None:
         ),
     )
     batch.add_argument("planning_run_ids", nargs="+", metavar="PLAN_RUN_ID")
+    batch.add_argument(
+        "--leaf-template",
+        nargs=2,
+        action="append",
+        metavar=("PLAN_RUN_ID", "TEMPLATE"),
+        help="override the implementation template for this batch member",
+    )
     _implementation_settings(batch)
     rework = operations.add_parser("rework")
     rework.add_argument("review_round_id")
@@ -333,6 +346,13 @@ def _plan_view(
         next_kind, detail = (
             "plan_retry",
             "Start this linked correction's first draft using the existing planning run ID.",
+        )
+    elif (
+        state.projection is not None and state.phase == PlanningPhase.REVISION_REQUIRED
+    ):
+        next_kind, detail = (
+            "user_decision",
+            "Open the delegated stage to inspect the rejected card and its revision.",
         )
     elif state.phase in (
         PlanningPhase.AWAITING_REVIEW,
@@ -558,6 +578,10 @@ def _task_view(
     )
     if history:
         result["history"] = task_execution_value(store.load_task_history(identifier))
+    if not state.attempts and planning_id is not None:
+        _, preference = store.direct_stage_preference(planning_id)
+        if preference is not None:
+            result["implementation_template"] = preference
     return result
 
 
@@ -746,7 +770,7 @@ def _plan(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         if retry_stage is None:
             if state.phase == PlanningPhase.REVISION_REQUIRED:
                 raise ValueError(
-                    "the exact delegated card requires a revised stage plan"
+                    "revise the rejected card with project stage leaf STAGE_RUN_ID CARD_ID --revise"
                 )
             raise ValueError(
                 "planning execution is incomplete; stopping facts must be reconciled"
@@ -862,29 +886,44 @@ def _selected_dispatch(
 
 
 def _execution_policy(
-    args: argparse.Namespace, planning: PlanningState, dispatch: TaskDispatchPolicy
+    store: ProjectStore,
+    args: argparse.Namespace,
+    planning: PlanningState,
+    dispatch: TaskDispatchPolicy,
 ) -> TaskExecutionPolicy:
     assert planning.card is not None
-    if planning.projection is not None and (
-        dispatch.requested != planning.projection.executor
-        or dispatch.fallbacks
-        or dispatch.task_type is not None
-    ):
-        raise ValueError("delegated leaf requires its frozen executor configuration")
-    decision = resolve_dispatch(
+    default_timeout, default_grace = 180.0, 2.0
+    if planning.projection is not None:
+        if (
+            dispatch.requested != planning.projection.executor
+            or dispatch.fallbacks
+            or dispatch.task_type is not None
+        ):
+            raise ValueError(
+                "delegated leaf requires its frozen executor configuration"
+            )
+        review = planning.current("review")
+        prepared = prepared_for(review) if review is not None else None
+        if prepared is None:
+            raise ValueError("delegated leaf requires its frozen card review policy")
+        default_timeout, default_grace = prepared.policy.timeout, prepared.policy.grace
+    planner, reported = frozen_implementation_planner(store, planning)
+    decision = resolve_implementation_handoff(
+        planner,
         planning.card,
         planning.planning_input.frozen_rules,
         task_type=dispatch.task_type,
         requested=dispatch.requested,
         fallbacks=dispatch.fallbacks,
+        reported_planner_model=reported,
     )
     provider = {"codex": "codex", "claude-code": "claude"}[decision.choice.provider]
     return capture_task_policy(
         provider,
         _program(getattr(args, provider + "_bin"), provider),
         max_attempts=2 if args.max_attempts is None else args.max_attempts,
-        timeout=180 if args.timeout is None else args.timeout,
-        grace=2 if args.grace is None else args.grace,
+        timeout=default_timeout if args.timeout is None else args.timeout,
+        grace=default_grace if args.grace is None else args.grace,
     )
 
 
@@ -909,6 +948,8 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 ),
             )
             return result, 1
+        if planning.card.write_scope_root == "stage_scratch":
+            raise ValueError("run this scratch leaf through the owning project stage")
         identifier = planning.bound_task_run_id
         state = store.load_task(identifier) if identifier is not None else None
         if args.retry:
@@ -955,16 +996,32 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             linked_stage = store.stage_for_planning(args.planning_run_id)
             if linked_stage is not None and linked_stage.mode == "direct":
                 sol = planning.planning_input.draft_request
+                choice = ImplementationChoice(sol.provider, sol.model, sol.effort)
+                if dispatch == TaskDispatchPolicy():
+                    dispatch = replace(dispatch, requested=choice)
                 if (
-                    dispatch.requested
-                    != ImplementationChoice(sol.provider, sol.model, sol.effort)
+                    dispatch.requested != choice
                     or dispatch.fallbacks
                     or dispatch.task_type is not None
                 ):
                     raise ValueError(
                         "direct project stage requires its frozen Sol configuration"
                     )
-            policy = _execution_policy(args, planning, dispatch)
+                if args.implementation_template is not None and normalize_template(
+                    args.implementation_template
+                ) != (linked_stage.implementation_template or "v1"):
+                    raise ValueError(
+                        "a direct stage retains its frozen implementation template"
+                    )
+                stage_policy = prepared_attempts(planning)[0].policy
+                args = argparse.Namespace(**vars(args))
+                if args.codex_bin is None:
+                    args.codex_bin = stage_policy.for_provider("codex").executable
+                if args.timeout is None:
+                    args.timeout = stage_policy.timeout
+                if args.grace is None:
+                    args.grace = stage_policy.grace
+            policy = _execution_policy(store, args, planning, dispatch)
             with executor_lock(args.repository) as lease:
                 _new_root(args.directory, _database(database), lease)
                 if identifier is None:
@@ -987,6 +1044,7 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             directory=args.directory,
             policy=policy,
             dispatch_policy=dispatch,
+            template_version=args.implementation_template,
             unavailable=unavailable,
             stop=stop,
         )
@@ -1025,6 +1083,8 @@ def _batch_plans(
             or card is None
         ):
             raise ValueError(f"{identifier} requires a verified ready plan")
+        if card.write_scope_root == "stage_scratch":
+            raise ValueError("run this scratch leaf through the owning project stage")
         if planning.bound_task_run_id is not None:
             state = store.load_task(planning.bound_task_run_id)
             if state.phase != TaskPhase.READY or state.attempts:
@@ -1070,6 +1130,7 @@ class _BatchMember:
     directory: Path
     policy: TaskExecutionPolicy
     dispatch: TaskDispatchPolicy
+    template: str | None
 
 
 def _run_batch(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
@@ -1078,6 +1139,13 @@ def _run_batch(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         raise ValueError("run-batch requires at least two distinct planning run IDs")
     database = _database(args.database)
     dispatch = _new_dispatch(args)
+    overrides: dict[str, str] = {}
+    for identifier, selection in args.leaf_template or ():
+        if identifier not in identifiers or identifier in overrides:
+            raise ValueError(
+                "--leaf-template requires a distinct planning ID from this batch"
+            )
+        overrides[identifier] = normalize_template(selection)
     with (
         ProjectStore(database.path) as store,
         executor_lock(args.repository) as lease,
@@ -1095,8 +1163,9 @@ def _run_batch(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                         database,
                         lease,
                     ),
-                    _execution_policy(args, planning, selected_dispatch),
+                    _execution_policy(store, args, planning, selected_dispatch),
                     selected_dispatch,
+                    overrides.get(identifier, args.implementation_template),
                 )
             )
             inspect_bound_planning(store, identifier, planning, lease=lease)
@@ -1124,6 +1193,7 @@ def _run_batch(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                         directory=member.directory,
                         policy=member.policy,
                         dispatch_policy=member.dispatch,
+                        template_version=member.template,
                         stop=stop,
                         batch=batch,
                     )

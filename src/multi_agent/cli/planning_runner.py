@@ -552,7 +552,11 @@ class _AttemptExecution:
             text = planning_json(self.terminal.result)
             if state.split:
                 event: PlanningEvent = PlanningSplitValidated(
-                    parse_project_split(text, state.planning_input)
+                    parse_project_split(
+                        text,
+                        state.planning_input,
+                        template_version=self.attempt.request.prompt_template_version,
+                    )
                 )
             elif self.stage == "draft":
                 event = PlanningDraftValidated(
@@ -651,14 +655,20 @@ class _AttemptExecution:
             schema = _output_schema(self.prepared)
             self.inspect()
             request = self.attempt.request.request
-            if self.stage == "draft" and request.provider == "codex":
-                if self.attempt.request.prompt_template_version in (
-                    "planning-draft-v4",
-                    "planning-draft-v5",
-                ):
-                    cards = schema["properties"]["cards"]
-                    cards["items"] = codex_task_card_schema(cards["items"])
-                else:
+            if self.stage == "draft":
+                if "cards" in schema["properties"]:
+                    array = schema["properties"]["cards"]
+                    card = array["items"]
+                    if "$defs" in card:
+                        # Frozen v4-v6 schemas embedded the standalone card.
+                        for key in ("$defs", "$schema"):
+                            schema[key] = card.pop(key)
+                    if request.provider == "codex" and "$defs" in schema:
+                        schema.pop("$schema")
+                        array["items"] = codex_task_card_schema(
+                            {**card, "$defs": schema.pop("$defs")}
+                        )
+                elif request.provider == "codex":
                     schema = codex_task_card_schema(schema)
             policy = self.prepared.policy
             self.adapter = RuntimeAdapter(

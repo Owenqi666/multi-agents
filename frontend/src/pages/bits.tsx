@@ -7,7 +7,7 @@ import { ASSESSMENT_LABEL, shortId, VERIFICATION_LABEL } from '../app/labels';
 import { Link, navigate, to } from '../app/router';
 import { ActionButton } from '../components/Action';
 import { Badge, jobEnding, type BadgeTone } from '../components/Badge';
-import { candidatesFor, ModelPicker, type PickerChoice } from '../components/ModelPicker';
+import { ModelPicker, requestFrom, type PickerChoice } from '../components/ModelPicker';
 import { Evidence } from './common';
 import { tx, joinList } from '../i18n';
 
@@ -19,12 +19,9 @@ export function useSeats(ws: Workspace | null, { independent = false } = {}) {
   const [autoRework, setAutoRework] = useState(true);
   const onA = useCallback((v: PickerChoice | null) => setA(v), []);
   const onB = useCallback((v: PickerChoice | null) => setB(v), []);
-  const list = candidatesFor(ws, 'review');
-  const req = (v: PickerChoice | null): RoleRequest | null => {
-    const c = list.find((x) => x.model === v?.model);
-    return c && v ? { provider: c.provider, model: c.model, effort: v.effort } : null;
-  };
-  const seats = (count === 2 ? [req(a), req(b)] : [req(a)]).filter((x): x is RoleRequest => x !== null);
+  const seats = (count === 2 ? [a, b] : [a])
+    .map((choice) => requestFrom(ws, 'review', choice))
+    .filter((seat): seat is RoleRequest => seat !== null);
   const valid = seats.length === count && (count === 1 || seats[0]!.model !== seats[1]!.model);
   const form = (
     <div className="seats">

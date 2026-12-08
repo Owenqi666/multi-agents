@@ -10,13 +10,105 @@ from test_web_project_flow import _get, _job, _request
 from test_web_project_resources import _repository
 from test_web_workspace import _serve
 
+from multi_agent.cli.planning_evidence import bind_planning_task
 from multi_agent.cli.task_inputs import freeze_project_rules
 from multi_agent.core.planning import PlanningInput, PlanningRequest
+from multi_agent.core.task_execution import task_execution_hash
 from multi_agent.store.project_store import ProjectStore
 from multi_agent.web.resources import _task_attempt_evidence
 from multi_agent.web.workspace import Workspace
 
 workflow = helpers.workflow
+
+
+def test_top_level_dispatch_is_checked_before_queue_for_single_and_batch(workflow):
+    workflow.database = workflow.base / "reviews.sqlite3"
+    args = list(helpers.plan_arguments(workflow))
+    middle_plan = helpers.successful(*args)["planning_run_id"]
+    args[args.index("--draft") + 1] = "claude-fable-5-2"
+    args[args.index("--directory") + 1] = workflow.base / "fable-planning"
+    top = helpers.successful(*args)
+    plan = top["planning_run_id"]
+    executables = {k: str(v) for k, v in workflow.executables.items()}
+    executables["claude"] = str(
+        helpers.executable(
+            workflow,
+            "claude",
+            "implementation",
+            task_hash=task_execution_hash(top["card"]),
+            writes={"frontend/status.js": helpers.FIXED_BYTES.hex()},
+        )
+    )
+    opus = {"provider": "claude-code", "model": "claude-opus-5-5", "effort": "high"}
+    sonnet = opus | {"model": "claude-sonnet-5-5"}
+    terra = {"provider": "codex", "model": "gpt-6.1-terra", "effort": "low"}
+    with _serve(workflow.repository, workflow.base, executables) as service:
+        limits = _get(service, f"resources/plan/{plan}?implementation=1")["data"][
+            "implementation_limits"
+        ]
+        assert limits == {
+            "allowed_models": ["claude-opus-5-5"],
+            "default_requires_override": True,
+        }
+        assert (
+            "implementation_limits"
+            not in _get(service, f"resources/plan/{middle_plan}?implementation=1")[
+                "data"
+            ]
+        )
+        for action, fields in (
+            ("task.run", {"planning_run_id": plan}),
+            (
+                "task.run",
+                {
+                    "planning_run_id": plan,
+                    "implementation": sonnet,
+                    "implementation_template": "v1",
+                },
+            ),
+            (
+                "task.run",
+                {
+                    "planning_run_id": plan,
+                    "implementation": opus,
+                    "fallbacks": [terra],
+                    "implementation_template": "v2",
+                },
+            ),
+            (
+                "task.run_batch",
+                {
+                    "planning_run_ids": [middle_plan, plan],
+                    "implementation_template": "v1",
+                    "implementation_templates": {plan: "v2"},
+                },
+            ),
+        ):
+            status, _ = _request(
+                service, "POST", "/api/jobs", {"action": action, "args": fields}
+            )
+            assert status == 409
+        assert _get(service, "jobs")["items"] == []
+        with ProjectStore.open_readonly(workflow.database) as store:
+            assert all(
+                store.load_planning(i).bound_task_run_id is None
+                for i in [middle_plan, plan]
+            )
+        with ProjectStore(workflow.database) as store:
+            bind_planning_task(
+                store, plan, "bound-before-dispatch", "2026-11-30T00:00:00Z"
+            )
+        bound = _get(service, "resources/task/bound-before-dispatch?implementation=1")[
+            "data"
+        ]
+        assert bound["implementation_limits"] == limits
+        ok = _job(service, "task.run", planning_run_id=plan, implementation=opus)[
+            "result"
+        ]
+        assert ok["verification"] == "verified"
+        request = ok["attempts"][0]["request"]
+        assert request["decision"]["choice"] == opus
+        assert request["template_selection"]["planner_model"] == "claude-fable-5-2"
 
 
 def test_standalone_dispatch_rejects_unverified_and_foreign_plans(workflow, tmp_path):

@@ -840,6 +840,7 @@ async def _execute(
     intent: asyncio.Event,
     stop: asyncio.Event | None,
     *,
+    template_version: str | None = None,
     rework_from: str | None = None,
     batch: TaskLaunchBatch | None = None,
 ) -> _Outcome:
@@ -859,6 +860,7 @@ async def _execute(
                 directory=directory,
                 policy=policy,
                 dispatch_policy=dispatch_policy,
+                template_version=template_version,
                 unavailable=unavailable,
                 batch=batch,
             )
@@ -921,6 +923,7 @@ async def execute_task_attempt(
     directory: Path,
     policy: TaskExecutionPolicy | None = None,
     dispatch_policy: TaskDispatchPolicy | None = None,
+    template_version: str | None = None,
     unavailable: frozenset[tuple[str, str]] = frozenset(),
     stop: asyncio.Event | None = None,
     rework_from: str | None = None,
@@ -931,6 +934,8 @@ async def execute_task_attempt(
         raise ValueError("rework cannot override execution or dispatch policy")
     if rework_from is not None and batch is not None:
         raise ValueError("rework requires an individual launch")
+    if rework_from is not None and template_version is not None:
+        raise ValueError("rework uses its own frozen review template")
     intent = asyncio.Event()
     worker = _task(
         _execute(
@@ -944,6 +949,7 @@ async def execute_task_attempt(
             unavailable,
             intent,
             stop,
+            template_version=template_version,
             rework_from=rework_from,
             batch=batch,
         )

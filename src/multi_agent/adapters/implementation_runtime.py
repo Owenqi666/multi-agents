@@ -127,6 +127,16 @@ class ImplementationRuntimeAdapter(RuntimeAdapter):
             if is_init:
                 raise _policy_failure("Claude returned duplicate implementation init")
             return
+        # Claude Code can redraw its UI before reporting the session policy.
+        # This metadata-only message produces no adapter event or authorization.
+        if (
+            message.get("type") == "system"
+            and message.get("subtype") == "ui_invalidate"
+            and message.get("event") == "ui.render"
+            and message.keys() <= {"type", "subtype", "event", "uuid", "session_id"}
+            and all(isinstance(value, str) for value in message.values())
+        ):
+            return
         expected = set(CLAUDE_FILE_TOOLS)
         if self.output_schema is not None:
             expected.add("StructuredOutput")
