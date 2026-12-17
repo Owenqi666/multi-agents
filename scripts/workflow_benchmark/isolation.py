@@ -103,18 +103,15 @@ def provider_bins(job):
         raise ValueError("provider folder must be private and local to this job")
     repo = Path(job["repo"]).resolve()
     root = Path(__file__).resolve()
-    native = {}
     anchor = folder / "setup.json"
-    for provider in ("codex", "claude"):
-        key = provider + "_bin"
-        supplied = Path(job[key]).resolve(strict=True)
-        if supplied == folder / provider:
-            if not anchor.is_file():
-                raise ValueError("wrapped binary has no original setup record")
-            supplied = Path(
-                json.loads(anchor.read_bytes())["native"][provider]
-            ).resolve(strict=True)
-        native[provider] = str(supplied)
+    supplied = Path(job["codex_bin"]).resolve(strict=True)
+    if supplied == folder / "codex":
+        if not anchor.is_file():
+            raise ValueError("wrapped binary has no original setup record")
+        supplied = Path(json.loads(anchor.read_bytes())["native"]["codex"]).resolve(
+            strict=True
+        )
+    native = {"codex": str(supplied)}
     module = folder / "isolation-policy.py"
     source_bytes = root.read_bytes()
     policy = {
@@ -294,7 +291,7 @@ def provider_exec(config):
 
 
 def install_codex_policy(paths, forbidden):
-    """Add the known public immutable paths before production builds/audits S's named profile."""
+    """Protect immutable public paths in each Codex session and independent test."""
     from multi_agent.adapters import codex_isolation
 
     original = codex_isolation.policy_config

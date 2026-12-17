@@ -8,7 +8,8 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from multi_agent.core.review_input import behavior_components
+from multi_agent.core import behavior_history
+from multi_agent.core.review_input import behavior_components, check_repair_binding
 from multi_agent.core.task_execution import task_execution_json
 
 MAX_BEHAVIOR_BYTES = 256 * 1024
@@ -16,29 +17,46 @@ MAX_BEHAVIOR_BYTES = 256 * 1024
 
 def repair_component_summaries(
     packets: list[dict[str, Any]],
+    *,
+    include_ordinary: bool = False,
 ) -> list[dict[str, Any]] | None:
-    """Retain each targeted probe's own rows when receipts concatenate their checks."""
-    if not any(
+    """Retain each probe's own rows when receipts concatenate their checks."""
+    if not include_ordinary and not any(
         "repair_obligations" in part for p in packets for part in behavior_components(p)
     ):
         return None
     components = []
     offset = 0
     for packet in packets:
-        for part in behavior_components(packet):
+        parts = tuple(behavior_components(packet, for_repair=True))
+        children = packet.get("component_evidence", ())
+        nested = any("component_evidence" in child for child in children)
+        for part in parts:
+            check_repair_binding(part)
             summary = {
                 k: v
                 for k, v in part.items()
                 if k
                 not in (
                     "checks",
+                    "repair_check_slice",
                     "acceptance_coverage",
                     "prior_criterion_review",
                 )
             }
-            if "repair_obligations" in part:
-                first, last = part.get("repair_check_slice", (0, len(packet["checks"])))
+            if (
+                children
+                and "checks" in part
+                and ("repair_check_slice" not in part or nested)
+            ):
+                # An inline component owns only its explicit rows. Nested slices
+                # are relative to their immediate parent, not the outer packet.
+                summary["checks"] = part["checks"]
+            elif children and "repair_check_slice" in part:
+                first, last = part["repair_check_slice"]
                 summary["repair_check_slice"] = [offset + first, offset + last]
+            elif "repair_obligations" in part or (include_ordinary and len(parts) == 1):
+                summary["repair_check_slice"] = [offset, offset + len(packet["checks"])]
             components.append(summary)
         offset += len(packet["checks"])
     return components
@@ -170,14 +188,7 @@ def decode_behavior_evidence(raw: object, candidate: str) -> dict[str, Any]:
 
 
 def cited_contract(citation: object) -> bool:
-    return (
-        isinstance(citation, dict)
-        and all(
-            isinstance(citation.get(k), str) and citation[k].strip()
-            for k in ("label", "quote", "sha256")
-        )
-        and re.fullmatch(r"[a-f0-9]{64}", citation["sha256"]) is not None
-    )
+    return behavior_history.cited_contract(citation)
 
 
 def read_behavior_evidence(path: Path, candidate: str) -> dict[str, Any]:
@@ -185,4 +196,9 @@ def read_behavior_evidence(path: Path, candidate: str) -> dict[str, Any]:
         data = stream.read(MAX_BEHAVIOR_BYTES + 1)
     if len(data) > MAX_BEHAVIOR_BYTES:
         raise ValueError("behavior evidence exceeds the packet byte limit")
-    return decode_behavior_evidence(json.loads(data), candidate)
+    packet = decode_behavior_evidence(json.loads(data), candidate)
+    # Only new submissions are subject to this preflight. Old receipts remain
+    # readable for audit and explicit correction, without granting eligibility.
+    for part in behavior_components(packet, for_repair=True):
+        check_repair_binding(part)
+    return packet

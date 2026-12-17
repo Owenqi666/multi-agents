@@ -260,3 +260,161 @@ def test_delegated_view_does_not_invent_missing_or_reused_evidence(stage, monkey
     swapped = show()
     assert swapped["test_attempt"] is None and swapped["test_evidence_hash"] is None
     assert not swapped["tests_passed"] and not swapped["review_satisfied"]
+
+
+def test_registration_transaction_compares_typed_scenarios(stage):
+    repository, _, _, _, record, _ = stage
+    candidate = record("registration")
+    base = {
+        "integration_id": candidate.integration_id,
+        "candidate": candidate.result.commit,
+        "version": 1,
+        "scenarios": [{"id": "value", "expected": [True], "probe_sha256": "a" * 64}],
+        "rows": [],
+    }
+    changed = {**base, "scenarios": [{**base["scenarios"][0], "expected": [1]}]}
+    with ProjectIntegrationStore(repository.parent / "evidence.sqlite3") as store:
+        store.register_acceptance_plan(candidate.integration_id, base, None)
+        saved = store.acceptance_plan(candidate.integration_id)
+        with pytest.raises(ValueError, match="cannot replace"):
+            store.register_acceptance_plan(candidate.integration_id, changed, saved)
+        with pytest.raises(ValueError, match="changed concurrently"):
+            store.register_acceptance_plan(
+                candidate.integration_id,
+                {**base, "required_probes": ["b" * 64]},
+                {**saved, "plan": changed},
+            )
+        current = store.acceptance_plan(candidate.integration_id)
+        assert current["registered_ns"] == saved["registered_ns"]
+        assert current["plan"]["scenarios"][0]["expected"][0] is True
+
+
+@pytest.mark.parametrize("changed", ["test_evidence_hash", "test_attempt", "status"])
+def test_stage_requires_the_reviewers_to_have_seen_the_same_suite(
+    stage, monkeypatch, changed
+):
+    _, _, _, _, record, show = stage
+    selected = record("current")
+    evidence = _recorded_evidence(selected)
+    tests = {
+        "executed_by_workbench": True,
+        "status": "passed",
+        "test_evidence_hash": evidence["test"]["evidence_hash"],
+        "test_attempt": evidence["test"]["attempt"],
+    }
+    evidence["reviews"][-1]["assessment"]["tests"] = tests
+    monkeypatch.setattr(
+        project_integration, "verification_view", lambda *args, **kwargs: evidence
+    )
+    assert show()["review_satisfied"]
+    tests[changed] = {
+        "test_evidence_hash": "prior",
+        "test_attempt": 1,
+        "status": "failed",
+    }[changed]
+    assert not show()["review_satisfied"]
+
+
+def _seed_rework(store, root, source, child):
+    """Seed graph edges only. The source test and review are foreign-key stubs."""
+    from multi_agent.core.state import RoundState, SeatConfig, SeatState
+
+    store.save_snapshot(source, {})
+    seat = SeatState(SeatConfig("independent", "codex", "model", "high"))
+    store.create_review(source, RoundState(source, "review", (seat,)), {})
+    with store._connection as db:
+        db.execute(
+            """INSERT INTO integration_test_attempts
+               (integration_id, attempt, request_payload) VALUES (?, 1, '{}')""",
+            (source,),
+        )
+        db.execute(
+            """INSERT INTO integration_review_links
+               (round_id, integration_id, test_attempt, directory, directory_identity)
+               VALUES (?, ?, 1, ?, '[1,2]')""",
+            (source, source, source),
+        )
+        db.execute(
+            """INSERT INTO integration_reworks
+               (rework_id, lineage_id, source_id, review_round_id, child_id,
+                request_payload, result_payload, process_stopped)
+               VALUES (?, ?, ?, ?, ?, '{}', ?, ?)""",
+            (
+                source,
+                root,
+                source,
+                source,
+                child,
+                "{}" if child else None,
+                1 if child else None,
+            ),
+        )
+
+
+def test_stage_reports_the_direct_repair_parent_after_two_revisions(stage):
+    repository, _, _, _, record, show = stage
+    for identifier in ("original", "middle", "latest"):
+        record(identifier)
+    with ProjectIntegrationStore(repository.parent / "evidence.sqlite3") as store:
+        _seed_rework(store, "original", "original", "middle")
+        _seed_rework(store, "original", "middle", "latest")
+        assert store.integration_ancestry("latest") == ("latest", "middle", "original")
+
+    current = show()
+    assert current["integration_id"] == "latest"
+    evidence = current["evidence"]
+    assert evidence["rework"]["lineage_id"] == "original"
+    assert evidence["rework"]["source_id"] == "middle"
+    assert evidence["rework_parent_id"] == "middle"
+    assert evidence["rebased_from"] is None
+    assert not current["tests_passed"] and not current["review_satisfied"]
+
+
+def test_pending_followup_does_not_resurrect_a_superseded_ancestor(stage):
+    repository, _, _, _, record, _ = stage
+    original = record("original")
+    record("rebased")
+    record("fixed")
+    with ProjectIntegrationStore(repository.parent / "evidence.sqlite3") as store:
+        with store._connection as db:
+            db.execute("INSERT INTO integration_rebases VALUES ('rebased', 'original')")
+        for source, child in (("rebased", "fixed"), ("fixed", None)):
+            _seed_rework(store, "original", source, child)
+            with pytest.raises(ValueError, match="superseded by revision fixed"):
+                store.require_current_integration_revision("original")
+            evidence = project_integration.verification_view(
+                store, original, target_current=True
+            )
+            assert evidence["superseded_by"] == "fixed"
+
+        pending = store.integration_rework("fixed")
+        assert pending is not None and pending["source_id"] == "fixed"
+        assert pending["child_id"] is None and pending["result"] is None
+        assert store.integration_rework_parent("fixed") == "rebased"
+        assert store.integration_rework_parent("rebased") is None
+        assert store.integration_rework_parent("original") is None
+
+
+def test_advanced_target_requires_the_exact_original_receipt(stage, monkeypatch):
+    _, _, _, _, record, show = stage
+    selected = record("accepted")
+    evidence = _recorded_evidence(selected)
+    review = evidence["reviews"][-1]
+    review["source_current"] = False
+    monkeypatch.setattr(
+        project_integration, "verification_view", lambda *args, **kwargs: evidence
+    )
+    assert not show()["review_satisfied"]
+    suite = evidence["test"]
+    receipt = {
+        "candidate": suite["candidate"],
+        "test_evidence_hash": suite["evidence_hash"],
+        "test_attempt": suite["attempt"],
+        "review_round_id": review["round_id"],
+        "snapshot_id": review["snapshot_id"],
+    }
+    evidence["acceptance"] = receipt
+    assert show()["review_satisfied"]
+    for key in receipt:
+        evidence["acceptance"] = {**receipt, key: "other"}
+        assert not show()["review_satisfied"]

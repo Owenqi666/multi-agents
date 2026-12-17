@@ -191,14 +191,18 @@ def capture_planning_policy(
     grace: float,
 ) -> PlanningExecutionPolicy:
     """Read executable identity and bytes; never execute a version or login check."""
-    if set(executables) != set(_PROVIDERS) or set(max_attempts) != set(_PROVIDERS):
-        raise ValueError("policy must configure exactly claude and codex")
+    if (
+        set(executables) not in ({"codex"}, set(_PROVIDERS))
+        or executables.keys() != max_attempts.keys()
+    ):
+        raise ValueError("policy must configure codex, optionally with legacy claude")
     return PlanningExecutionPolicy(
         tuple(
             _capture_executable(
                 provider, Path(executables[provider]), max_attempts[provider]
             )
             for provider in _PROVIDERS
+            if provider in executables
         ),
         _positive(timeout, "timeout"),
         _positive(grace, "grace"),
@@ -213,13 +217,14 @@ def _validate_policy(policy: PlanningExecutionPolicy) -> None:
     if not isinstance(policy.providers, tuple):
         raise TypeError("policy providers must be an immutable tuple")
     if (
-        len(policy.providers) != 2
+        len(policy.providers) not in (1, 2)
         or any(
             not isinstance(item, PlanningProviderPolicy) for item in policy.providers
         )
-        or {item.provider for item in policy.providers} != set(_PROVIDERS)
+        or tuple(sorted(item.provider for item in policy.providers))
+        not in (("codex",), _PROVIDERS)
     ):
-        raise ValueError("policy must configure exactly claude and codex")
+        raise ValueError("policy must configure codex, optionally with legacy claude")
     for item in policy.providers:
         path = _canonical(Path(_string(item.executable, "executable", nonempty=True)))
         if not Path(item.executable).is_absolute():

@@ -3,17 +3,22 @@
 import json
 from collections.abc import Callable, Iterator
 from functools import cache
-from typing import Any
+from typing import Any, NotRequired, TypedDict
 from urllib.parse import quote
 
 from multi_agent.cli.integration_cli import _view as integration_view
 from multi_agent.cli.integration_verification import verification_view
-from multi_agent.cli.project_stage import _prerequisite_run, stage_view
+from multi_agent.cli.project_stage import (
+    _prerequisite_run,
+    continued_prerequisites,
+    stage_view,
+)
 from multi_agent.cli.runner import confirmation_seats
+from multi_agent.cli.scratch_prerequisite import scratch_acceptance_view
 from multi_agent.cli.snapshot import _common_directory
 from multi_agent.cli.task_candidates import inspect_task_candidate
 from multi_agent.cli.task_cli import _ERRORS
-from multi_agent.cli.task_review_cli import view_task_review
+from multi_agent.cli.task_review_cli import needs_fresh_task_review, view_task_review
 from multi_agent.cli.task_test_cli import _existing_lease, view_task_test
 from multi_agent.core.integration import IntegrationConflict
 from multi_agent.core.state import AttemptStatus, RoundState, RoundStatus, round_status
@@ -26,7 +31,18 @@ from .gate import ReadGate
 from .jobs import EnvironmentJobs
 from .workspace import Workspace
 
-type Item = dict[str, str]
+
+class Item(TypedDict):
+    kind: str
+    id: str
+    label: str
+    reason: str
+    detail: str
+    href: str
+    execution_incomplete: NotRequired[bool]
+    unresolved_confirmation_review_id: NotRequired[str]
+
+
 type StageProof = Callable[[str], bool]
 
 _ROUTES = {
@@ -126,6 +142,9 @@ def _goals(
     )
     for identifier, project, goal, error, plan_id, document in rows:
         if document:
+            # A partial read cannot check an inherited stage. Do not suggest
+            # restarting it while its delivery is temporarily unavailable.
+            pending = store.continued_stage_ids(plan_id) if not live else set()
             claimed = {
                 row[0]
                 for row in store._connection.execute(
@@ -133,10 +152,31 @@ def _goals(
                     (plan_id,),
                 )
             }
+            carried = continued_prerequisites(store, plan_id, claimed) if live else {}
+            satisfied = {
+                key
+                for key, source in carried.items()
+                if source.receipt is not None
+                or (
+                    source.local_goal_id is not None
+                    and stage_passed(source.run.stage_run_id)
+                )
+            }
             for stage in json.loads(document)["stages"]:
                 stage_id = stage["stage_id"]
-                if stage_id in claimed or not all(
-                    live and delivered(plan_id, dep) for dep in stage["depends_on"]
+                if (
+                    stage_id in claimed
+                    or stage_id in pending
+                    or stage_id in satisfied
+                    or not all(
+                        live
+                        and (
+                            dep in satisfied
+                            if dep in carried
+                            else delivered(plan_id, dep)
+                        )
+                        for dep in stage["depends_on"]
+                    )
                 ):
                     continue
                 item = _item(
@@ -421,14 +461,37 @@ def _task_reviews(
             continue
         view = view_task_review(workspace.database, identifier)
         current_rounds[task] = view["current_eligible"]
-        if not view["source_current"]:
+        if needs_fresh_task_review(view):
+            item = _item(
+                "task",
+                task,
+                label,
+                "review_task",
+                "Execution evidence is incomplete. Start a fresh review on the same test attempt.",
+            )
+            item["execution_incomplete"] = True
+            yield item
+            continue
+        unresolved = view.get("unresolved_confirmation_review_id")
+        if not view["source_current"] and not unresolved:
             continue
         status = _current_review_status(store, view, label, in_progress)
         decision = view["assessment"]["status"]
-        if status == RoundStatus.INCOMPLETE:
+        # Retrying this round cannot answer another review's confirmation.
+        if (
+            status == RoundStatus.INCOMPLETE
+            and not view.get("execution_incomplete")
+            and unresolved in (None, identifier)
+        ):
             reason, detail = (
                 "review_incomplete",
                 "Inspect the incomplete review and retry the missing seats.",
+            )
+        elif unresolved:
+            identifier = unresolved
+            reason, detail = (
+                "review_decision",
+                "Inspect the unresolved cross-confirmation on this candidate.",
             )
         elif status == RoundStatus.READY_FOR_ASSESSMENT and decision in {
             "needs_rework",
@@ -436,11 +499,13 @@ def _task_reviews(
         }:
             reason, detail = (
                 "review_decision",
-                "Inspect the current task review and choose confirmation or rework.",
+                "Inspect the current task review and test results.",
             )
         else:
             continue
         item = _item("review", identifier, label, reason, detail)
+        if unresolved and reason == "review_decision":
+            item["unresolved_confirmation_review_id"] = unresolved
         item["href"] = f"/tasks/{quote(task, safe='')}"
         yield item
 
@@ -479,6 +544,22 @@ def _integration_reason(
         return "inspect_tests", "The recorded test evidence could not be verified."
     current = next((r for r in reversed(view["reviews"]) if r["source_current"]), None)
     if not current:
+        if view["reviews"]:
+            latest = view["reviews"][-1]
+            reasons = (latest.get("assessment") or {}).get("reasons", [])
+            if (
+                latest.get("confirmation_round_id")
+                and "confirmation_round_incomplete" in reasons
+            ):
+                return (
+                    "review_incomplete",
+                    "Inspect the original confirmation and its missing seats before reviewing again.",
+                )
+        if view.get("unresolved_confirmation_round_id"):
+            return (
+                "review_decision",
+                "Inspect the unresolved cross-confirmation on these files before reviewing again.",
+            )
         return "review_integration", "Choose reviewers for this tested candidate."
     status = _current_review_status(store, current, label, in_progress)
     if status == RoundStatus.IN_PROGRESS:
@@ -669,6 +750,11 @@ def read_attention(
             @cache
             def stage_passed(identifier: str) -> bool:
                 stage = store.load_stage(identifier)
+                if stage.scratch_identity is not None:
+                    view = scratch_acceptance_view(
+                        store, workspace.database, identifier
+                    )
+                    return bool(view["scratch_acceptance_sha256"])
                 return bool(
                     stage_view(store, workspace.database, stage)["review_satisfied"]
                 )

@@ -9,6 +9,7 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, cast
 
+from multi_agent.adapters.codex_isolation import SUPPORTED_VERSIONS
 from multi_agent.adapters.ownership import RuntimeOwnershipReceipt
 from multi_agent.adapters.test_isolation import PROFILE, test_policy_config
 from multi_agent.adapters.test_runtime import TestCommandResult
@@ -43,7 +44,6 @@ from .task_test_context import TaskTestLaunch, _inspect_context
 from .task_test_inputs import prepare_task_test_input
 from .workspaces import ExecutorLease
 
-_VERSION = "codex-cli 0.169.0"
 _LIMITATIONS = {
     "command_group_gone": None,
     "all_descendants_stopped": None,
@@ -249,7 +249,7 @@ def _runtime_qualified(
         and isinstance(value["exit_code_provenance"], str)
         and value["exit_code_provenance"]
         and isinstance(environment, dict)
-        and environment.get("cli_version") == _VERSION
+        and environment.get("cli_version") in SUPPORTED_VERSIONS
         and not value["timeout_observed"]
         and not value["cancel_accepted"]
         and not value["output_limit_reached"]
@@ -304,7 +304,9 @@ def _audit_matches(
         or not isinstance(audit, dict)
         or "requirements" not in audit
         or audit["requirements"] is not None
-        or observed.get("version") != _VERSION
+        or observed.get("version") not in SUPPORTED_VERSIONS
+        or observed.get("version")
+        != (value.get("environment") or {}).get("cli_version")
     ):
         return False
     root = receipt.isolations[0].root

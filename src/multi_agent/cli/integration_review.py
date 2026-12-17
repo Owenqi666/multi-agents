@@ -1,16 +1,18 @@
 """Freeze and verify a review of the exact tested integration candidate."""
 
 from collections.abc import Iterable, Mapping
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
-from multi_agent.core.events import Completed, thaw_json
 from multi_agent.core.integration import IntegrationMember, IntegrationRecord
 from multi_agent.core.path_patterns import path_matches
+from multi_agent.core.reports import require_executed_seats
 from multi_agent.core.review_input import ExecutedCommand, IntegrationReviewInput
 from multi_agent.core.snapshot import FrozenSnapshot
-from multi_agent.core.state import Disposition, RoundState, RoundStatus, round_status
+from multi_agent.core.state import RoundState
 from multi_agent.store import ReviewStore
+from multi_agent.store.planning_store import PlanningStore
 
 from . import runner
 from .prompt import (
@@ -23,6 +25,7 @@ from .prompt import (
 from .review_inputs import decode_review_input
 from .snapshot import _path, freeze_repository
 from .task_inputs import RULES_PATH
+from .workspaces import is_protected_path
 
 
 def _test_change_paths(
@@ -71,6 +74,8 @@ def prepare_integration_review(
     test_attempt: int,
     test_evidence_hash: str,
     commands: tuple[ExecutedCommand, ...],
+    *,
+    store: PlanningStore | None = None,
 ) -> IntegrationReviewInput:
     """Freeze the integration diff, member contracts and qualified test evidence."""
     from .integration_cli import inspect_integration_candidate
@@ -97,6 +102,14 @@ def prepare_integration_review(
         test_evidence_hash=test_evidence_hash,
         commands=commands,
         members=record.members,
+        user_declarations=store.review_declarations(
+            tuple(
+                (member.task_run_id, member.planning_run_id, member.task_input)
+                for member in record.members
+            )
+        )
+        if store is not None
+        else None,
         test_change_paths=_test_change_paths(source, commands),
     )
     decode_review_input(value.to_dict(), expected_id=value.snapshot_id)
@@ -108,23 +121,9 @@ def prepare_integration_review(
 def _inspect_seat_executions(
     store: ReviewStore, round_id: str, state: RoundState, *, kind: str
 ) -> None:
-    completed = {
-        (envelope.seat, envelope.attempt): envelope.event.result
-        for envelope, disposition in store.load_history(round_id)
-        if disposition == Disposition.APPLIED and isinstance(envelope.event, Completed)
-    }
-    executions = cast(dict[str, Any], thaw_json(store.load_execution(round_id)))
-    for seat in state.seats:
-        current = seat.attempts[-1]
-        receipt = executions.get(seat.config.key, {}).get(str(current.number), {})
-        if (
-            completed.get((seat.config.key, current.number)) != current.result
-            or receipt.get("workspace_unchanged") is not True
-            or "completion_unconfirmed" in receipt
-        ):
-            raise ValueError(
-                f"integration {kind} seat {seat.config.key} has no qualified current execution"
-            )
+    require_executed_seats(
+        state, store.load_history(round_id), store.load_execution(round_id), kind=kind
+    )
 
 
 def _review_parent(
@@ -134,8 +133,17 @@ def _review_parent(
 ) -> RoundState:
     state = store.load_round(round_id)
     metadata = runner.metadata_for(store, round_id)
+    expected_id = expected.snapshot_id
     if (
-        state.snapshot_id != expected.snapshot_id
+        expected.user_declarations
+        and state.snapshot_id != expected_id
+        and state.snapshot_id == replace(expected, user_declarations=None).snapshot_id
+    ):
+        raise ValueError(
+            "start a fresh integration review to include the frozen user declarations"
+        )
+    if (
+        state.snapshot_id != expected_id
         or state.prompt_template_version
         != runner._review_protocol(
             expected, frozen_version=state.prompt_template_version
@@ -146,8 +154,6 @@ def _review_parent(
         raise ValueError(
             "review does not refer to the current integration test evidence"
         )
-    if round_status(state) != RoundStatus.READY_FOR_ASSESSMENT:
-        raise ValueError("integration requires a complete executed review")
     _inspect_seat_executions(store, round_id, state, kind="review")
     return state
 
@@ -208,8 +214,6 @@ def inspect_integration_review(
     confirmation_id = store.confirmation_for(round_id)
     if confirmation_id is not None:
         child = _confirmation_state(store, round_id, parent, confirmation_id)
-        if round_status(child) != RoundStatus.READY_FOR_ASSESSMENT:
-            raise ValueError("integration requires a complete executed confirmation")
         _inspect_seat_executions(store, confirmation_id, child, kind="confirmation")
     view = runner.view_round(store, round_id)
     assessment = view["assessment"]
@@ -231,8 +235,12 @@ def inspect_integration_review(
         )
         view["acceptance_evidence"] = gate
     if require_ready:
-        from .acceptance_evidence import refusal
+        from .acceptance_evidence import current_command_witnesses, refusal
 
+        if not current_command_witnesses(frozen.get("behavior_evidence"), expected):
+            raise ValueError(
+                "behavior observations differ from the current test commands"
+            )
         reason = refusal(
             gate,
             behavior_passed=expected.behavior_passed,
@@ -274,7 +282,7 @@ def check_rework_paths(
                 f"rework path {path!r} is already delivered by other members "
                 f"({', '.join(other_owners)})"
             )
-        if any(path_matches(path, pattern) for pattern in protected):
+        if is_protected_path(path, protected):
             raise ValueError(f"rework path {path!r} is protected for {task.card.id}")
         if not any(path_matches(path, pattern) for pattern in task.card.write_scope):
             raise ValueError(

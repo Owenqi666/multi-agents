@@ -5,25 +5,39 @@
 // - locking reads go out one at a time, never in parallel;
 // - other records may be re-read while a job runs, at most every 5 seconds.
 
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { jobs, useJobs } from './jobs';
 
 export interface ReadState<T> {
   data: T | null;
   /** When data was read (ISO). */
   readAt: string | null;
-  /** True when what is shown is older than the record, because the lock was held. */
+  /** The last read was held, or failed with an older copy still available. */
   stale: boolean;
   error: unknown;
   loading: boolean;
+  reload?: () => void;
 }
 
 interface Cached {
   data: unknown;
   readAt: string;
+  sequence: number;
 }
 
 const cache = new Map<string, Cached>();
+let sequence = 0;
+
+function snapshot<T>(key: string | null, loading: boolean, held = false, error: unknown = null): ReadState<T> {
+  const cached = key ? cache.get(key) : undefined;
+  return {
+    data: (cached?.data as T | undefined) ?? null,
+    readAt: cached?.readAt ?? null,
+    stale: held || (!!cached && error !== null),
+    loading,
+    error,
+  };
+}
 
 // Reads in flight, so actions can wait until the page shows the state after a job instead of
 // offering a button from the reading before it.
@@ -53,8 +67,9 @@ export function lockBusy(value: unknown): boolean {
 
 export interface ReadOptions {
   locking: boolean;
-  /** Re-read every so often while a job runs (non-locking reads only). */
-  pollWhileJob?: boolean;
+  /** Poll non-locking reads during jobs. 'refresh' also marks the read as loading
+   *  until the newest poll answers, for views that list currently available actions. */
+  pollWhileJob?: boolean | 'refresh';
   /** Skip the read entirely (missing id, collapsed panel). */
   enabled?: boolean;
 }
@@ -73,45 +88,51 @@ export function useRead<T>(key: string | null, fetcher: () => Promise<T>, opts: 
   // From the click that submits a job until it ends, the lock may be taken at any moment.
   const locked = active !== null || submitting !== null;
   const enabled = (opts.enabled ?? true) && key !== null;
-  const cached = key ? cache.get(key) : undefined;
-  const [state, setState] = useState<ReadState<T>>({
-    data: (cached?.data as T | undefined) ?? null,
-    readAt: cached?.readAt ?? null,
-    stale: false,
-    error: null,
-    loading: false,
-  });
   const fetchRef = useRef(fetcher);
   fetchRef.current = fetcher;
   const [nonce, setNonce] = useState(0);
+  // A key change takes effect during render. Even one frame of the previous record
+  // under a new URL could put its draft or approval next to the wrong candidate.
+  const request = useMemo(() => ({ key: enabled ? key : null }), [key, enabled, booting, locked, generation, nonce, opts.locking, opts.pollWhileJob]);
+  const [result, setResult] = useState<{ request: typeof request; state: ReadState<T> }>();
+  const state = result?.request === request ? result.state : snapshot<T>(request.key, enabled);
 
   useEffect(() => {
-    if (!enabled || !key) return;
+    const key = request.key;
+    if (!key || booting) return;
     let alive = true;
+    let pending = 0;
+    let lastReply = 0;
+    let latest = 0;
+    const refresh = opts.pollWhileJob === 'refresh';
     const fetch = fetchRef.current;
-    const fromCache = (): void => {
-      const c = cache.get(key);
-      setState((s) => ({ ...s, data: (c?.data as T | undefined) ?? null, readAt: c?.readAt ?? null, stale: true, loading: false }));
-    };
+    const publish = (state: ReadState<T>) => setResult({ request, state });
     const run = async (): Promise<void> => {
-      if (opts.locking && locked) { fromCache(); return; }
-      if (booting) return;
-      setState((s) => ({ ...s, loading: true }));
+      if (opts.locking && locked) { publish(snapshot<T>(key, false, true)); return; }
+      if (refresh && latest) publish(snapshot<T>(key, true));
+      const ticket = ++sequence;
+      latest = ticket;
+      pending++;
       setInflight(1);
       try {
         // A locking read waits its turn in the queue; if a job started meanwhile it is not sent.
         const value = await (opts.locking ? readWithLock<T>(() => alive ? fetch() : Promise.resolve(HELD)) : fetch());
-        if (!alive) return;
-        if (value === HELD || lockBusy(value)) { fromCache(); return; }
-        const readAt = new Date().toISOString();
-        cache.set(key, { data: value, readAt });
-        setState({ data: value, readAt, stale: false, error: null, loading: false });
+        if (!alive || ticket < lastReply) return;
+        lastReply = ticket;
+        const held = value === HELD || lockBusy(value);
+        if (!held && ticket > (cache.get(key)?.sequence ?? 0)) {
+          cache.set(key, { data: value, readAt: new Date().toISOString(), sequence: ticket });
+        }
+        publish(snapshot<T>(key, refresh && ticket < latest, held));
       } catch (error) {
-        if (!alive) return;
-        const c = cache.get(key);
-        setState({ data: (c?.data as T | undefined) ?? null, readAt: c?.readAt ?? null, stale: !!c, error, loading: false });
+        if (!alive || ticket < lastReply) return;
+        lastReply = ticket;
+        publish(snapshot<T>(key, refresh && ticket < latest, false, error));
       } finally {
-        setInflight(-1);
+        if (alive) {
+          pending--;
+          setInflight(-1);
+        }
       }
     };
     void run();
@@ -119,16 +140,17 @@ export function useRead<T>(key: string | null, fetcher: () => Promise<T>, opts: 
     if (opts.pollWhileJob && !opts.locking && locked) timer = setInterval(() => void run(), POLL_MS);
     return () => {
       alive = false;
+      if (pending) setInflight(-pending);
       if (timer) clearInterval(timer);
     };
-  }, [key, enabled, booting, locked, generation, nonce, opts.locking, opts.pollWhileJob]);
+  }, [request, booting, locked, opts.locking, opts.pollWhileJob]);
 
   return { ...state, reload: () => setNonce((n) => n + 1) };
 }
 
 /** Keep a value next to the reads, under its own key; it is forgotten together with them. */
 export function remember<T>(key: string, data: T): void {
-  cache.set(key, { data, readAt: new Date().toISOString() });
+  cache.set(key, { data, readAt: new Date().toISOString(), sequence: ++sequence });
 }
 
 export function recall<T>(key: string): { data: T; readAt: string } | null {

@@ -103,7 +103,12 @@ if Path("review-input.json").is_file():
     )
     assert same_model.returncode and "independent" in same_model.stderr
     review = (*head, "review-scratch", run, "--seat", "codex", "gpt-6.1-terra", "high")
+    before = cli.successful(*head, "show", run)
+    assert not before.get("scratch_acceptance_sha256")
+    assert not before.get("scratch_acceptance_problem")
     result = cli.successful(*review, code=0 if decision == "ready" else 1)
+    shown = cli.successful(*head, "show", run)
+    assert not shown["review_satisfied"] and not shown["tests_passed"]
     if decision != "ready":
         assert (
             not result["verified"]
@@ -111,8 +116,13 @@ if Path("review-input.json").is_file():
         )
         failed = cli.module_cli(*head, "start", plan["plan_id"], "later", *flags)
         assert failed.returncode and "accepted scratch" in failed.stderr
+        assert shown["scratch_acceptance_problem"] == "review_started"
+        assert not shown.get("scratch_acceptance_sha256")
+        repeat = cli.module_cli(*review)
+        assert repeat.returncode == 2 and "already started" in repeat.stderr
         return
     assert cli.successful(*review) == result and result["baseline"] == workflow.baseline
+    assert shown["scratch_acceptance_sha256"] == result["sha256"]
     assert len(result["files"]) == 2
     config = codex.with_suffix(".json")
     changed = json.loads(config.read_bytes())
@@ -136,3 +146,7 @@ if Path("review-input.json").is_file():
     touched.chmod(0o600)
     touched.write_bytes(b"changed")
     assert cli.module_cli(*review).returncode
+    archived = cli.successful(*head, "show", run)
+    assert archived["scratch_acceptance_sha256"] == result["sha256"]
+    last = archived["leaves"][-1]
+    assert last["scratch_delivery_unavailable"] and not last["scratch_delivery"]

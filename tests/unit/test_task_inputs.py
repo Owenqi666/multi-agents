@@ -9,11 +9,14 @@ import tarfile
 import zipfile
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import yaml
 
+from multi_agent.cli import task_inputs
 from multi_agent.cli.task_inputs import (
+    MissingProjectRules,
     freeze_project_rules,
     load_task_schema,
     parse_project_rules,
@@ -126,6 +129,84 @@ def test_rules_are_read_from_baseline_not_worktree(repository) -> None:
         repo, "rev-parse", f"{baseline}:.multi-agent/rules.yaml"
     )
     assert actual.rules.commands[0].argv == ("pnpm", "--filter", "frontend", "test")
+
+
+def test_rules_read_size_and_oid_in_one_tree_lookup(
+    repository: tuple[Path, str],
+) -> None:
+    repo, baseline = repository
+    with patch.object(subprocess, "run", wraps=subprocess.run) as run:
+        frozen = freeze_project_rules(repo, baseline)
+    commands = [call.args[0] for call in run.call_args_list]
+    assert len(commands) <= 4
+    trees = [cmd for cmd in commands if "ls-tree" in cmd]
+    assert len(trees) == 1 and ("-l" in trees[0] or "--long" in trees[0])
+    assert [cmd[-3:] for cmd in commands if "cat-file" in cmd] == [
+        ["cat-file", "blob", frozen.blob_oid]
+    ]
+    assert frozen.raw_text == RULES
+
+
+def test_rules_check_byte_limit_before_reading_blob(
+    repository: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _ = repository
+    text = "# 中文\r\n" + RULES
+    raw = text.encode("utf-8")
+    (repo / task_inputs.RULES_PATH).write_bytes(raw)
+    git(repo, "add", "--chmod=+x", task_inputs.RULES_PATH)
+    git(repo, "commit", "--quiet", "-m", "executable rules")
+    baseline = git(repo, "rev-parse", "HEAD")
+    monkeypatch.setattr(task_inputs, "MAX_INPUT_BYTES", len(raw))
+    assert freeze_project_rules(repo, baseline).raw_text == text
+    monkeypatch.setattr(task_inputs, "MAX_INPUT_BYTES", len(raw) - 1)
+    with (
+        patch.object(subprocess, "run", wraps=subprocess.run) as run,
+        pytest.raises(ValueError, match="rules blob exceeds byte limit"),
+    ):
+        freeze_project_rules(repo, baseline)
+    assert all("cat-file" not in call.args[0] for call in run.call_args_list)
+
+
+@pytest.mark.parametrize("length", [b"BAD", b"-", b"-1", b"+1", b"1_2"])
+def test_rules_reject_invalid_tree_size_before_reading_blob(
+    repository: tuple[Path, str], length: bytes
+) -> None:
+    repo, baseline = repository
+    oid = git(repo, "rev-parse", f"{baseline}:{task_inputs.RULES_PATH}")
+    record = f"100644 blob {oid} ".encode() + length + b"\t.multi-agent/rules.yaml\0"
+    with (
+        patch.object(task_inputs, "_git", return_value=record) as read,
+        pytest.raises(ValueError, match="rules blob size"),
+    ):
+        freeze_project_rules(repo, baseline)
+    read.assert_called_once()
+
+
+def test_rules_reject_non_utf8_blob(repository: tuple[Path, str]) -> None:
+    repo, _ = repository
+    (repo / task_inputs.RULES_PATH).write_bytes(b"# \xff\n" + RULES.encode())
+    git(repo, "add", task_inputs.RULES_PATH)
+    git(repo, "commit", "--quiet", "-m", "invalid rules encoding")
+    with pytest.raises(ValueError, match="rules must be UTF-8"):
+        freeze_project_rules(repo, "HEAD")
+
+
+@pytest.mark.parametrize("content", [RULES.rstrip(), RULES + "\n"])
+def test_rules_reject_blob_length_mismatch(
+    repository: tuple[Path, str], monkeypatch: pytest.MonkeyPatch, content: str
+) -> None:
+    repo, baseline = repository
+    original = task_inputs._git
+
+    def wrong_content(repo: Path, *args: str) -> bytes:
+        if args[:2] == ("cat-file", "blob"):
+            return content.encode("utf-8")
+        return original(repo, *args)
+
+    monkeypatch.setattr(task_inputs, "_git", wrong_content)
+    with pytest.raises(ValueError, match="rules blob size"):
+        freeze_project_rules(repo, baseline)
 
 
 def test_rules_hash_changes_with_committed_bytes(repository) -> None:
@@ -368,7 +449,7 @@ def test_rules_reject_non_regular_blob(repository, tmp_path: Path, kind: str) ->
             ".multi-agent/rules.yaml",
         )
     git(repo, "commit", "--quiet", "-m", "nonregular rules")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="rules must be a regular Git blob"):
         freeze_project_rules(repo, git(repo, "rev-parse", "HEAD"))
 
 
@@ -376,7 +457,7 @@ def test_missing_rules_and_invalid_baseline_are_rejected(repository) -> None:
     repo, _ = repository
     git(repo, "rm", ".multi-agent/rules.yaml")
     git(repo, "commit", "--quiet", "-m", "remove rules")
-    with pytest.raises(ValueError):
+    with pytest.raises(MissingProjectRules):
         freeze_project_rules(repo, git(repo, "rev-parse", "HEAD"))
     with pytest.raises(ValueError):
         freeze_project_rules(repo, "f" * 40)

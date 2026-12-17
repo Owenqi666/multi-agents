@@ -8,7 +8,7 @@ import { useRead } from '../api/reads';
 import { ApiError, errorText } from '../api/transport';
 import type { Delivery, IntegrationRecord, Job, ReworkEligibility, ReworkOwner } from '../api/types';
 import { actionLabel, timeText } from '../app/labels';
-import { Link, navigate, to } from '../app/router';
+import { Link, match, navigate, to, useLocation } from '../app/router';
 import { ActionButton } from '../components/Action';
 import { Badge, endingText, jobEnding } from '../components/Badge';
 import { readTime } from '../components/LogBlock';
@@ -34,7 +34,9 @@ export function ReworkBlock({ it, enabled }: { it: IntegrationRecord; enabled: b
   const jobRunning = active !== null || submitting !== null;
   const again = <button type="button" className="btn small quiet" onClick={read.reload}>{tx('重新读取')}</button>;
   const e = read.data?.integration_id === id ? read.data : null;
-  if (!e) {
+  const pending = read.loading || read.stale;
+  // A previous empty result must not hide a failed refresh or the way to retry it.
+  if (!e || (pending && !e.eligible && !e.findings?.length)) {
     // A service without this check (an older one, or the recorded demo): nothing to add.
     if (read.error instanceof ApiError && read.error.code === 'not_found') return null;
     if (read.error) return <p className="stale-note problem">{tx('读不到返工资格：{0}', errorText(read.error))} {again}</p>;
@@ -57,13 +59,14 @@ export function ReworkBlock({ it, enabled }: { it: IntegrationRecord; enabled: b
     <div className="round rework-check" role="group" aria-label={tx('返工资格')}>
       <div className="round-head">
         <strong>{tx('返工资格')}</strong>
-        {e.eligible ? <Badge tone="ok">{tx('可以返工')}</Badge> : <Badge tone="muted">{tx('现在不能返工')}</Badge>}
+        {pending ? <Badge tone="warn">{tx('待刷新')}</Badge> :
+          e.eligible ? <Badge tone="ok">{tx('可以返工')}</Badge> : <Badge tone="muted">{tx('现在不能返工')}</Badge>}
         {read.stale && read.readAt ? <span className="stamp">{jobRunning ? tx('作业运行中，这是 {0} 读到的', readTime(read.readAt)) : tx('这是 {0} 读到的，之后没有读到新的', readTime(read.readAt))}</span> : null}
         {read.stale && !jobRunning ? again : null}
       </div>
       {read.stale && !jobRunning && read.error ? <p className="stale-note problem">{tx('读不到返工资格：{0}', errorText(read.error))}</p> : null}
-      {e.eligible && e.owner ? <p className="row">{tx('返工会交给这个成员的实施者：')}<Owner owner={e.owner} /></p> : null}
-      {!e.eligible && e.reason ? <p className="row"><span className="stamp">{tx('不能执行的原因')}</span><span className="task-data">{e.reason}</span></p> : null}
+      {!pending && e.eligible && e.owner ? <p className="row">{tx('返工会交给这个成员的实施者：')}<Owner owner={e.owner} /></p> : null}
+      {!pending && !e.eligible && e.reason ? <p className="row"><span className="stamp">{tx('不能执行的原因')}</span><span className="task-data">{e.reason}</span></p> : null}
       {blockers.length ? (
         <ul className="plain-list" aria-label={tx('阻塞意见的归属')}>
           {blockers.map((b) => (
@@ -80,7 +83,7 @@ export function ReworkBlock({ it, enabled }: { it: IntegrationRecord; enabled: b
       ) : null}
       {e.round_id && !it.rework ? (
         <ActionButton action="integration.rework" primary label={tx('按阻塞意见返工（每条谱系一次）')}
-          disabled={!e.eligible || read.stale} reason={read.stale ? (jobRunning ? tx('等作业结束后重新读取资格。') : tx('先重新读取资格。')) : tx('现在不能返工，原因见上。')}
+          disabled={!e.eligible || pending} reason={pending ? (jobRunning ? tx('等作业结束后重新读取资格。') : tx('先重新读取资格。')) : tx('现在不能返工，原因见上。')}
           args={() => ({ integration_id: e.integration_id, round_id: e.round_id })}
           onSubmitted={() => setRefused(null)}
           onRejected={read.reload}
@@ -105,15 +108,32 @@ export function ReworkBlock({ it, enabled }: { it: IntegrationRecord; enabled: b
   );
 }
 
+function producedChild(job: Job, id: string | undefined): boolean {
+  if (!id || !['integration.rework', 'integration.review', 'integration.retry_review', 'integration.confirm'].includes(job.action)) return false;
+  const result = job.result as { rework?: { child_id?: string | null; source_id?: string }; revision?: { integration_id?: string } } | null;
+  const sources = [job.args?.integration_id, job.result?.integration_id, result?.rework?.source_id].filter((s) => s != null);
+  const parent = sources[0];
+  if (parent === id || sources.some((s) => s !== parent)) return false;
+  // A revision might just be the input integration. Require an explicit child or
+  // a distinct source and revision, and never resolve conflicting receipts by order.
+  const revision = result?.revision?.integration_id;
+  if (result?.rework?.child_id !== undefined) return result.rework.child_id === id && (revision === undefined || revision === id);
+  return typeof parent === 'string' && !!parent && revision === id;
+}
+
 /** Shown on an integration that was opened right after the job whose rework produced it (a
  *  rework, or a review, confirmation or retry that reworked by itself), when that job did
  *  not end as a success: the candidate exists, the checks after it are another matter. */
 export function ReworkOutcome({ jobId }: { jobId: string }) {
+  const { path } = useLocation();
   const read = useRead<Job>(`job/${jobId}`, () => api.job(jobId), { locking: false });
   const job = read.data?.job_id === jobId ? read.data : null;
   if (!job) return null;
   const ending = jobEnding(job);
   if (ending === 'done' || ending === 'unfinished') return null;
+  if (!producedChild(job, match('/integrations/:id', path)?.id)) {
+    return <p className="muted">{tx('无法确认这个作业与当前集成的关系。')} <Link href={to('jobs', job.job_id)}>{tx('查看那个作业')}</Link></p>;
+  }
   const what = actionLabel(job.action);
   // What the rework itself said about stopping, when it said anything.
   const said = (job.result?.rework as { reason?: string } | null | undefined)?.reason ?? null;

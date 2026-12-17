@@ -1,8 +1,8 @@
 // 提出目标 and 需求咨询: write the goal, check what the chosen baseline needs, optionally ask
-// Astra and/or Fable to refine the goal in turn, then confirm it as given or after editing
+// one or two advisors to refine the goal in turn, then confirm it as given or after editing
 // (accepted / edited). The unsubmitted text is kept in this browser per repository.
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { jobs, useJobs } from '../api/jobs';
 import { useRead } from '../api/reads';
@@ -14,35 +14,12 @@ import { Link, navigate, to } from '../app/router';
 import { ActionButton } from '../components/Action';
 import { Badge } from '../components/Badge';
 import { EmptyState } from '../components/EmptyState';
-import { candidatesFor, ModelPicker, requestFrom, type PickerChoice } from '../components/ModelPicker';
+import { EnvironmentHint, RoleModel, requestFrom } from '../components/RoleModel';
 import { ReadFrame } from '../components/ReadNote';
 import { ArtifactLinks, Evidence, Facts, Page, Section, useResource } from './common';
-import { clearSubmitted, draftKey, forgetSent, loadDraft, loadSent, rememberSent, saveDraft } from './goalDraft';
+import { clearSubmitted, draftKey, forgetSent, loadDraft, loadSent, markPending, rememberSent, saveDraft } from './goalDraft';
 import { OnboardingPanel, unresolved, useOnboarding } from './Onboarding';
 import { tx, joinList, pair } from '../i18n';
-
-/** Codex candidates appear only after a successful environment check; offer it, never run it
- *  on page load. */
-export function EnvironmentHint({ ws }: { ws: Workspace | null }) {
-  // A check that has not ended, started here or found again after a reload, holds its button:
-  // the service takes one check per provider at a time.
-  const { environment } = useJobs();
-  if (!ws || ws.read_only) return null;
-  const missing = (['codex', 'claude'] as const).filter((p) => !ws.environments[p]);
-  if (!missing.length) return null;
-  const name = (p: 'codex' | 'claude'): string => (p === 'codex' ? 'Codex' : 'Claude');
-  return (
-    <div className="hint">
-      <p>{missing.includes('codex') ? tx('Astra、Sol、Terra 要等第一次 Codex 环境检查成功后才出现在选择器里。') : tx('Claude 还没有检查过环境，候选用的是工作台的建议值。')}</p>
-      <span className="row">
-        {missing.map((p) => (
-          <ActionButton key={p} action="environment.refresh" args={() => ({ provider: p })} label={tx('检查 {0} 环境', name(p))}
-            disabled={!!environment[p]} reason={tx('正在检查 {0} 环境…', name(p))} />
-        ))}
-      </span>
-    </div>
-  );
-}
 
 function jobId(job: Job, kind: string): string | null {
   return job.resources?.find((r) => r.kind === kind)?.id ?? null;
@@ -53,15 +30,14 @@ function jobId(job: Job, kind: string): string | null {
  *  repository's own draft. */
 function GoalForm({ w, origin }: { w: Workspace; origin: Consultation | null }) {
   const projects = useRead<{ items: RunItem[] }>('runs/project', () => api.runs('project'), { locking: false });
-  const { active } = useJobs();
+  const { active, environment } = useJobs();
   const key = draftKey(w.repository, origin?.consultation_id);
   const [restored] = useState(() => loadDraft(key));
   const [goal, setGoalText] = useState(restored?.goal ?? origin?.original_goal ?? '');
-  const [baseline, setBaseline] = useState(origin?.baseline_commit ?? w.head ?? '');
-  const [projectId, setProjectId] = useState(origin?.project_id ?? '');
-  const [advisors, setAdvisors] = useState<0 | 1 | 2>(1);
-  const [first, setFirst] = useState<PickerChoice | null>(null);
-  const [second, setSecond] = useState<PickerChoice | null>(null);
+  const [baseline, setBaseline] = useState(restored?.pending?.baseline ?? origin?.baseline_commit ?? w.head ?? '');
+  const [projectId, setProjectId] = useState(restored?.pending?.projectId ?? origin?.project_id ?? '');
+  const [advisors, setAdvisors] = useState<0 | 1 | 2>(restored?.pending?.advisors ?? 1);
+  const [unconfirmed, setUnconfirmed] = useState(!!restored?.pending);
   const [dismissed, setDismissed] = useState(false);
   const submitted = useRef('');
   // A goal sent from this form before the page was reloaded: its job is followed to the end.
@@ -69,13 +45,12 @@ function GoalForm({ w, origin }: { w: Workspace; origin: Consultation | null }) 
     const mark = loadSent(key);
     return mark && mark.goal === restored?.goal ? { job_id: mark.job_id, taken: false } : null;
   });
-  const setA = useCallback((v: PickerChoice | null) => setFirst(v), []);
-  const setB = useCallback((v: PickerChoice | null) => setSecond(v), []);
   const onboarding = useOnboarding(baseline, w.head);
 
   // Every edit is stored at once; an untouched text carried in from a consultation is not a draft.
   const setGoal = (text: string): void => {
     setGoalText(text);
+    setUnconfirmed(false);
     saveDraft(key, origin && text === origin.original_goal ? '' : text);
   };
   // Called once the service holds the goal or the consultation: drop the draft that was sent.
@@ -118,9 +93,16 @@ function GoalForm({ w, origin }: { w: Workspace; origin: Consultation | null }) 
     return () => { alive = false; };
   }, [key]);
 
-  const firstReq = requestFrom(w, 'advisor', first);
-  const secondReq = requestFrom(w, 'advisor', second);
-  const sameProvider = advisors === 2 && firstReq && secondReq && firstReq.provider === secondReq.provider;
+  // Setup is read on entering the form, while the workspace can predate a CLI change.
+  // An unknown login invalidates a previous observation. Older static presets may have none.
+  // A failed read can carry the previous successful response. A missing setup endpoint has no error.
+  const setupFailed = !!onboarding.error;
+  const status = onboarding.unavailable || setupFailed ? undefined : onboarding.check?.providers.codex?.status;
+  const signedIn = status === 'ready';
+  const outdated = status === 'unknown' ? !!w.environments?.codex : status !== undefined && !signedIn;
+  const offered = requestFrom(w, 'advisor');
+  const advisor = offered?.provider === 'codex' && (outdated || setupFailed || onboarding.loading || environment.codex)
+    ? null : offered;
   const ready = goal.trim().length > 0 && baseline.length > 0;
   const noCommit = onboarding.check?.rules.status === 'no_commit';
   const badBaseline = unresolved(onboarding.error);
@@ -133,9 +115,20 @@ function GoalForm({ w, origin }: { w: Workspace; origin: Consultation | null }) 
     submitted.current = goal;
     return { baseline, original_goal: goal, ...(projectId ? { project_id: projectId } : {}) };
   };
-  const secondFamily = firstReq ? candidatesFor(w, 'advisor').filter((c) => c.provider !== firstReq.provider).map((c) => c.family) : undefined;
+  const receipt = {
+    onSubmitting: () => markPending(key, submitted.current, { baseline, projectId, advisors }),
+    onSubmitted: (job: Job) => {
+      rememberSent(key, { job_id: job.job_id, goal: submitted.current });
+      markPending(key, submitted.current);
+      setUnconfirmed(false);
+    },
+    onRejected: (error?: unknown) => {
+      const unknown = error instanceof ApiError && error.retryable;
+      setUnconfirmed(unknown);
+      if (!unknown) markPending(key, submitted.current);
+    },
+  };
   const canConfirm = onboarding.check?.next_steps.some((step) => step.kind === 'create_goal') ?? false;
-  const signedIn = Object.values(onboarding.check?.providers ?? {}).some((provider) => provider.status === 'ready');
 
   return (
     <>
@@ -152,7 +145,9 @@ function GoalForm({ w, origin }: { w: Workspace; origin: Consultation | null }) 
         </p>
       ) : restored && !dismissed ? (
         <p className="stale-note draft-note">
-          {tx('已恢复这个仓库上次没提交的目标（{0} 存在本机浏览器里）。', timeText(restored.saved_at))}
+          {unconfirmed
+            ? <>{tx('已恢复目标草稿。提交状态尚未确认，请先查看作业记录，再用原参数重试。')} <Link href="/jobs">{tx('最近的作业')}</Link></>
+            : tx('已恢复这个仓库上次没提交的目标（{0} 存在本机浏览器里）。', timeText(restored.saved_at))}
           {' '}<button type="button" className="link" onClick={() => { setGoal(''); setDismissed(true); }}>{tx('清空草稿')}</button>
         </p>
       ) : null}
@@ -174,21 +169,23 @@ function GoalForm({ w, origin }: { w: Workspace; origin: Consultation | null }) 
           ) : null}
         </div>
       </Section>
-      <OnboardingPanel read={onboarding} />
-      <Section title={tx('请顾问完善')} note={tx('一到两位，依次进行，第二位能读到第一位的意见（不是盲审）。两位时提供方必须不同。')}>
+      <OnboardingPanel read={setupFailed ? { ...onboarding, check: null, unavailable: false } : onboarding} />
+      {setupFailed && !badBaseline && (
+        <button type="button" className="btn small quiet" onClick={onboarding.reload}>{tx('重新检查这个基线')}</button>
+      )}
+      <Section title={tx('请顾问完善')} note={tx('两位顾问会依次工作，第二位能读到第一位的意见。')}>
         <div className="seg small" role="radiogroup" aria-label={tx('顾问人数')}>
           {([0, 1, 2] as const).map((n) => <button key={n} type="button" role="radio" aria-checked={advisors === n} className={advisors === n ? 'on' : ''} onClick={() => setAdvisors(n)}>{n === 0 ? tx('不请顾问') : n === 1 ? tx('一位') : tx('两位')}</button>)}
         </div>
-        {advisors >= 1 ? <ModelPicker ws={w} role="advisor" value={first} onChange={setA} label={tx('第一位顾问')} /> : null}
-        {advisors === 2 ? <ModelPicker ws={w} role="advisor" value={second} onChange={setB} label={tx('第二位顾问')} only={secondFamily} /> : null}
-        {sameProvider ? <p className="action-why problem">{tx('两位顾问的提供方必须不同。')}</p> : null}
+        {advisors >= 1 && <RoleModel request={advisor} label={tx('第一位顾问')} />}
+        {advisors === 2 && <RoleModel request={advisor} label={tx('第二位顾问')} />}
       </Section>
       <div className="form-actions">
         {advisors > 0 ? (
-          <ActionButton action="project.consult" primary label={tx('请顾问完善')} disabled={!!blocked || !firstReq || (advisors === 2 && (!secondReq || !!sameProvider))}
-            reason={blocked ?? tx('先选好顾问的模型。')}
-            args={() => ({ ...common(), advisors: advisors === 2 ? [firstReq, secondReq] : [firstReq] })}
-            onSubmitted={(job) => rememberSent(key, { job_id: job.job_id, goal: submitted.current })}
+          <ActionButton action="project.consult" primary label={tx('请顾问完善')} disabled={!!blocked || !advisor}
+            reason={blocked ?? tx('请检查 Codex 环境。')}
+            args={() => ({ ...common(), advisors: advisors === 2 ? [advisor, advisor] : [advisor] })}
+            {...receipt}
             onDone={(job) => {
               const id = jobId(job, 'consultation');
               ended(job);
@@ -198,7 +195,7 @@ function GoalForm({ w, origin }: { w: Workspace; origin: Consultation | null }) 
         <ActionButton action="project.confirm" label={tx('直接确认为目标')} disabled={!!blocked} reason={blocked}
           confirm={tx('不经顾问，直接把这段原文确认为项目目标？')}
           args={() => ({ ...common(), confirmed_goal: goal })}
-          onSubmitted={(job) => rememberSent(key, { job_id: job.job_id, goal: submitted.current })}
+          {...receipt}
           onDone={(job) => {
             const id = jobId(job, 'project');
             ended(job);
@@ -206,7 +203,7 @@ function GoalForm({ w, origin }: { w: Workspace; origin: Consultation | null }) 
           }} />
       </div>
       {canConfirm && !signedIn ? <p className="action-why">{tx('还没有确认登录的模型也没关系：直接确认原文不需要顾问。')}</p> : null}
-      {consulting ? <p className="stale-note">{tx('需求咨询进行中，每位顾问最多 300 秒。咨询的 ID 在作业结束后才知道，完成后自动打开。')}</p> : null}
+      {consulting ? <p className="stale-note">{tx('需求咨询进行中，每位顾问最多 20 分钟。咨询的 ID 在作业结束后才知道，完成后自动打开。')}</p> : null}
     </>
   );
 }
@@ -299,7 +296,7 @@ export function ConsultationPage({ id }: { id: string }) {
                   {s.advice ? <AdviceView advice={s.advice} /> : s.status === 'pending' ? <p className="loading">{tx('还没开始。')}</p> : null}
                   {s.error ? <p className="goal-text">{consultationError(s.error) ?? tx('顾问没有完成。')}</p> : null}
                   <ArtifactLinks artifacts={(read.data?.artifacts ?? []).filter((a) => a.coordinates?.seat === s.number)}
-                    label={(a) => tx('顾问 {0} · {1} {2}', s.number, a.stream ?? tx('日志'), a.coordinates?.log_index ?? '').trim()} />
+                    label={(a) => ({ log: 'advisor', seat: s.number, stream: a.stream, index: a.coordinates?.log_index })} />
                 </Section>
               ))}
               {draft && !archive ? (

@@ -8,14 +8,13 @@ import { api } from '../api/client';
 import { useRead } from '../api/reads';
 import type { Diff, Finding, IntegrationRecord, ReviewRound, ReviewSnapshot, TaskView } from '../api/types';
 import { useWorkspaceWritesAllowed } from '../api/workspace';
-import { ASSESSMENT_LABEL, shortId } from '../app/labels';
+import { shortId } from '../app/labels';
 import { Link, navigate, to } from '../app/router';
 import { ActionButton } from '../components/Action';
-import { Badge } from '../components/Badge';
 import { DiffView, type Annotation, type PatchLocation } from '../components/DiffView';
 import { EmptyState } from '../components/EmptyState';
 import { ReadFrame } from '../components/ReadNote';
-import { currentIntegrationReview, currentTaskReview, openIntegrationRevision, ReviewRetry, ROUND_TONE, RoundSummary } from './bits';
+import { currentIntegrationReview, openIntegrationRevision, ReviewRetry, RoundSummary, RoundVerdict, taskRetryRound } from './bits';
 import { ArtifactLinks, Page, Section, useResource } from './common';
 import { FindingsPanel, useFindings } from './ReviewFindings';
 import { UserTests } from './StandaloneReviewPages';
@@ -28,24 +27,34 @@ type SnapshotSource =
 
 /** Confirmations reuse the initial round's frozen source. A historical round remains
  *  readable, but its seats are only actionable while that source is current. */
-function ConfirmationActions({ round }: { round: ReviewRound }) {
+function ConfirmationSummary({ round }: { round: ReviewRound }) {
   const snapshot = useResource<{ input: SnapshotSource }>('snapshot', round.snapshot_id, undefined, { pollWhileJob: false });
-  const source = snapshot.data?.data?.input;
+  const source = snapshot.data?.id === round.snapshot_id ? snapshot.data.data?.input : undefined;
   const integrationId = source?.kind === 'executed_integration_review' ? source.integration_id : undefined;
   const taskId = source?.kind === 'executed_task_review' ? source.executed_suite.prepared.checkout.input.task_run_id : undefined;
   const integration = useResource<IntegrationRecord>('integration', integrationId).data?.data;
-  const task = useResource<TaskView>('task', taskId).data?.data;
-  const parent = integration
-    ? (integration.acceptance ? undefined : currentIntegrationReview(integration))
-    : task ? currentTaskReview(task) : undefined;
-  const retry = parent?.round_id === round.metadata.parent_round_id &&
-    parent?.confirmation_round_id === round.round_id && parent.snapshot_id === round.snapshot_id;
+  const taskRead = useResource<TaskView>('task', taskId);
+  const record = taskRead.data;
+  const task = taskId && !taskRead.stale && record?.id === taskId && record.data?.task_run_id === taskId
+    ? record.data : undefined;
+  // The generic review only knows which responses were submitted. Carry over
+  // a missing receipt from this exact task round, never a live approval.
+  const linked = task?.reviews.find((r) => r.round_id === round.round_id && r.snapshot_id === round.snapshot_id
+    && r.metadata.kind === 'confirmation' && r.metadata.parent_round_id === round.metadata.parent_round_id);
+  const parent = integration && !integration.acceptance ? currentIntegrationReview(integration) : undefined;
+  const taskRound = task && linked ? taskRetryRound(task) : undefined;
+  const retry = taskRound && taskRound === linked ? taskRound
+    : parent?.round_id === round.metadata.parent_round_id && parent?.confirmation_round_id === round.round_id
+      && parent.snapshot_id === round.snapshot_id ? round : undefined;
   return (
-    <div className="form-actions">
-      {integrationId ? <Link href={to('integrations', integrationId)}>{tx('返回集成')}</Link> : null}
-      {taskId ? <Link href={to('tasks', taskId)}>{tx('返回实施和审核')}</Link> : null}
-      <ReviewRetry round={retry ? round : null} integrationId={integrationId} onDone={integrationId ? openIntegrationRevision : undefined} />
-    </div>
+    <>
+      <RoundSummary round={linked?.execution_incomplete ? { ...round, execution_incomplete: true } : round} />
+      <div className="form-actions">
+        {integrationId ? <Link href={to('integrations', integrationId)}>{tx('返回集成')}</Link> : null}
+        {taskId ? <Link href={to('tasks', taskId)}>{tx('返回实施和审核')}</Link> : null}
+        <ReviewRetry round={retry} integrationId={integrationId} onDone={integrationId ? openIntegrationRevision : undefined} />
+      </div>
+    </>
   );
 }
 
@@ -112,12 +121,13 @@ export function ReviewPage({ id, patchLocation }: { id: string; patchLocation?: 
         {(r) => (
           <>
             <Section title={tx('席位')}>
-              <RoundSummary round={r} />
-              {r.independent_review ? <IndependentActions round={r} stale={read.stale} />
-                : r.metadata.kind === 'confirmation' ? <ConfirmationActions key={r.round_id} round={r} /> : null}
+              {!r.independent_review && r.metadata.kind === 'confirmation'
+                ? <ConfirmationSummary key={r.round_id} round={r} />
+                : <RoundSummary round={r} />}
+              {r.independent_review ? <IndependentActions round={r} stale={read.stale} /> : null}
             </Section>
             <Section title={tx('意见')} note={pasted ? tx('点击意见的文件名和行号，跳到补丁中的对应位置。') : tx('点击意见的文件名和行号，打开冻结文件。')}>
-              {r.assessment ? <p className="row"><span className="stamp">{tx('审核结论')}</span><Badge tone={ROUND_TONE[r.assessment.status] ?? 'muted'}>{ASSESSMENT_LABEL[r.assessment.status] ?? r.assessment.status}</Badge>{r.assessment.reasons.map((x) => <code key={x} className="stamp">{x}</code>)}</p> : null}
+              {r.assessment ? <p className="row"><span className="stamp">{tx('审核结论')}</span><RoundVerdict round={r} />{r.assessment.reasons.map((x) => <code key={x} className="stamp">{x}</code>)}</p> : null}
               {r.metadata.kind === 'review' ? (
                 <FindingsPanel round={r} findings={findings}
                   fileHref={r.independent_review && !standalone ? undefined : (finding) => findingLink(r.snapshot_id, finding)} />
@@ -133,7 +143,7 @@ export function ReviewPage({ id, patchLocation }: { id: string; patchLocation?: 
             {standalone ? <UserTests input={standalone} /> : null}
             <Section title={tx('冻结的审核输入')} note={r.seats.length > 1 ? tx('两位审核者看到的是同一份。') : undefined}>
               <ArtifactLinks artifacts={read.data?.artifacts.filter((artifact) => !artifact.key?.startsWith('session-')) ?? []}
-                label={(a) => tx('冻结日志 · 命令 {0} · {1}', a.coordinates?.frozen_index ?? '', a.stream ?? a.key ?? tx('日志'))} />
+                label={(a) => ({ log: 'frozen', command: a.coordinates?.frozen_index, stream: a.stream ?? a.key })} />
               <ReadFrame read={diff} what={tx('冻结快照的 diff')}>
                 {(d) => <>
                   <DiffView diff={d.diff} annotations={annotations} location={pasted ? location : undefined}

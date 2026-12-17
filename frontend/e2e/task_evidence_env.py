@@ -20,13 +20,7 @@ def _seed_then_serve(root, env, port, frontend_dist):
         ["git", "rev-parse", "HEAD"], cwd=repository, env=env, text=True
     ).strip()
     plans = {}
-    cases = [
-        (key, requirement, []) for key, (_, _, requirement) in EVIDENCE_PLANS.items()
-    ]
-    cases.append(
-        ("top", EVIDENCE_PLANS["claude"][2], ["--draft", "claude-fable-5-2", "high"])
-    )
-    for provider, requirement, draft in cases:
+    for provider, (_, _, requirement) in EVIDENCE_PLANS.items():
         requirements = root / "runtime" / f"{provider}-requirements.txt"
         requirements.write_text(requirement, encoding="utf-8")
         result = subprocess.run(
@@ -46,14 +40,8 @@ def _seed_then_serve(root, env, port, frontend_dist):
                 str(data / "reviews.sqlite3"),
                 "--directory",
                 str(data / f"{provider}-planning"),
-                *draft,
-                "--plan-review",
-                "gpt-6.2-sol",
-                "high",
                 "--codex-bin",
                 str(root / "bin" / "codex"),
-                "--claude-bin",
-                str(root / "bin" / "claude"),
             ],
             env=env,
             check=False,

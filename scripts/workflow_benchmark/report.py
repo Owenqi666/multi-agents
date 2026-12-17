@@ -2,16 +2,28 @@
 
 import argparse
 import json
+import math
 import sqlite3
 import statistics
 from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
-from cohort import digest, read, save
-from native_usage import KEYS, dispatch, transcripts, whole_task_logs
-from score_identity import verified_score
-from whole_task_delivery import MODE, publications
+from cohort import MODEL_PROTOCOL, digest, model_protocol, read, save
+from grade_identity import RECEIPT_ERRORS, verified_export
+from native_usage import (
+    KEYS,
+    METER_ERRORS,
+    dispatch,
+    owned_path,
+    reconcile_usage,
+    session_key,
+    transcripts,
+    valid_time,
+    whole_task_logs,
+)
+from score_identity import scan_scores
+from whole_task_delivery import check_review, review_paths
 
 ARMS = ("W", "S", "O")
 TERMINAL = {"sealed", "done", "missing_score"}
@@ -19,7 +31,7 @@ UNKNOWN = {None: "?", True: "已解", False: "未解"}
 
 
 def optional(path):
-    return read(path) if path.is_file() else {}
+    return read(path) if not path.is_symlink() and path.is_file() else {}
 
 
 def checked(test, message):
@@ -50,7 +62,7 @@ def native_proof(root, folder, job, case, instance, arm):
     )
     native = Path(evidence["native"])
     checked(
-        native in transcripts(Path(job["state_dir"])),
+        native in transcripts(folder / "state", arm),
         "native source outside owned logs",
     )
     observed = dispatch(native)
@@ -63,106 +75,185 @@ def native_proof(root, folder, job, case, instance, arm):
 
 
 def grade_fields(root, row, folder, instance):
-    errors = []
-    attempts = []
-    official = None
-    export = optional(folder / "export.json")
-    if export:
-        data = (folder / "predictions.jsonl").read_bytes()
-        (pred,) = [json.loads(line) for line in data.splitlines()]
-        patch = pred["model_patch"].encode()
-        checked(
-            pred["instance_id"] == instance
-            and pred.get("n_attempt", 1) == 1
-            and pred.get("success") is bool(patch)
-            and export["nonempty"] is bool(patch)
-            and export["candidate"] == row["candidate"]
-            and bool(row["candidate"]) == bool(patch)
-            and export["sha256"] == digest(data)
-            and export["patch_sha256"] == digest(patch),
-            "export identity differs from queue candidate, case or prediction bytes",
-        )
-    for number in (1, 2):
-        label = f"formal-{row['case_id']}-{row['arm']}-{number}"
-        path = root / "trusted/grading" / label / "score.json"
-        if not path.parent.exists():
-            continue
-        attempt = {
-            "number": number,
-            "score": str(path),
-            "seconds": None,
-            "verified": False,
-        }
-        attempts.append(attempt)
-        if not path.is_file():
-            continue
-        try:
-            checked(bool(export), "official score without sealed export")
-            result = verified_score(root, row, folder / "predictions.jsonl", label)
-            info = read(path)
-            attempt.update(
-                seconds=info.get("grader_seconds"), verified=result is not None
-            )
-            if result is not None:
-                checked(official is None, "duplicate completed official attempts")
-                checked(
-                    not row["grade"] or Path(row["grade"]) == path,
-                    "queue grade path differs",
-                )
-                checked(
-                    row["resolved"] is None
-                    or bool(row["resolved"]) is result["resolved"],
-                    "queue verdict differs from official result",
-                )
-                official = {
-                    **result,
-                    "raw_report_sha256": info["report_sha256"],
-                    "patch_sha256": info["patch_sha256"],
-                }
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            errors.append(f"{label}: {error}")
+    export = (
+        verified_export(root, row, folder, instance) if row["phase"] in TERMINAL else {}
+    )
+    prediction = folder / "predictions.jsonl" if export else None
+    official, attempts, errors = scan_scores(root, row, prediction)
     return official, export, attempts, errors
 
 
-def _public_requests(archive, kind):
+def _elapsed(record, errors):
+    start, end = record.get("started_epoch"), record.get("finished_epoch")
+    if valid_time(start) and valid_time(end) and start <= end:
+        return end - start
+    if errors is not None:
+        errors.append("public evidence: invalid test clock")
+    return None
+
+
+def _public_requests(archive, kind, errors):
     if archive.is_symlink():
         return
     for path in sorted(archive.glob("[0-9]*.json")):
-        if path.is_symlink():
+        if path.is_symlink() or not path.is_file():
             continue
         result = read(path)
         if result.get("kind") == "rejected_public_selection":
             continue  # Preserved as a rejected request, not an executed test.
         code = result["exit_code"]
+        checked(code is None or type(code) is int, "invalid public exit status")
         yield {
             "receipt": str(path),
             "pass": code == 0
             if code is not None and result.get("status") != "unverified"
             else None,
-            "seconds": result["finished_epoch"] - result["started_epoch"],
+            "seconds": _elapsed(result, errors),
             "kind": "owner_selected_public_request"
             if result.get("kind") == "selected_public_tests"
             else kind,
         }
 
 
-def tests_and_rework(folder, delivery, arm, finished):
+def _repair_test(product, view, start, review):
+    """Follow the review through any support checkpoints to the next delivery."""
+    from multi_agent.cli.owner_records import read_receipt
+
+    opinion = {k: review[k] for k in ("candidate", "summary", "findings", "outcome")}
+    checkpoint = review["candidate"]
+    for index, turn in enumerate(view["attempts"][start:]):
+        receipt, _ = read_receipt(product, view, turn, review=False)
+        inputs = receipt["inputs"]
+        feedback = inputs["public_feedback"]
+        answer = json.loads(feedback["text"])
+        checked(
+            turn["request"]["owner_review"] == review["review_id"]
+            and inputs["last_independent_review"] == opinion
+            and receipt["role"] == view["implementation"]
+            and turn["start_candidate"] == checkpoint
+            and all(
+                row["candidate"] == checkpoint for row in (answer, feedback, inputs)
+            )
+            and turn["request"]["feedback"]
+            == feedback["sha256"]
+            == digest(feedback["text"].encode()),
+            "repair does not cite the corresponding delivery and independent feedback",
+        )
+        if index == 0:
+            checked(
+                answer["independent_review"] == opinion, "different review feedback"
+            )
+            test = answer["public_test"]
+        else:
+            checked(answer.get("consultation_id"), "missing consultation feedback")
+        checkpoint = receipt.get("delivery", {}).get("candidate", checkpoint)
+    checked(checkpoint == view["candidate"], "repair delivered another candidate")
+    return test, receipt["delivery"]["tree"]
+
+
+def _owner_revisions(folder, root, delivery, receipts):
+    """Count changed deliveries only when the owner's exact review input survives."""
+    from multi_agent.cli.owner_records import read_receipt
+
+    revisions = set()
+    job = optional(folder / "job.json")
+    roles = job.get("whole_task_roles") or model_protocol()["W"]["whole_task_roles"]
+    outputs = {
+        p
+        for p in root.glob("[0-9]*-owner-run.json")
+        if not p.is_symlink() and p.is_file() and p.stat().st_size
+    }
+    for call in (delivery or {}).get("calls", []):
+        if call["label"] == "owner-run":
+            checked(
+                Path(call["stdout"]) in outputs, "missing owner implementation output"
+            )
+    seen = set()
+    for path in sorted(outputs):
+        view = read(path)
+        if not isinstance(view, dict) or view.get("status") != "candidate_ready":
+            continue
+        attempts = view["attempts"]
+        turn = attempts[-1]
+        child = turn["candidate"]
+        checked(
+            turn["status"] == "delivered" and child and child == view["candidate"],
+            "owner output differs from its delivery",
+        )
+        seen.add(Path(turn["receipt"]))
+        product = root / "product/project-owners" / view["goal_id"]
+        checked(owned_path(product, root), "invalid owner receipt path")
+        reviewed = attempts[:-1]
+        while reviewed and reviewed[-1]["status"] == "needs_support":
+            reviewed.pop()
+        if not reviewed or reviewed[-1]["candidate"] == child:
+            # Validate even an apparent first or unchanged delivery. Historical
+            # single-turn summaries have no product request to reopen.
+            if "request" in turn or "implementation" in view or "model_protocol" in job:
+                read_receipt(product, view, turn, review=False)
+                checked(
+                    reviewed or not turn["request"]["owner_review"],
+                    "missing reviewed delivery",
+                )
+            continue
+        review = view["reviews"][-1]
+        review_id = review["review_id"]
+        previous = reviewed[-1]
+        prior = previous["candidate"]
+        checked(
+            previous["status"] == "delivered" and review["candidate"] == prior,
+            "repair does not follow the reviewed delivery",
+        )
+        test, child_tree = _repair_test(product, view, len(reviewed), review)
+        for review_path in review_paths(root, previous, review_id):
+            if (
+                owned_path(review_path, root)
+                and (evidence := optional(review_path)).get("product_review") == review
+            ):
+                break
+        else:
+            raise ValueError(f"missing matching owner review {review_id}")
+        smoke = root / "whole-task/checks" / prior / "public.json"
+        checked(
+            owned_path(smoke, root) and test == optional(smoke),
+            "repair uses different public verification",
+        )
+        tree = check_review(root, view, reviewed, test, evidence, roles)
+        if child_tree != tree:
+            revisions.add((prior, child))
+    # A stopped driver may have no call list even though the product delivered.
+    for missing in receipts - seen:
+        if (optional(missing).get("result") or {}).get("status") == "delivered":
+            raise ValueError(f"missing owner implementation output for {missing}")
+    return len(revisions)
+
+
+def tests_and_rework(folder, delivery, arm, finished, *, errors=None):
     tests = []
     repairs = 0
     if arm != "W":
         archive = folder / "state/direct/public-tests"
-        tests.extend(_public_requests(archive, "public_request"))
+        if not owned_path(archive, folder):
+            return None, 0 if finished else None
+        tests.extend(_public_requests(archive, "public_request", errors))
         return tests if archive.is_dir() else None, 0 if finished else None
     owner_dir = folder / "state/workbench-run/whole-task"
+    if not owned_path(owner_dir, folder):
+        return None, None
     if owner_dir.is_dir():
+        receipts = set()
         for logs, role in whole_task_logs(owner_dir.parent / "product"):
             if role == "whole_task_owner":
+                receipts.add(logs.parent / "receipt.json")
                 tests.extend(
                     _public_requests(
-                        logs.parent / "public-tests", "owner_public_request"
+                        logs.parent / "public-tests", "owner_public_request", errors
                     )
                 )
-            elif (path := logs.parent / "selected-public-tests.json").is_file():
+            elif (
+                not (path := logs.parent / "selected-public-tests.json").is_symlink()
+                and path.is_file()
+            ):
                 selected = read(path)
                 for run in selected["runs"]:
                     result = run["result"]
@@ -181,10 +272,12 @@ def tests_and_rework(folder, delivery, arm, finished):
                                 "failed": False,
                                 "unverified": None,
                             }[result["status"]],
-                            "seconds": run["finished_epoch"] - run["started_epoch"],
+                            "seconds": _elapsed(run, errors),
                         }
                     )
         for path in sorted((owner_dir / "checks").glob("*/public.json")):
+            if not owned_path(path, owner_dir) or not path.is_file():
+                continue
             result = read(path)
             checked(
                 result.get("scope") == "whole_task"
@@ -197,54 +290,27 @@ def tests_and_rework(folder, delivery, arm, finished):
                     "pass": {"passed": True, "failed": False, "unverified": None}[
                         result["status"]
                     ],
-                    "seconds": result["finished_epoch"] - result["started_epoch"],
+                    "seconds": _elapsed(result, errors),
                     "kind": "whole_task_public",
                 }
             )
-        revisions = set()
-        for path in sorted(owner_dir.parent.glob("[0-9]*-owner-run.json")):
-            if not path.stat().st_size:
-                continue
-            try:
-                view = read(path)
-            except json.JSONDecodeError:
-                continue  # stdout may be incomplete when the driver is stopped
-            if view.get("status") != "candidate_ready":
-                continue
-            attempt = view["attempts"][-1]
-            prior, child = attempt["start_candidate"], attempt["candidate"]
-            if (
-                attempt["status"] != "delivered"
-                or not child
-                or child != view["candidate"]
-                or child == prior
-            ):
-                continue
-            review = optional(owner_dir / "checks" / prior / "review.json")
-            if not review or review["candidate"] != prior:
-                continue
-            inputs = read(Path(attempt["receipt"])).get("inputs", {})
-            feedback = inputs.get("public_feedback")
-            if feedback and feedback["candidate"] == prior:
-                answer = json.loads(feedback["text"])
-                if (
-                    answer["candidate"] == prior
-                    and answer.get("independent_review")
-                    and answer["independent_review"]
-                    == {
-                        key: review["product_review"][key]
-                        for key in ("candidate", "summary", "findings", "outcome")
-                    }
-                ):
-                    revisions.add((prior, child))
-        return tests, len(revisions)
+        try:
+            return tests, _owner_revisions(folder, owner_dir.parent, delivery, receipts)
+        except METER_ERRORS as error:
+            if errors is not None:
+                errors.append(f"owner rework: {error}")
+            return tests, None
     if not delivery:
         return None, None
     for call in delivery.get("calls", []):
         if call["label"] not in {"test", "review"}:
             continue
         path = Path(call["stdout"])
-        if not path.is_file() or not path.stat().st_size:
+        if (
+            not owned_path(path, owner_dir.parent)
+            or not path.is_file()
+            or not path.stat().st_size
+        ):
             if call["label"] == "test":
                 tests.append(
                     {
@@ -273,9 +339,9 @@ def tests_and_rework(folder, delivery, arm, finished):
         ]
         durations = []
         for wire in wires:
-            if wire.is_file():
+            if owned_path(wire, owner_dir.parent) and wire.is_file():
                 records = [json.loads(line) for line in wire.read_bytes().splitlines()]
-                if records:
+                if records and valid_time(records[-1].get("t")):
                     durations.append(records[-1]["t"])
         tests.append(
             {
@@ -290,82 +356,80 @@ def tests_and_rework(folder, delivery, arm, finished):
     return tests, repairs
 
 
+def _wall_seconds(row, terminal):
+    start, end, deadline = row["started"], row["ended"], row["deadline"]
+    wall = terminal["delivery_wall_seconds"]
+    checked(
+        all(valid_time(v) for v in (start, end, deadline, wall))
+        and start <= end <= deadline
+        and math.isclose(wall, end - start, abs_tol=1e-6, rel_tol=0),
+        "terminal wall time differs from queue clock",
+    )
+    published = terminal.get("receipt_publication_ns")
+    if published is not None:
+        checked(
+            type(published) is int
+            and published >= 0
+            and end == max(start, min(deadline, published / 1_000_000_000)),
+            "delivery publication differs from queue clock",
+        )
+    return wall
+
+
 def cell(root, row, instance):
     arm, case = row["arm"], row["case_id"]
     folder = root / "runs" / case / arm
-    job = optional(folder / "job.json")
-    terminal = optional(folder / "terminal.json")
-    delivery = optional(folder / "delivery.json")
-    finished = row["phase"] in TERMINAL and bool(terminal)
     errors = []
+
+    def receipt(name):
+        try:
+            value = optional(folder / name)
+            checked(isinstance(value, dict), "expected an object")
+            return value
+        except METER_ERRORS as error:
+            errors.append(f"{name}: {error}")
+            return {}
+
+    job, terminal, delivery = (
+        receipt(name) for name in ("job.json", "terminal.json", "delivery.json")
+    )
+    finished = row["phase"] in TERMINAL and bool(terminal)
     try:
         native = bool(job) and native_proof(root, folder, job, case, instance, arm)
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except METER_ERRORS as error:
         native = False
         errors.append(f"dispatch: {error}")
-    host = (folder / "dispatch-claim.json").is_file() or native
+    evidence = (folder / "first-native-request.json").is_file() or terminal.get(
+        "native_request_confirmed"
+    ) is True
+    host = (folder / "dispatch-claim.json").is_file() or evidence
     candidate = row["candidate"]
-    delivery_valid = True
     whole_task = terminal.get("whole_task")
     try:
-        if candidate and arm == "W" and job.get("workflow_mode") == MODE:
-            checked(
-                finished
-                and whole_task
-                and whole_task["candidate"] == terminal["candidate"] == candidate
-                and whole_task
-                in publications(job, row["started"], row["deadline"], rejected=[]),
-                "whole-task export lacks its timely owner publication",
-            )
-        elif candidate:
-            checked(
-                finished
-                and terminal["candidate"] == delivery["candidate"] == candidate
-                and delivery["status"] == "delivered"
-                and delivery["arm"] == arm
-                and delivery.get("delivered_epoch", delivery["finished_epoch"])
-                <= row["deadline"],
-                "candidate differs from delivery/terminal or exceeded deadline",
-            )
-        elif (
-            finished
-            and terminal.get("candidate")
-            and row["cause"] == "invalid_delivery"
-        ):
-            invalid = read(folder / "invalid-delivery.json")
-            checked(
-                invalid["candidate"] == terminal["candidate"],
-                "invalid delivery does not match terminal",
-            )
-        elif finished:
-            checked(terminal.get("candidate") is None, "queue lost terminal candidate")
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        delivery_valid = False
-        errors.append(f"delivery: {error}")
-    try:
+        checked(not candidate or finished, "candidate without a finished terminal")
         official, export, attempts, grade_errors = grade_fields(
             root, row, folder, instance
         )
-        if export and whole_task and candidate:
-            checked(
-                export.get("whole_task") == whole_task,
-                "export differs from the owner publication",
-            )
+        delivery_valid = True
         errors.extend(grade_errors)
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except RECEIPT_ERRORS as error:
+        delivery_valid = False
         official, export, attempts = None, {}, []
         errors.append(f"grade: {error}")
     reason = row["cause"] or terminal.get("reason") or delivery.get("reason")
+    if reason is not None and not isinstance(reason, str):
+        errors.append("invalid terminal reason")
+        reason = None
     if not native:
         group = (
             "pre_dispatch_failure"
-            if host and finished
+            if host and finished and not evidence
             else "dispatch_unconfirmed"
             if host
             else "not_dispatched"
         )
         value = None
-    elif not finished:
+    elif row["phase"] not in TERMINAL:
         group, value = "in_progress", None
     elif not candidate and delivery_valid:
         group, value = "no_delivery", False
@@ -376,8 +440,26 @@ def cell(root, row, instance):
         )
     else:
         group, value = "unverified_score", None
-    public, repairs = tests_and_rework(folder, delivery, arm, finished)
-    usage = optional(folder / "usage.json")
+    try:
+        public, repairs = tests_and_rework(
+            folder, delivery, arm, finished, errors=errors
+        )
+    except METER_ERRORS as error:
+        public, repairs = None, None
+        errors.append(f"public evidence: {error}")
+    usage = wall = timed_out = None
+    if finished:
+        try:
+            usage = reconcile_usage(folder, arm, job, errors)
+        except METER_ERRORS as error:
+            errors.append(f"usage: {error}")
+        try:
+            wall = _wall_seconds(row, terminal)
+            timed_out = row["ended"] >= row["deadline"] or any(
+                s in (reason or "").lower() for s in ("timeout", "deadline")
+            )
+        except METER_ERRORS as error:
+            errors.append(f"clock: {error}")
     return {
         "case": case,
         "instance_id": instance,
@@ -395,19 +477,8 @@ def cell(root, row, instance):
         "terminal": finished,
         "reason": reason,
         "integrity_errors": errors,
-        "wall_seconds": terminal.get("delivery_wall_seconds") if finished else None,
-        "timed_out": (
-            bool(
-                reason and ("deadline" in reason.lower() or "timeout" in reason.lower())
-            )
-            or bool(
-                row["deadline"] is not None
-                and row["ended"] is not None
-                and row["ended"] >= row["deadline"]
-            )
-        )
-        if finished
-        else None,
+        "wall_seconds": wall,
+        "timed_out": timed_out,
         "public_tests": public,
         "formal_rework_attempts": repairs,
         "grader_attempts": attempts,
@@ -470,7 +541,20 @@ def totals(rows):
         ]
         cost = observed_sum(s.get("client_estimate_usd") for s in sessions)
         missing_ledgers = sum(r["usage"] is None for r in completed)
-        if missing_ledgers:
+        if (
+            missing_ledgers
+            or not sessions
+            or any(
+                gap["provider"] == p
+                for r in completed
+                for gap in (r["usage"] or {}).get("missing_recordings", ())
+            )
+            or any(
+                not any(s["provider"] == p for s in r["usage"]["sessions"])
+                and r["usage"]["totals"][p]["total"]["complete_total"] is None
+                for r in completed
+            )
+        ):
             cost["complete_total"] = None
         data.update(
             recorded_sessions=len(sessions),
@@ -636,10 +720,23 @@ def build(root):
         not queued and len(rows) == registration["protocol"]["formal_arms"],
         "queue membership differs from registration",
     )
+    # A single physical session cannot establish spending by two different
+    # arms. Keep both outcomes and their ledger paths for reconciliation.
+    owners = {}
+    for row in rows:
+        for session in (row["usage"] or {}).get("sessions", []):
+            owners.setdefault(session_key(session), []).append(row)
+    for group in owners.values():
+        if len(group) > 1:
+            for row in group:
+                row["integrity_errors"].append("usage: session shared across arms")
+                row["usage"] = None
     summary = {arm: totals([r for r in rows if r["arm"] == arm]) for arm in ARMS}
     finalized = all(r["terminal"] and r["protocol_resolved"] is not None for r in rows)
     return {
         "registration_sha256": digest((root / "registration.json").read_bytes()),
+        "model_protocol": registration["protocol"].get("model_protocol"),
+        "registered_arms": {arm: registration["protocol"].get(arm) for arm in ARMS},
         "generated_utc": datetime.now(UTC).isoformat(),
         "rows": rows,
         "summary": summary,
@@ -695,6 +792,12 @@ def markdown(doc):
         "| 组 | 已解 / 登记 | 协议未解 | 未知 | 解决率上下界 | 已证派发 | 已终态 | 墙钟中位秒 | 超时 | 公开测试通过 / 已观测 | 正式返工 | 评分秒 |",
         "|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
+    if doc.get("model_protocol") == MODEL_PROTOCOL:
+        direct = doc["registered_arms"]["S"]
+        lines.insert(
+            3,
+            f"本批统一请求 {direct['model']} / {direct['effort']}。W 使用多智能体工作流，S 和 O 是相同单会话基线的两次独立重复。",
+        )
     for arm in ARMS:
         v = doc["summary"][arm]
         lo, hi = v["resolved_fraction_bounds"]
@@ -733,16 +836,17 @@ def markdown(doc):
         "",
         "### 已终态组别的原生用量",
         "",
-        "含缓存输入及总量按提供方原始口径。缺项显示已知小计的下界；账单未提供。",
+        "含缓存输入及总量按提供方原始口径。≥ 表示已核实的小计。账本存在时也可能缺少会话，导致总量未知。未提供实际账单。",
         "",
-        "| 组 / 提供方 | 会话 | 含缓存输入 | 新输入 | 缓存读 | 缓存写 | 输出 | 总计 | 缺用量账本的组次 |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| 组 / 提供方 | 会话 | 含缓存输入 | 新输入 | 缓存读 | 缓存写 | 输出 | 总计 | 总量未知的组次 | 缺用量账本的组次 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for arm in ARMS:
         for provider, p in doc["summary"][arm]["providers"].items():
             fields = " | ".join(seconds(p[k]) for k in KEYS)
             lines.append(
-                f"| {arm} / {provider} | {p['recorded_sessions']} | {fields} | {p['missing_arm_ledgers']} |"
+                f"| {arm} / {provider} | {p['recorded_sessions']} | {fields} | "
+                f"{p['total']['missing_arm_totals']} | {p['missing_arm_ledgers']} |"
             )
     lines += [
         "",

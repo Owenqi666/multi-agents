@@ -1,15 +1,14 @@
 import { useState } from 'react';
 import { useJobs } from '../api/jobs';
-import type { FindingMember, Job, PlanningDecision, PlanningDependency, PlanningInputView, PlanningQuestion, PlanningView, ReviewFindings, RoleRequest, Workspace } from '../api/types';
+import type { FindingMember, Job, PlanningDecision, PlanningDependency, PlanningInputView, PlanningQuestion, PlanningView, ReviewFindings, Workspace } from '../api/types';
 import { useWorkspace, useWorkspaceWritesAllowed } from '../api/workspace';
 import { shortId } from '../app/labels';
 import { Link, navigate, to } from '../app/router';
 import { ActionButton } from '../components/Action';
 import { Badge, endingText, jobEnding } from '../components/Badge';
 import { EmptyState } from '../components/EmptyState';
-import { candidatesFor, effortsFor, ModelPicker, requestFrom, type PickerChoice } from '../components/ModelPicker';
+import { EnvironmentHint, RoleModel } from '../components/RoleModel';
 import { ReadFrame } from '../components/ReadNote';
-import { EnvironmentHint } from './GoalPages';
 import { Facts, Page, Section, useResource } from './common';
 import { useFindings } from './ReviewFindings';
 import { tx } from '../i18n';
@@ -17,15 +16,6 @@ import { tx } from '../i18n';
 type Dependency = Omit<PlanningDependency, 'source'>;
 type Decision = Omit<PlanningDecision, 'source'>;
 const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
-const DRAFT_FAMILIES = ['Fable', 'Opus', 'Sonnet'];
-const REVIEW_FAMILIES = ['Astra', 'Sol', 'Terra'];
-
-function selectableRequest(ws: Workspace, source: RoleRequest | undefined, families: string[]): RoleRequest | null {
-  if (!source) return null;
-  const candidate = candidatesFor(ws, 'review', families).find((item) => item.provider === source.provider && item.model === source.model);
-  return effortsFor(candidate).includes(source.effort) ? source : null;
-}
-
 /** The finding a correction starts from, and the commit the review looked at. */
 export interface Correction {
   member: FindingMember;
@@ -50,17 +40,6 @@ function correctionRequirements({ seat, finding: f }: FindingMember): string {
   ].join('\n');
 }
 
-/** The request the service makes for a planning seat the user left unspecified. A service
- *  that does not report its defaults gets no line: the page does not guess them. */
-function DefaultRequest({ request }: { request: RoleRequest | null | undefined }) {
-  if (!request || typeof request.model !== 'string' || !request.model) return null;
-  return (
-    <p className="muted plan-default">
-      {tx('不指定时默认使用')} <code>{request.provider}</code> · <code>{request.model}</code> · {request.effort}
-    </p>
-  );
-}
-
 function TaskPlanForm({ ws, source, question, correction }: { ws: Workspace; source?: PlanningInputView; question?: PlanningQuestion; correction?: Correction }) {
   const { active, settling, submitting } = useJobs();
   // A correction starts from the commit that was reviewed. A pasted diff has none, so the
@@ -68,10 +47,6 @@ function TaskPlanForm({ ws, source, question, correction }: { ws: Workspace; sou
   const reviewed = correction?.source?.correction_baseline ?? null;
   const [baseline, setBaseline] = useState(correction ? reviewed ?? '' : source?.frozen_rules?.baseline_commit ?? ws.head ?? '');
   const [requirements, setRequirements] = useState(correction ? correctionRequirements(correction.member) : source?.requirements ?? '');
-  const [draftOverride, setDraftOverride] = useState<boolean | null>(null);
-  const [reviewOverride, setReviewOverride] = useState<boolean | null>(null);
-  const [draft, setDraft] = useState<PickerChoice | null>(null);
-  const [review, setReview] = useState<PickerChoice | null>(null);
   const [dependencies, setDependencies] = useState<Dependency[]>(source?.dependencies ?? []);
   const [decisions, setDecisions] = useState<Decision[]>(() => {
     const saved = source?.decisions ?? [];
@@ -80,14 +55,6 @@ function TaskPlanForm({ ws, source, question, correction }: { ws: Workspace; sou
       : saved;
   });
 
-  const previousDraft = selectableRequest(ws, source?.draft_request, DRAFT_FAMILIES);
-  const previousReview = selectableRequest(ws, source?.review_request, REVIEW_FAMILIES);
-  const draftExplicit = draftOverride ?? previousDraft !== null;
-  const reviewExplicit = reviewOverride ?? previousReview !== null;
-  const draftChoice = draft ?? previousDraft;
-  const reviewChoice = review ?? previousReview;
-  const draftRequest = draftExplicit ? requestFrom(ws, 'review', draftChoice) : null;
-  const reviewRequest = reviewExplicit ? requestFrom(ws, 'review', reviewChoice) : null;
   const invalidDeclaration = dependencies.some((value) => !value.task_id.trim() || !SHA.test(value.baseline_commit.trim()) || !value.detail.trim())
     || decisions.some((value) => !value.question.trim() || !value.resolution.trim() || !value.detail.trim());
   // A correction whose job ended without a plan to open stays on this form and says how the
@@ -96,7 +63,6 @@ function TaskPlanForm({ ws, source, question, correction }: { ws: Workspace; sou
   const [ended, setEnded] = useState<Job | null>(null);
   const reason = correction && !reviewed && !baseline.trim() ? tx('粘贴的补丁没有候选提交，请明确填写这个仓库里的基线。')
     : !baseline.trim() || !requirements.trim() ? tx('先填写基线和需求。')
-    : (draftExplicit && !draftRequest) || (reviewExplicit && !reviewRequest) ? tx('先选好指定的模型和档位。')
     : invalidDeclaration ? tx('请填完整声明。每条依赖需要完整的基线 SHA。') : null;
 
   function updateDependency(index: number, update: Partial<Dependency>) {
@@ -133,17 +99,10 @@ function TaskPlanForm({ ws, source, question, correction }: { ws: Workspace; sou
           {reviewed ? <p className="action-why">{tx('关联修复从被审核的提交开始，基线不能改。')}</p> : null}
           <textarea className="field big" rows={7} value={requirements} onChange={(event) => setRequirements(event.target.value)} aria-label={tx('单卡需求')} />
         </Section>
-        <Section title={tx('规划席位')} note={tx('Claude 草拟任务卡，Codex 复核。可以指定模型和档位。')}>
+        <Section title={tx('规划席位')} note={tx('草拟和复核使用各自独立的会话。')}>
           <div className="plan-models">
-            <label className="check"><input type="checkbox" checked={draftExplicit} onChange={(event) => setDraftOverride(event.target.checked)} /> {tx('指定草拟模型')}</label>
-            {/* What the service requests when the form names nothing. Shown, never submitted. */}
-            {!draftExplicit ? <DefaultRequest request={ws.defaults?.task_plan?.draft} /> : null}
-            {source?.draft_request && !previousDraft ? <p className="muted">{tx('原草拟请求')} <code>{source.draft_request.model}</code> · {source.draft_request.effort} {tx('当前不可选。可指定新的草拟模型或使用默认设置。')}</p> : null}
-            {draftExplicit ? <ModelPicker ws={ws} role="review" only={DRAFT_FAMILIES} value={draftChoice} onChange={setDraft} label={tx('草拟模型')} /> : null}
-            <label className="check"><input type="checkbox" checked={reviewExplicit} onChange={(event) => setReviewOverride(event.target.checked)} /> {tx('指定复核模型')}</label>
-            {!reviewExplicit ? <DefaultRequest request={ws.defaults?.task_plan?.plan_review} /> : null}
-            {source?.review_request && !previousReview ? <p className="muted">{tx('原复核请求')} <code>{source.review_request.model}</code> · {source.review_request.effort} {tx('当前不可选。可指定新的复核模型或使用默认设置。')}</p> : null}
-            {reviewExplicit ? <ModelPicker ws={ws} role="review" only={REVIEW_FAMILIES} value={reviewChoice} onChange={setReview} label={tx('规划复核')} /> : null}
+            <RoleModel request={ws.defaults?.task_plan?.draft ?? null} label={tx('草拟模型')} />
+            <RoleModel request={ws.defaults?.task_plan?.plan_review ?? null} label={tx('规划复核')} />
           </div>
         </Section>
         <Section title={tx('声明')}>
@@ -185,8 +144,6 @@ function TaskPlanForm({ ws, source, question, correction }: { ws: Workspace; sou
             args={() => ({
               baseline: baseline.trim(), requirements,
               ...(correction ? { review_anchor: correction.member.anchor } : {}),
-              ...(draftRequest ? { draft: { model: draftRequest.model, effort: draftRequest.effort } } : {}),
-              ...(reviewRequest ? { plan_review: { model: reviewRequest.model, effort: reviewRequest.effort } } : {}),
               ...(dependencies.length || decisions.length ? { declarations: {
                 dependencies: dependencies.map((value) => ({ ...value, task_id: value.task_id.trim(), baseline_commit: value.baseline_commit.trim().toLowerCase(), source: 'user_declared' })),
                 decisions: decisions.map((value) => ({ ...value, source: 'user_declared' })),

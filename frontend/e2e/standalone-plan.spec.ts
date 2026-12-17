@@ -1,17 +1,11 @@
 import { expect, test, type Page } from '@playwright/test';
 import type { PlanningView, TaskView, Workspace } from '../src/api/types';
-import { act, jobRequest, NetworkLog, OfflineEnv, pick, readback, refreshEnvironments } from './support';
+import { act, ASTRA, jobRequest, NetworkLog, OfflineEnv, expectRole, readback, refreshEnvironments } from './support';
 
 const AMOUNT = 'Implement the standalone amount.\n';
 const QUESTION_REQUIREMENTS = 'Implement the amount after the reporting cutoff decision.\n';
 const QUESTION = 'Which reporting cutoff should the amount use?';
 const ANSWER = 'Use 16:30 London time.';
-const DRAFT = { model: 'claude-opus-5-5', effort: 'low' };
-const REVIEW = { model: 'gpt-6.2-sol', effort: 'low' };
-const FALLBACKS = [
-  { provider: 'codex', model: 'gpt-6.1-terra', effort: 'low' },
-  { provider: 'claude-code', model: 'claude-sonnet-5-5', effort: 'high' },
-];
 
 interface Decision {
   question: string;
@@ -48,14 +42,8 @@ async function fillPlan(page: Page, baseline: string, requirements: string) {
   await page.getByLabel('基线提交', { exact: true }).fill(baseline);
   await page.getByLabel('单卡需求', { exact: true }).fill(requirements);
   await refreshEnvironments(page);
-  await selectPlanningModels(page);
-}
-
-async function selectPlanningModels(page: Page) {
-  await page.getByLabel('指定草拟模型', { exact: true }).check();
-  await page.getByLabel('指定复核模型', { exact: true }).check();
-  await pick(page, '草拟模型', DRAFT.model, DRAFT.effort);
-  await pick(page, '规划复核', REVIEW.model, REVIEW.effort);
+  await expectRole(page, '草拟模型');
+  await expectRole(page, '规划复核');
 }
 
 async function fillDecisionAnswer(page: Page, decision: Decision) {
@@ -109,7 +97,7 @@ test('新建单卡可重试失败，沿用冻结输入复核并从同一个规�
     await fillDecisionAnswer(page, decision);
 
     const { args, url, plan: failed } = await submitPlan(page);
-    expect(args).toEqual({ baseline, requirements: AMOUNT, draft: DRAFT, plan_review: REVIEW, declarations });
+    expect(args).toEqual({ baseline, requirements: AMOUNT, declarations });
     expect(failed).toMatchObject({
       phase: 'failed',
       task_run_id: null,
@@ -118,8 +106,8 @@ test('新建单卡可重试失败，沿用冻结输入复核并从同一个规�
         input: {
           requirements: AMOUNT,
           frozen_rules: { baseline_commit: baseline },
-          draft_request: { provider: 'claude', ...DRAFT },
-          review_request: { provider: 'codex', ...REVIEW },
+          draft_request: ASTRA,
+          review_request: ASTRA,
           ...declarations,
         },
       },
@@ -145,31 +133,29 @@ test('新建单卡可重试失败，沿用冻结输入复核并从同一个规�
     expect(ready.attempts.draft).toHaveLength(2);
     expect(ready.attempts.draft[0]).toEqual(failed.attempts.draft[0]);
     expect(ready.attempts.draft[1]).toMatchObject({
-      request: { request: { provider: 'claude', ...DRAFT } },
+      request: { request: ASTRA },
       runtime: { number: 2, status: 'succeeded' },
     });
     expect(ready.attempts.review).toHaveLength(1);
     expect(ready.attempts.review[0]).toMatchObject({
-      request: { request: { provider: 'codex', ...REVIEW } },
+      request: { request: ASTRA },
       runtime: { number: 1, status: 'succeeded' },
     });
 
-    for (const [index, choice] of FALLBACKS.entries()) {
-      await page.getByRole('button', { name: '添加备选', exact: true }).click();
-      await pick(page, `备选 ${index + 1}`, choice.model, choice.effort);
-    }
+    await expectRole(page, '实施模型');
+    await expect(page.getByRole('button', { name: '添加备选' })).toHaveCount(0);
     const implementation = jobRequest(page, 'task.run');
     await act(page, '开始实施');
     expect((await implementation).postDataJSON().args).toEqual({
       planning_run_id: failed.planning_run_id,
-      fallbacks: FALLBACKS,
+      implementation: ASTRA,
     });
     await expect(page).toHaveURL(/\/tasks\//);
     const task = await readback<TaskView>(page, page.url().replace('/tasks/', '/api/resources/task/') + '?implementation=1');
     expect(task.planning_run_id).toBe(failed.planning_run_id);
     expect(task.verification).toBe('verified');
     expect(task.candidate).toMatch(/^[a-f0-9]{40}$/);
-    expect(task.attempts[0]!.events?.find((event) => event.kind === 'task_execution_prepared')?.dispatch_policy?.fallbacks).toEqual(FALLBACKS);
+    expect(task.attempts[0]!.events?.find((event) => event.kind === 'task_execution_prepared')?.dispatch_policy?.fallbacks).toEqual([]);
 
     const posts = net.posts().length;
     await page.getByRole('link', { name: '单卡', exact: true }).click();
@@ -193,7 +179,7 @@ test('新建单卡可重试失败，沿用冻结输入复核并从同一个规�
       drafts: reopened.attempts.draft.map((attempt) => attempt.runtime),
       review: reopened.attempts.review[0]!.request.request,
       declarations,
-      fallbacks: FALLBACKS,
+      implementation: ASTRA,
       candidate: task.candidate,
     });
   } catch (error) {
@@ -228,10 +214,8 @@ test('未回答的问题阻止实施，提交用户回答时新建冻结规划',
     await expect(page.getByLabel('单卡需求', { exact: true })).toHaveValue(QUESTION_REQUIREMENTS);
     await expect(page.getByLabel('问题 1', { exact: true })).toHaveValue(QUESTION);
     await expect(page.getByRole('button', { name: '开始单卡规划', exact: true })).toBeDisabled();
-    await expect(page.getByLabel('草拟模型：模型', { exact: true })).toHaveValue(DRAFT.model);
-    await expect(page.getByLabel('草拟模型：档位', { exact: true })).toHaveValue(DRAFT.effort);
-    await expect(page.getByLabel('规划复核：模型', { exact: true })).toHaveValue(REVIEW.model);
-    await expect(page.getByLabel('规划复核：档位', { exact: true })).toHaveValue(REVIEW.effort);
+    await expectRole(page, '草拟模型');
+    await expectRole(page, '规划复核');
     const decision: Decision = {
       question: QUESTION,
       resolution: ANSWER,
@@ -243,8 +227,6 @@ test('未回答的问题阻止实施，提交用户回答时新建冻结规划',
     expect(answered.args).toEqual({
       baseline,
       requirements: QUESTION_REQUIREMENTS,
-      draft: DRAFT,
-      plan_review: REVIEW,
       declarations: { dependencies: [], decisions: [decision] },
     });
     expect(answered.plan.planning_run_id).not.toBe(blocked.plan.planning_run_id);

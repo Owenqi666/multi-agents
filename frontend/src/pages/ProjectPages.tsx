@@ -1,4 +1,3 @@
-import { useCallback, useState } from 'react';
 import { api } from '../api/client';
 import { useJobs } from '../api/jobs';
 import { useRead } from '../api/reads';
@@ -9,9 +8,9 @@ import { Link, navigate, to } from '../app/router';
 import { ActionButton } from '../components/Action';
 import { Badge } from '../components/Badge';
 import { EmptyState } from '../components/EmptyState';
-import { ModelPicker, requestFrom, type PickerChoice } from '../components/ModelPicker';
+import { EnvironmentHint, RoleModel, requestFrom } from '../components/RoleModel';
 import { ReadFrame } from '../components/ReadNote';
-import { EnvironmentHint } from './GoalPages';
+import { recordedProgress } from './RecordedDemo';
 import { WholeTaskOwnerPanel } from './WholeTaskOwnerPanel';
 import { Facts, Page, Section, useResource } from './common';
 import { tx } from '../i18n';
@@ -57,10 +56,9 @@ function PlanRow({ plan }: { plan: Project['plans'][number] }) {
 function GoalBlock({ goal, plans }: { goal: Goal; plans: Project['plans'] }) {
   const ws = useWorkspace();
   const archive = useArchiveMode();
-  const [planner, setPlanner] = useState<PickerChoice | null>(null);
-  const onPlanner = useCallback((v: PickerChoice | null) => setPlanner(v), []);
-  const req = requestFrom(ws.data, 'planner', planner);
+  const req = requestFrom(ws.data, 'planner');
   const mine = plans.filter((p) => p.goal_id === goal.goal_id);
+  const staleNote = recordedProgress(goal);
   const { active } = useJobs();
   const planning = active && (active.action === 'project.plan') && (active.args as { goal_id?: string } | null)?.goal_id === goal.goal_id;
   return (
@@ -73,12 +71,12 @@ function GoalBlock({ goal, plans }: { goal: Goal; plans: Project['plans'] }) {
       ]} />
       {!archive && <Link className="btn" href={to('goals', goal.goal_id)}>{tx('打开整题工作区')}</Link>}
       <h3 className="sub-head">{tx('计划')}</h3>
-      {mine.length ? <ul className="plain-list">{mine.map((p) => <PlanRow key={p.plan_id} plan={p} />)}</ul> : <p className="muted">{tx('还没有计划。')}</p>}
-      {planning ? <p className="stale-note">{tx('计划生成中，最多 300 秒；上面的列表会出现进行中的计划。')}</p> : null}
-      <EnvironmentHint ws={ws.data} />
-      {archive ? null : <div className="form-actions">
-        <ModelPicker ws={ws.data} role="planner" value={planner} onChange={onPlanner} label={tx('规划者')} />
-        <ActionButton action="project.plan" primary label={mine.length ? tx('再生成一版计划') : tx('生成计划')} disabled={!req} reason={tx('先选好规划者。')}
+      {staleNote ?? (mine.length ? <ul className="plain-list">{mine.map((p) => <PlanRow key={p.plan_id} plan={p} />)}</ul> : <p className="muted">{tx('还没有计划。')}</p>)}
+      {planning ? <p className="stale-note">{tx('计划生成中，最多 20 分钟。进度会显示在上方列表中。')}</p> : null}
+      {staleNote ? null : <EnvironmentHint ws={ws.data} />}
+      {archive || staleNote ? null : <div className="form-actions">
+        <RoleModel request={req} label={tx('规划者')} />
+        <ActionButton action="project.plan" primary label={mine.length ? tx('再生成一版计划') : tx('生成计划')} disabled={!req} reason={tx('请检查 Codex 环境。')}
           confirm={mine.length ? tx('每次提交都会新建一份计划，确定再生成一版？') : undefined}
           args={() => ({ goal_id: goal.goal_id, planner: req })}
           onDone={(job) => { const id = job.resources?.find((r) => r.kind === 'project-plan')?.id; if (id) navigate(to('plans', id)); }} />

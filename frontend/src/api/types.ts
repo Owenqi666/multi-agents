@@ -116,7 +116,7 @@ export interface Workspace {
     stage_mode: 'direct' | 'delegate';
     sol: { model: string; effort: string };
     card_review: RoleRequest;
-    delegation?: Record<StageTopology, { splitter: RoleRequest; card_review: RoleRequest }>;
+    delegation?: Partial<Record<StageTopology, { splitter: RoleRequest; card_review: RoleRequest }>>;
     /** What single-card planning requests when the form names no model. */
     task_plan?: { draft?: RoleRequest | null; plan_review?: RoleRequest | null } | null;
   };
@@ -260,6 +260,11 @@ export interface Goal {
 export interface WholeTaskOwner {
   goal_id: Id;
   status: string;
+  workflow_outcome?: string;
+  workflow_note?: string | null;
+  failure_category?: string | null;
+  independently_reviewed?: boolean;
+  delivery_verified?: boolean;
   implementation: RoleRequest | null;
   candidate: string | null;
   checkpoint_candidate?: string | null;
@@ -270,6 +275,7 @@ export interface WholeTaskOwner {
     candidate: string;
     seat: RoleRequest;
     outcome: 'approved' | 'needs_work' | 'unverified';
+    selected_public_tests?: { candidate: string; status: string; plan_statuses?: Record<string, string> } | null;
     summary: string;
     findings: string[];
   } | null;
@@ -298,7 +304,7 @@ export interface ProjectPlan {
   error: unknown;
   document: { title: string; architecture?: string; shared_interfaces?: unknown; stages: PlanStage[] } | null;
   markdown?: string | null;
-  origin?: 'pm';
+  origin?: 'pm' | 'continuation';
   source_plan_id?: Id;
 }
 
@@ -414,7 +420,7 @@ export interface ImplementationAttempt {
     worktree?: string | null;
     started_at: string | null;
     kind: 'task_attempt_started' | 'task_rework_started';
-    source?: { review_round_id?: Id };
+    source?: { review_round_id?: Id; implementation_attempt?: number; test_attempt?: number; candidate_commit?: string };
   };
   runtime: Runtime | null;
   events?: { kind: string; dispatch_policy?: { fallbacks: RoleRequest[] } }[];
@@ -496,15 +502,45 @@ export interface ReviewRound {
   metadata: { kind: 'review' | 'confirmation'; created_at: string; automatic_rework?: boolean; rework_from_round_id?: Id; parent_round_id?: Id | null };
   seats: ReviewSeat[];
   assessment: Assessment | null;
+  assessment_scope?: 'historical_frozen_input';
   implementation_attempt?: number;
   test_attempt?: number;
   candidate?: string | null;
   current_eligible?: boolean;
+  /** A saved task review or its confirmation lacks a verified execution receipt. */
+  execution_incomplete?: boolean;
+  /** The blocking confirmation lacks verified execution evidence. This review's own receipts can still verify. */
+  confirmation_execution_incomplete?: boolean;
+  /** Original task review whose cross-confirmation still blocks this candidate. */
+  unresolved_confirmation_review_id?: Id;
+  /** Earlier integration review with an unresolved behavior check omitted by a later round. */
+  unresolved_behavior_round_id?: Id;
+  /** A rebase of the same files needs a new observation on this commit. */
+  unresolved_behavior_integration_id?: Id;
+  /** The interrupted amendment can be reviewed again on the same frozen input. */
+  repeat_amendment?: true;
   confirmation_round_id?: Id | null;
   verification?: string;
-  source_current?: boolean;
+  source_current?: boolean | null;
+  acceptance_evidence?: AcceptanceEvidence | null;
+  behavior_evidence?: { candidate: string; passed: boolean | null } | null;
   independent_review?: boolean;
   can_confirm?: boolean;
+}
+
+export interface AcceptanceCriterion {
+  task_run_id: Id;
+  task_hash: string;
+  ordinal: number;
+  text: string;
+}
+
+export interface AcceptanceEvidence {
+  plan: { integration_id: Id; candidate: string; rows?: AcceptanceCriterion[] };
+  independently_reviewed?: boolean;
+  passed: boolean;
+  rows: (AcceptanceCriterion & { measured_status?: string; status: string })[];
+  required_probes?: { probe_sha256: string; status: string }[];
 }
 
 export interface TaskView {
@@ -535,6 +571,7 @@ export interface Leaf {
   implementation_attempt?: number | null;
   candidate_verified: boolean;
   review_ready: boolean;
+  scratch_delivery_unavailable?: boolean;
   scratch_delivery?: {
     status: string;
     verified: boolean;
@@ -576,6 +613,9 @@ export interface StageIntegration {
   review_satisfied: boolean;
   evidence: {
     rebased_from?: Id | null;
+    rework_parent_id?: Id | null;
+    superseded_by?: Id | null;
+    test_evidence_verification?: string;
     test: { attempt: number; status: string; candidate: string | CandidateRef | null } | null;
     reviews: ReviewRound[];
     rework: IntegrationRework | null;
@@ -603,6 +643,9 @@ export interface DirectStage extends StageRun, StageGates {
 
 export interface DelegateStage extends StageRun, StageGates {
   mode: 'delegate';
+  /** Only on scratch stages. Null means no verified package, absent means unknown. */
+  scratch_acceptance_sha256?: string | null;
+  scratch_acceptance_problem?: 'review_started' | 'invalid_record';
   leaf_dispatch_blocked?: boolean;
   planning: PlanningView;
   split_verified: boolean;
@@ -633,14 +676,19 @@ export interface IntegrationRecord {
   target_baseline?: string;
   target_head?: string;
   target_is_current: boolean;
-  members: { task_run_id: Id; planning_run_id: Id; attempt: number; task_input?: { card?: { id?: string; goal?: string } } }[];
+  members: { task_run_id: Id; planning_run_id: Id; attempt: number; task_input?: { card?: { id?: string; goal?: string; acceptance_criteria?: string[] } } }[];
   candidate: CandidateRef | null;
   conflict: unknown;
   rebased_from: Id | null;
+  rework_parent_id?: Id | null;
   test: { attempt: number; status: string; candidate: CandidateRef | string | null } | null;
   test_history?: NonNullable<IntegrationRecord['test']>[];
   test_evidence_verification?: string;
+  test_source_errors?: string[];
+  acceptance_criteria?: AcceptanceCriterion[];
+  acceptance_evidence?: AcceptanceEvidence | null;
   reviews: ReviewRound[];
+  unresolved_confirmation_round_id?: Id;
   current_eligible: boolean;
   blocking_findings: unknown[];
   acceptance: IntegrationAcceptance | null;
@@ -659,6 +707,9 @@ export interface AttentionItem {
   id: Id;
   label: string;
   reason: string;
+  /** On review_task, the same test needs a fresh round instead of a seat retry. */
+  execution_incomplete?: boolean;
+  unresolved_confirmation_review_id?: Id;
   detail: string;
   href: string;
 }

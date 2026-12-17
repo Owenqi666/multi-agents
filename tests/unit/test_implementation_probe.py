@@ -100,7 +100,7 @@ class FakeAdapter:
 
     async def check_environment(self):
         return EnvironmentInfo(
-            cli_version="codex-cli 0.169.0"
+            cli_version="codex-cli 0.177.3"
             if self.provider == "codex"
             else "2.1.325 (Claude Code)",
             logged_in=True,
@@ -309,7 +309,7 @@ def test_probe_default_only_prepares_reviewable_plan(tmp_path, monkeypatch):
     assert plan["schema_version"] == 1 and plan["created_at"]
     assert set(plan["cases"]) == {"codex-native", "codex-write", "claude-write"}
     assert plan["requests"] == {
-        "codex": {"model": "gpt-6.1-terra", "effort": "medium"},
+        "codex": {"model": "gpt-6.3-astra", "effort": "ultra"},
         "claude": {"model": "claude-sonnet-5-5", "effort": "medium"},
     }
     assert plan["owner"]
@@ -494,8 +494,8 @@ def test_model_probe_requires_files_and_runtime_evidence(plan_path, fake_adapter
     report = asyncio.run(probe.execute_plan(plan_path, case="codex-write"))
     adapter = fake_adapters[1][0]
     assert report["status"] == "passed"
-    assert report["requested"] == {"model": "gpt-6.1-terra", "effort": "medium"}
-    assert adapter.config.model == "gpt-6.1-terra" and adapter.config.effort == "medium"
+    assert report["requested"] == {"model": "gpt-6.3-astra", "effort": "ultra"}
+    assert adapter.config.model == "gpt-6.3-astra" and adapter.config.effort == "ultra"
     assert report["terminal"]["reported_model"] == "runtime-reported-model"
     assert report["process_exit"] == -signal.SIGTERM
     assert report["cleanup"] == {
@@ -863,7 +863,7 @@ def native_transport(tmp_path, monkeypatch):
         async def _collect(self, argv, cwd, recorder, *, isolation=None):
             assert argv == [self.executable, "--version"]
             assert isolation is self.isolation
-            return "codex-cli 0.169.0\n", 0
+            return "codex-cli 0.177.3\n", 0
 
         async def _spawn(self, argv, cwd, recorder, *, pipe=False, isolation=None):
             assert argv == [self.executable, "app-server", "--strict-config"]
@@ -873,9 +873,9 @@ def native_transport(tmp_path, monkeypatch):
             self.process = process
             return process
 
-        async def _audit_codex(self, rpc, isolation):
+        async def _audit_codex(self, rpc, isolation, version):
             self.audit_called = True
-            await super()._audit_codex(rpc, isolation)
+            await super()._audit_codex(rpc, isolation, version)
             self.audit_finished = True
 
     class FakeRpc:
@@ -904,6 +904,14 @@ def native_transport(tmp_path, monkeypatch):
                     "marketplaces": {},
                     **copy.deepcopy(expected),
                 }
+                effective.pop("client_search_provider")
+                effective.update(code_mode=None, rollout_trace=None, responses=None)
+                effective["features"].update(
+                    mcp_shared_repl_cwd=True, realtime_frames_local=False
+                )
+                profile = effective["permissions"][effective["default_permissions"]]
+                profile["credentials"] = None
+                profile["network"]["transparent_tcp"] = None
                 if settings["mode"] == "audit-drift":
                     effective["permissions"]["multi-agent-owned-implementation"][
                         "filesystem"

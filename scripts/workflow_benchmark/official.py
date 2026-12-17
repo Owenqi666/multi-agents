@@ -14,6 +14,7 @@ import tarfile
 import tempfile
 import time
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -530,14 +531,15 @@ def check_pure_baseline(root, case, patch):
     }
 
 
-def grade(root, case, row, client, predictions, run_name):
+def grade(root, case, row, client, predictions, run_name, *, recheck=None):
     from official_registry import DATA, EVALUATOR
 
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", run_name):
         raise ValueError("Invalid private run label")
     folder = root / "grading" / run_name
     selected = []
-    for line in predictions.read_bytes().splitlines():
+    source = recheck() if recheck else predictions.read_bytes()
+    for line in source.splitlines():
         item = json.loads(line)
         if item.get("instance_id") == row["instance_id"]:
             selected.append(item)
@@ -559,7 +561,16 @@ def grade(root, case, row, client, predictions, run_name):
     folder.mkdir(parents=True, exist_ok=False)
     save(folder / "pure-baseline-check.json", checked)
     actual = folder / "predictions.jsonl"
-    actual.write_text(json.dumps(entry, ensure_ascii=False) + "\n")
+    payload = (json.dumps(entry, ensure_ascii=False) + "\n").encode()
+    actual.write_bytes(payload)
+
+    def check_inputs():
+        if recheck is not None:
+            from whole_task_delivery import receipt_bytes
+
+            if recheck() != source or receipt_bytes(actual) != payload:
+                raise ValueError("Grading inputs changed during preparation")
+
     image = ensure_image(client, row)
     env = os.environ.copy()
     env["PYTHONPATH"] = str(root / "evaluator")
@@ -581,9 +592,9 @@ def grade(root, case, row, client, predictions, run_name):
     prep = {
         "case": case,
         "source_predictions": str(predictions),
-        "source_predictions_sha256": hash_file(predictions),
+        "source_predictions_sha256": hashlib.sha256(source).hexdigest(),
         "patch_sha256": hashlib.sha256(patch).hexdigest(),
-        "predictions_sha256": hash_file(actual),
+        "predictions_sha256": hashlib.sha256(payload).hexdigest(),
         "argv": argv,
         "working_directory": str(folder),
         "pure_official_baseline_check": checked,
@@ -593,8 +604,10 @@ def grade(root, case, row, client, predictions, run_name):
         "daemon_image_id": image.id,
         "image_digest": row["image_digest"],
     }
+    check_inputs()
     save(folder / "started.json", prep)
     with (folder / "official-output.log").open("xb") as stdout:
+        check_inputs()
         done = subprocess.run(
             argv,
             cwd=folder,
@@ -650,6 +663,38 @@ def release(root, case, row, client):
     return {"case": case, "released": image_ref, "time": now()}
 
 
+def _completed_formal_grade(root, case, predictions, run_name, *, queued=False):
+    """After waiting for the case lock, a sibling slot may already own the verdict."""
+    arm = predictions.parent.name
+    batch = root.parent
+    if (
+        root.name != "trusted"
+        or predictions != batch / "runs" / case / arm / "predictions.jsonl"
+    ):
+        return None
+
+    from grade_identity import grading_folders
+    from score_identity import scan_scores
+
+    slot = {"case_id": case, "arm": arm, "phase": "sealed"}
+    names = [p.name for p in grading_folders(batch, slot)]
+    if run_name not in names:
+        return None
+    result, attempts, errors = scan_scores(batch, slot, predictions)
+    if errors:
+        raise ValueError(", ".join(errors))
+    # A competing supervisor can leave a later slot while this one waits.
+    # Apply the same high-water mark used by the supervisor on a cold restart.
+    if (
+        queued
+        and result is None
+        and attempts
+        and attempts[-1]["number"] >= names.index(run_name) + 1
+    ):
+        raise ValueError("Grader slot already consumed during lock wait")
+    return result
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--trusted", type=Path, required=True)
@@ -661,6 +706,7 @@ def main():
         if name == "grade":
             p.add_argument("--predictions", type=Path, required=True)
             p.add_argument("--run", required=True)
+            p.add_argument("--handoff-sha256", help=argparse.SUPPRESS)
     args = ap.parse_args()
     root = args.trusted.resolve()
     interpreter = root / "dependencies/official-venv/bin/python"
@@ -691,8 +737,28 @@ def main():
                 answer["official_baseline"],
             )
         elif args.action == "grade":
+            predictions = args.predictions.resolve()
+            recheck = None
+            if args.handoff_sha256 is not None:
+                from grade_identity import queued_prediction
+
+                recheck = partial(
+                    queued_prediction,
+                    root,
+                    args.case,
+                    predictions,
+                    args.run,
+                    args.handoff_sha256,
+                )
+                recheck()
+            settled = _completed_formal_grade(
+                root, args.case, predictions, args.run, queued=recheck is not None
+            )
+            if settled is not None:
+                print(settled["score"], True, settled["resolved"])
+                return
             answer = grade(
-                root, args.case, row, client, args.predictions.resolve(), args.run
+                root, args.case, row, client, predictions, args.run, recheck=recheck
             )
             print(
                 root / "grading" / args.run / "score.json",

@@ -1,7 +1,7 @@
 // Every interface string has an English entry, and pages render without Chinese in English
 // mode (the recorded samples carry English data, so any Han character left is interface text).
 
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { setTransport } from '../api/client';
 import { jobs } from '../api/jobs';
@@ -9,6 +9,7 @@ import type { Job } from '../api/types';
 import { EN } from '../i18n/en';
 import { setLangForTest, tx } from '../i18n';
 import { ACTION_LABEL, KIND_LABEL } from '../app/labels';
+import { App } from '../app/App';
 import { IntegrationPage } from '../pages/IntegrationPage';
 import { JobPage } from '../pages/JobPages';
 import { ReviewPage } from '../pages/ReviewPage';
@@ -95,6 +96,32 @@ describe.skipIf(!haveSamples)('pages in English', () => {
       await screen.findByText('Gates');
       noChinese(view.container);
       view.unmount();
+    }
+  });
+
+  it.each(['/', '/stages/'])('redraws the same story in place on %s without another read', async (path) => {
+    const stage = sample<{ data: { stage_run_id: string } }>('accept', '027.json');
+    const id = stage.data.stage_run_id;
+    const transport = fakeTransport({
+      '/workspace': workspace(), '/jobs': { items: [] }, '/attention': { complete: true, items: [] },
+      '/runs': { items: [{ kind: 'stage', id, updated_at: '2026-01-02' }] },
+      [`/resources/stage/${id}`]: stage,
+    });
+    setTransport(transport);
+    const prior = window.location.pathname;
+    window.history.replaceState(null, '', path === '/' ? path : path + id);
+    try {
+      const view = render(<App />);
+      const first = await screen.findByRole('button', { name: /第 1 步/ });
+      const reads = transport.calls.filter((call) => call === 'GET /resources/stage/' + id);
+      expect(reads).toHaveLength(1);
+      fireEvent.click(screen.getByRole('radio', { name: 'English' }));
+      expect(first.isConnected).toBe(true);
+      expect(first.getAttribute('aria-label')).not.toMatch(HAN);
+      expect(view.container.querySelector('.tick')?.getAttribute('aria-label')).toBe(first.getAttribute('aria-label'));
+      expect(transport.calls.filter((call) => call === 'GET /resources/stage/' + id)).toEqual(reads);
+    } finally {
+      window.history.replaceState(null, '', prior);
     }
   });
 

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from multi_agent.adapters.codex_isolation import default_codex
 from multi_agent.adapters.ownership import OwnershipLedger
 from multi_agent.adapters.probe import cli
 from multi_agent.adapters.probe.cli import main
@@ -1188,10 +1189,10 @@ def test_cli_passes_the_documented_defaults_to_runner(monkeypatch):
             ["codex-turn"],
             {
                 "out": Path("probe-runs"),
-                "codex_bin": "codex",
+                "codex_bin": default_codex(),
                 "claude_bin": "claude",
-                "codex_model": "gpt-6.1-sol",
-                "codex_effort": "high",
+                "codex_model": "gpt-6.3-astra",
+                "codex_effort": "ultra",
                 "claude_model": "claude-opus-5-5",
                 "claude_effort": "high",
                 "claude_session_args": None,

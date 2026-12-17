@@ -129,11 +129,7 @@ def pytest_measure(
             for node in selected_scopes(report.nodeid):
                 phases.setdefault(node, {}).setdefault(report.nodeid, {})[
                     report.when
-                ] = (
-                    "unverified"
-                    if getattr(report, "wasxfail", None)
-                    else report.outcome
-                )
+                ] = "unverified" if hasattr(report, "wasxfail") else report.outcome
 
     import contextlib
     from tempfile import TemporaryFile
@@ -157,14 +153,20 @@ def pytest_measure(
         status = int(pytest.main([*options, "--", *targets], plugins=[Record()]))
         diag.seek(0)
         diagnostic = diag.read(2000)
-    if status in (2, 3, 4, 5) and len(ids) > 1:
+    if status in (2, 3, 4, 5) and len(targets) > 1:
         # An uncollectable selector can abort its siblings before they run. Retry
-        # only untouched nodes individually; never repeat an already executed test.
-        for node in list(ids):
-            if node not in phases:
+        # each untouched target once, with all scopes covered by a file together.
+        for target in targets:
+            if target not in phases:
+                scopes = [
+                    node
+                    for node in ids
+                    if node == target
+                    or (target in files and node.startswith(target + "::"))
+                ]
                 checks.extend(
                     pytest_measure(
-                        ids.pop(node),
+                        [r for node in scopes for r in ids.pop(node)],
                         source,
                         clear_project_wide_pytest_addopts,
                         owner_options=owner_options,
@@ -184,9 +186,14 @@ def pytest_measure(
             and not deselected[node]
             and not (whole_file and collection_errors)
         )
+        # A concrete call failure is a repair obligation even if cleanup also
+        # failed. A stage witness still requires all three phases to complete.
+        failed_call = owner_options is not None and any(
+            p.get("call") == "failed" for p in seen
+        )
         actual = (
             "failed"
-            if "failed" in outcomes
+            if failed_call or "failed" in outcomes
             else "passed"
             if status in (0, 1)
             and seen
@@ -199,7 +206,7 @@ def pytest_measure(
             evidence = {
                 "public_test": node,
                 "file_sha256": r["public_test_sha256"],
-                "phase_results": seen[:12],
+                "phase_results": seen,
                 "pytest_exit": status,
             }
             if whole_file:
@@ -251,6 +258,34 @@ def pytest_measure(
     return checks
 
 
+def _isolated_pytest(rows, source, clear_addopts, owner_options, packet_limit):
+    """Run in the same sandbox and process group, before loading any fixture code."""
+    import os
+    from tempfile import TemporaryFile
+
+    # The host starts a fresh, single-threaded interpreter with one deadline for
+    # both groups. Keep pytest imports, environment changes and globals private.
+    with TemporaryFile() as packet:
+        worker = os.fork()
+        if worker == 0:
+            try:
+                results = pytest_measure(
+                    rows, source, clear_addopts, owner_options=owner_options
+                )
+                packet.write(json.dumps(results, allow_nan=False).encode())
+                packet.flush()
+                os._exit(0)
+            finally:
+                # An exception or SystemExit must never resume the parent's observer.
+                os._exit(1)
+        _, status = os.waitpid(worker, 0)
+        packet.seek(0)
+        raw = packet.read(packet_limit + 1 if packet_limit else -1)
+        if status or not raw or (packet_limit and len(raw) > packet_limit):
+            raise ValueError("isolated pytest group did not return a complete result")
+        return json.loads(raw)
+
+
 def measure(
     actions,
     declarations,
@@ -258,21 +293,33 @@ def measure(
     clear_project_wide_pytest_addopts=False,
     *,
     owner_options=None,
+    packet_limit=None,
 ):
     import dis
     from traceback import walk_tb
 
-    checks = (
-        pytest_measure(
-            [r for r in declarations if r["select"] == "pytest"],
+    tests = [r for r in declarations if r["select"] == "pytest"]
+    selected = [r for r in declarations if r["select"] != "pytest"]
+    if not selected:
+        return pytest_measure(
+            tests,
             source,
             clear_project_wide_pytest_addopts,
             owner_options=owner_options,
         )
-        if any(r["select"] == "pytest" for r in declarations)
+    checks = (
+        _isolated_pytest(
+            tests,
+            source,
+            clear_project_wide_pytest_addopts,
+            owner_options,
+            packet_limit,
+        )
+        if tests
         else []
     )
-    selected = [r for r in declarations if r["select"] != "pytest"]
+    if isinstance(actions, str):
+        actions = load_fixture(actions)
     for action in dict.fromkeys(r["action"] for r in selected):
         rows = [r for r in selected if r["action"] == action]
         observed = {r["id"]: [] for r in rows}
@@ -522,12 +569,10 @@ def main():
         # Only the host measurement writes the packet. Ordinary fixture output,
         # including output from its subprocesses, goes to the diagnostic log.
         + "\nimport os\nwith os.fdopen(os.dup(1),'w',encoding='ascii') as packet:\n"
-        + "    os.dup2(2,1)\n    fixture=load_fixture("
-        + repr(setup)
-        + ")\n"
-        + "    print('PUBLIC_OBSERVATIONS='+json.dumps(measure(fixture,"
+        + "    os.dup2(2,1)\n"
+        + f"    print('PUBLIC_OBSERVATIONS='+json.dumps(measure({setup!r},"
         + repr(declarations)
-        + f",root,{clear_addopts!r}),allow_nan=False),file=packet)\n"
+        + f",root,{clear_addopts!r},packet_limit={MAX_BEHAVIOR_BYTES}),allow_nan=False),file=packet)\n"
     )
     command = [config["python"], "-ISB", "-c", code, str(tree)]
     run = public_test(

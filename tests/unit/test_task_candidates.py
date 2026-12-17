@@ -36,6 +36,7 @@ from multi_agent.core.task_events import (
 )
 from multi_agent.core.task_execution import task_execution_hash
 from multi_agent.core.task_state import TaskPhase
+from multi_agent.core.workspaces import WorkspaceFile
 from multi_agent.store.planning_store import PlanningStore
 
 # Register old fixtures explicitly, without collecting their test functions.
@@ -945,6 +946,146 @@ def reverse_tree_entries(body, oid_bytes):
     result = b"".join(reversed(entries))
     assert result != body
     return result
+
+
+def revision_tree(repo, object_format="sha1"):
+    git = workspaces._git
+    git(repo, "init", "--quiet", "--template=", f"--object-format={object_format}")
+    empty = git(repo, "mktree", input_bytes=b"").decode().strip()
+    parent = git(repo, "commit-tree", empty, "-m", "empty").decode().strip()
+    files = tuple(
+        WorkspaceFile(path, mode, object_hash("blob", body, object_format), body)
+        for path, mode, body in (
+            ("link", "120000", b"nested/run"),
+            ("nested/run", "100755", b"\0\xff"),
+            ("nested/空\tfile", "100644", b""),
+            ("same", "100644", b"\0\xff"),
+        )
+    )
+    tree = workspaces._write_tree(repo, files)
+    listing = git(repo, "ls-tree", tree) + f"040000 tree {empty}\tunused\n".encode()
+    tree = git(repo, "mktree", input_bytes=listing).decode().strip()
+    nested = git(repo, "rev-parse", f"{tree}:nested").decode().strip()
+    commit = (
+        git(repo, "commit-tree", tree, "-p", parent, "-m", "message").decode().strip()
+    )
+    body = object_body(repo, "commit", commit) + b"\xff\n"
+    revision = git(
+        repo, "hash-object", "-t", "commit", "-w", "--stdin", input_bytes=body
+    )
+    return revision.decode().strip(), parent, tree, nested, empty, files
+
+
+@pytest.mark.parametrize("object_format", ["sha1", "sha256"])
+def test_revision_lists_once_and_checks_all_objects(
+    tmp_path, monkeypatch, object_format
+):
+    revision, parent, tree, nested, empty, files = revision_tree(
+        tmp_path, object_format
+    )
+    assert workspaces._baseline_files(tmp_path, revision) == files
+    actual = workspaces.snapshot._git
+    calls = []
+    batches = []
+
+    def traced(repo, *args, input_bytes=None):
+        calls.append(args)
+        if "cat-file" in args:
+            batches.append(input_bytes.decode().splitlines())
+        return actual(repo, *args, input_bytes=input_bytes)
+
+    monkeypatch.setattr(workspaces.snapshot, "_git", traced)
+    assert boundary._revision(tmp_path, revision, object_format) == (
+        tree,
+        (parent,),
+        files,
+    )
+    assert batches == [
+        [revision],
+        sorted({tree, nested, empty}),
+        [f.oid for f in files],
+    ]
+    populated = (sum("ls-tree" in args for args in calls), len(calls))
+    calls.clear()
+    batches.clear()
+    assert boundary._revision(tmp_path, parent, object_format) == (empty, (), ())
+    assert batches == [[parent], [empty]]
+    unpopulated = (sum("ls-tree" in args for args in calls), len(calls))
+    assert (populated, unpopulated) == ((1, 4), (1, 3))
+
+
+def test_malformed_workspace_revision_cannot_supply_an_empty_listing(tmp_path):
+    with pytest.raises((TypeError, ValueError)):
+        workspaces._baseline_files(tmp_path, [])
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "entries",
+        "files",
+        "bytes",
+        "file-size",
+        "mode",
+        "oid",
+        "path",
+        "length",
+        "record",
+    ],
+)
+def test_revision_rejects_bad_listing_before_blob_read(tmp_path, monkeypatch, fault):
+    revision, _, _, nested, _, files = revision_tree(tmp_path)
+    limits = {
+        "entries": (boundary, "MAX_FILES"),
+        "files": (workspaces.snapshot, "MAX_FILES"),
+        "bytes": (workspaces.snapshot, "MAX_SNAPSHOT_BYTES"),
+        "file-size": (workspaces.snapshot, "MAX_FILE_BYTES"),
+    }
+    if fault in limits:
+        monkeypatch.setattr(*limits[fault], 1)
+    actual = workspaces.snapshot._git
+
+    def altered(repo, *args, input_bytes=None):
+        if "cat-file" in args:
+            assert all(item.oid.encode() not in input_bytes for item in files)
+        raw = actual(repo, *args, input_bytes=input_bytes)
+        if "ls-tree" not in args:
+            return raw
+        if fault == "mode":
+            return raw.replace(b"100755 blob", b"160000 commit")
+        if fault == "oid":
+            return raw.replace(nested.encode(), b"abc")
+        if fault == "path":
+            return raw.replace(b"\tsame\0", b"\tLINK\0")
+        if fault == "length" and "-l" in args:
+            return raw.replace(b"2\tsame\0", b"?\tsame\0")
+        if fault == "record":
+            return raw + b"truncated"
+        return raw
+
+    monkeypatch.setattr(workspaces.snapshot, "_git", altered)
+    with pytest.raises(ValueError):
+        boundary._revision(tmp_path, revision, "sha1")
+
+
+def test_candidate_inspection_reads_candidate_tree_again(archive, monkeypatch):
+    event = freeze(archive)
+    actual = boundary._git
+    reads = 0
+
+    def second_read(repo, *args, **kwargs):
+        nonlocal reads
+        raw = actual(repo, *args, **kwargs)
+        if args[0] == "ls-tree" and args[-1] == event.delivery.tree:
+            reads += 1
+            if reads == 2:
+                return raw + b"truncated"
+        return raw
+
+    monkeypatch.setattr(boundary, "_git", second_read)
+    with pytest.raises(ValueError):
+        inspect(archive)
+    assert reads == 2
 
 
 @pytest.mark.parametrize(

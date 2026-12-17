@@ -10,8 +10,10 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from multi_agent.adapters.codex_isolation import default_codex
+from multi_agent.core.behavior_history import amends_behavior, review_verdict
 from multi_agent.core.events import freeze_json
-from multi_agent.core.integration import IntegrationRecord
+from multi_agent.core.integration import IntegrationCandidate, IntegrationRecord
 from multi_agent.core.integration_testing import IntegrationTestResult
 from multi_agent.core.integration_verification import (
     IntegrationAcceptance,
@@ -19,17 +21,27 @@ from multi_agent.core.integration_verification import (
     IntegrationTestAttempt,
     IntegrationTestRequest,
 )
-from multi_agent.core.review_input import ExecutedCommand, IntegrationReviewInput
+from multi_agent.core.model_policy import FLAGSHIP, model_timeout
+from multi_agent.core.review_input import (
+    ExecutedCommand,
+    IntegrationReviewInput,
+    behavior_verdict,
+    integration_review_basis,
+)
 from multi_agent.core.state import Disposition, SeatConfig
-from multi_agent.core.task_execution import task_execution_value
+from multi_agent.core.task_execution import task_execution_json, task_execution_value
 from multi_agent.core.task_test_execution import TaskTestPolicy
 from multi_agent.core.tasks import FrozenProjectRules
-from multi_agent.store.integration_store import IntegrationStore
+from multi_agent.store.integration_store import (
+    IntegrationStore,
+    UnresolvedBehaviorError,
+    UnresolvedConfirmationError,
+    integration_review_directory,
+)
 
 from . import acceptance_evidence as coverage
 from . import runner
 from .behavior_evidence import MAX_BEHAVIOR_BYTES, read_behavior_evidence
-from .behavior_evidence import cited_contract as _cited_contract
 from .integration_cli import _view, create_integration, inspect_integration_candidate
 from .integration_git import read_ref, verify_integration_refs
 from .integration_review import (
@@ -45,7 +57,6 @@ from .task_cli import _interruptible, _program
 from .task_context import (
     _Database,
     _database,
-    _directory,
     _identity,
     _new_root,
     _store_database,
@@ -75,8 +86,12 @@ def add_verification_parsers(operations: Any) -> None:
         parser.add_argument("--repository", type=Path, required=True)
         if name in ("test", "review"):
             parser.add_argument("--directory", type=Path, required=True)
-            parser.add_argument("--codex-bin", default="codex")
-            parser.add_argument("--timeout", type=float, default=180)
+            parser.add_argument("--codex-bin", default=default_codex())
+            parser.add_argument(
+                "--timeout",
+                type=float,
+                default=model_timeout(180) if name == "review" else 180,
+            )
             parser.add_argument("--grace", type=float, default=2)
         if name == "test":
             parser.add_argument(
@@ -102,7 +117,6 @@ def add_verification_parsers(operations: Any) -> None:
                 "--seat",
                 nargs=3,
                 action="append",
-                required=True,
                 metavar=("PROVIDER", "MODEL", "EFFORT"),
             )
             parser.add_argument("--claude-bin", default="claude")
@@ -126,6 +140,11 @@ def add_verification_parsers(operations: Any) -> None:
             parser.add_argument("--seat", action="append", metavar="SEAT_KEY")
             parser.add_argument("--recover", action="store_true")
             parser.add_argument("--expected-attempt", type=int, action="append")
+            parser.add_argument(
+                "--historical-confirmation",
+                action="store_true",
+                help="finish missing seats on the last confirmation after a retest, plan change or target move; requires --seat and --expected-attempt, never starts rework",
+            )
 
 
 def _check_target(record: IntegrationRecord) -> None:
@@ -148,7 +167,13 @@ def _source(
         record = store.load_integration(args.integration_id)
         if record.repository != str(lease.repository):
             raise ValueError("integration belongs to a different Git common directory")
-        _check_target(record)
+        # Historical confirmation can only append an opinion to its own
+        # frozen round. It cannot qualify a review or start a repair.
+        if not (
+            args.integration_operation == "retry-review"
+            and args.historical_confirmation
+        ):
+            _check_target(record)
         if args.integration_operation != "rework":
             store.require_current_integration_revision(record.integration_id)
         database.check()
@@ -236,7 +261,7 @@ def _review_input(
 ) -> IntegrationReviewInput:
     commands = _inspect_test(record, attempt, lease, database)
     source = prepare_integration_review(
-        record, attempt.number, attempt.evidence_hash, commands
+        record, attempt.number, attempt.evidence_hash, commands, store=store
     )
     return _with_linked_behavior(store, record, source) if store is not None else source
 
@@ -246,46 +271,49 @@ def _with_linked_behavior(
 ) -> IntegrationReviewInput:
     # The extra packet is sealed inside the snapshot. Rebuild the Git, member
     # and test portions from live evidence and compare the complete snapshot ID.
-    links = store.integration_reviews(record.integration_id)
-    registration = store.acceptance_plan(record.integration_id)
-    gated = registration is not None or store.acceptance_required(record.integration_id)
-    if gated:
-        plan = registration["plan"] if registration else _empty_plan(record, store)
-        values: list[dict[str, Any]] = []
-        if links:
-            saved = runner.snapshot_for(store, links[-1].snapshot_id)
-            if not isinstance(saved, IntegrationReviewInput):
-                raise TypeError("linked snapshot is not an integration review")
-            gate = saved.to_dict().get("acceptance_evidence")
-            if gate and gate["plan"] == plan:
-                values = gate["observations"]
-                if saved.source.candidate != fresh.source.candidate:
-                    raise ValueError("acceptance evidence belongs to another candidate")
-                return replace(
-                    fresh,
-                    version=3,
-                    behavior_evidence=saved.behavior_evidence,
-                    acceptance_evidence=freeze_json(
-                        coverage.ledger(plan, coverage.criteria(record.members), values)
-                    ),
-                )
-        return replace(
-            fresh,
-            version=3,
-            acceptance_evidence=freeze_json(
-                coverage.ledger(plan, coverage.criteria(record.members), values)
-            ),
-        )
-    if not links:
-        return fresh
-    saved = runner.snapshot_for(store, links[-1].snapshot_id)
-    if not isinstance(saved, IntegrationReviewInput):
-        raise TypeError("linked snapshot is not an integration review")
-    if saved.behavior_evidence is None:
-        return fresh
-    if saved.source.candidate != fresh.source.candidate:
-        raise ValueError("behavior evidence belongs to another candidate")
-    return replace(fresh, version=2, behavior_evidence=saved.behavior_evidence)
+    identifier = record.integration_id
+    links = store.integration_reviews(identifier)
+    registration = store.acceptance_plan(identifier)
+    saved = runner.snapshot_for(store, links[-1].snapshot_id) if links else None
+    if saved is not None:
+        if not isinstance(saved, IntegrationReviewInput):
+            raise TypeError("linked snapshot is not an integration review")
+        if saved.source.candidate != fresh.source.candidate:
+            raise ValueError("behavior evidence belongs to another candidate")
+    # A later registration on an ancestor must not rewrite an accepted snapshot.
+    if registration is None and (
+        store.load_integration_acceptance(identifier) is not None
+        or not store.acceptance_required(identifier)
+    ):
+        if saved is None or saved.behavior_evidence is None:
+            return fresh
+        return replace(fresh, version=2, behavior_evidence=saved.behavior_evidence)
+
+    plan = registration["plan"] if registration else _empty_plan(record, store)
+    values: list[dict[str, Any]] = []
+    packet = None
+    if saved is not None:
+        gate = task_execution_value(saved.acceptance_evidence)
+        previous = task_execution_value(saved.behavior_evidence)
+        if (
+            gate is not None
+            and task_execution_json(gate["plan"]) == task_execution_json(plan)
+            and coverage.current_command_witnesses(previous, fresh)
+        ):
+            values = gate["observations"]
+            packet = saved.behavior_evidence
+        elif review_verdict(previous, gate) is not True:
+            # A retest or a new registration invalidates positive credit.
+            # Neither can erase a failed or unmeasured behavioral receipt.
+            packet = saved.behavior_evidence
+    return replace(
+        fresh,
+        version=3,
+        behavior_evidence=packet,
+        acceptance_evidence=freeze_json(
+            coverage.ledger(plan, coverage.criteria(record.members), values)
+        ),
+    )
 
 
 def _empty_plan(record: IntegrationRecord, store: IntegrationStore) -> dict[str, Any]:
@@ -319,10 +347,6 @@ def _register_acceptance(
         coverage.criteria(record.members),
     )
     previous = store.acceptance_plan(record.integration_id)
-    if previous and not coverage.permits_extension(previous["plan"], plan):
-        raise ValueError(
-            "cannot replace a registered executable, expectation or obligation"
-        )
     store.register_acceptance_plan(record.integration_id, plan, previous)
     return {
         "operation": "register-acceptance",
@@ -341,12 +365,6 @@ def _current_test(
     return attempt
 
 
-def _review_directory(link: IntegrationReviewLink) -> Path:
-    path = Path(link.directory)
-    _directory(path, identity=link.directory_identity, mode=0o700)
-    return path
-
-
 def _current_review(
     store: IntegrationStore, record: IntegrationRecord, round_id: str
 ) -> IntegrationReviewLink:
@@ -356,28 +374,173 @@ def _current_review(
     return links[-1]
 
 
+def _reopen_review_source(
+    store: IntegrationStore,
+    record: IntegrationRecord,
+    link: IntegrationReviewLink,
+    lease: ExecutorLease,
+    database: _Database,
+) -> IntegrationReviewInput:
+    """Rebuild a pinned review without acquiring the caller's executor lock again."""
+    database.check()
+    identifier = record.integration_id
+    if store.has_integration_rework():
+        store.require_current_integration_revision(identifier)
+    if (
+        store.load_integration(identifier) != record
+        or _current_review(store, record, link.round_id) != link
+    ):
+        raise ValueError("integration or current review changed during execution")
+    attempt = _current_test(store, record, link.test_attempt)
+    current = _review_input(record, attempt, lease, database, store=store)
+    if current.snapshot_id != link.snapshot_id:
+        raise ValueError(
+            "review does not refer to the current integration test evidence"
+        )
+    return current
+
+
+def stage_review_satisfied(evidence: dict[str, Any]) -> bool:
+    """Require the same substantive proof as acceptance, including after acceptance."""
+    suite = evidence["test"]
+    reviews = evidence["reviews"]
+    if (
+        evidence["superseded_by"] is not None
+        or not suite
+        or suite.get("status") != "succeeded"
+        or evidence["test_evidence_verification"] != "verified"
+        or not reviews
+    ):
+        return False
+    review = reviews[-1]
+    if (
+        review.get("test_attempt") != suite["attempt"]
+        or review["verification"] != "verified"
+    ):
+        return False
+    tests = review["assessment"].get("tests")
+    if tests is not None and (
+        tests.get("executed_by_workbench") is not True
+        or tests.get("status") != "passed"
+        or tests.get("test_attempt") != suite["attempt"]
+        or tests.get("test_evidence_hash") != suite["evidence_hash"]
+    ):
+        return False
+    # A completed acceptance can still substantiate its pinned upstream candidate
+    # after the target advances. The current test and review must match that receipt.
+    receipt = evidence.get("acceptance")
+    if receipt is None and (
+        review.get("source_current") is False or review.get("current_eligible") is False
+    ):
+        return False
+    if receipt is not None and (
+        receipt["candidate"],
+        receipt["test_attempt"],
+        receipt["test_evidence_hash"],
+        receipt["review_round_id"],
+        receipt["snapshot_id"],
+    ) != (
+        suite["candidate"],
+        suite["attempt"],
+        suite["evidence_hash"],
+        review["round_id"],
+        review["snapshot_id"],
+    ):
+        return False
+    return (
+        coverage.refusal(
+            review.get("acceptance_evidence"),
+            behavior_passed=behavior_verdict(review.get("behavior_evidence")),
+            review_status=review["assessment"]["status"],
+        )
+        is None
+    )
+
+
 def _review_view(
     store: IntegrationStore,
+    record: IntegrationRecord,
     link: IntegrationReviewLink,
     source: IntegrationReviewInput | None,
     *,
     target_current: bool,
     accepted: bool,
     history: bool = False,
+    include_frozen: bool = False,
 ) -> dict[str, Any]:
     view = runner.view_round(store, link.round_id, history=history)
     exact_source = source is not None and link.snapshot_id == source.snapshot_id
     verified = False
     errors = []
-    gate = source.to_dict().get("acceptance_evidence") if source is not None else None
+    gate = (
+        task_execution_value(source.acceptance_evidence) if source is not None else None
+    )
+    packet = (
+        task_execution_value(source.behavior_evidence) if source is not None else None
+    )
     if exact_source:
         assert source is not None
         try:
+            if not coverage.current_command_witnesses(packet, source):
+                raise ValueError(
+                    "behavior observations differ from the current test commands"
+                )
             verified_view = inspect_integration_review(
                 store, link.round_id, source, require_ready=False
             )
             gate = verified_view.get("acceptance_evidence", gate)
+            if accepted:
+                # The receipt is immutable. A new use as a prerequisite still
+                # has to account for outstanding decisions on the same work.
+                store.require_confirmation_decisions(record)
+            else:
+                store.require_current_review_authority(record, link)
+            # An old acceptance is a historical act. It cannot certify a call
+            # that the recorded phases now show failed, even on its own round.
+            if verified_view["assessment"]["status"] == "ready" and (
+                accepted or review_verdict(packet, gate) is True
+            ):
+                store.require_resolved_behavior(record.integration_id, link.round_id)
             verified = True
+        except _EVIDENCE_ERRORS as error:
+            if isinstance(error, UnresolvedConfirmationError):
+                view["unresolved_confirmation_round_id"] = error.confirmation_id
+            if isinstance(error, UnresolvedBehaviorError):
+                view["unresolved_behavior_round_id"] = error.round_id
+                if error.inherited_from is not None:
+                    view["unresolved_behavior_integration_id"] = error.inherited_from
+            errors.append(str(error))
+    elif (
+        not accepted
+        and gate is not None
+        and store.acceptance_plan(record.integration_id) is None
+    ):
+        # The current input now has a mandatory plan, so the old review
+        # cannot reach the exact-source check that normally explains it.
+        required = gate["plan"].get("required_probes")
+        errors.append(
+            "This integration now requires an acceptance plan. Use "
+            "integration register-acceptance and review the resulting measurements."
+            + (f" Required probes: {', '.join(required)}" if required else "")
+        )
+    if not exact_source and (source is not None or include_frozen):
+        # A retest or registration can retire an approval without changing
+        # what the reviewers actually saw. Never attach the new ledger here.
+        gate = packet = None
+        try:
+            saved = runner.snapshot_for(store, link.snapshot_id)
+            if (
+                not isinstance(saved, IntegrationReviewInput)
+                or saved.integration_id != record.integration_id
+                or saved.test_attempt != link.test_attempt
+                or not isinstance(record.result, IntegrationCandidate)
+                or saved.source.candidate != record.result.commit
+            ):
+                raise ValueError(
+                    "linked snapshot does not describe this integration review"
+                )
+            packet = task_execution_value(saved.behavior_evidence)
+            gate = task_execution_value(saved.acceptance_evidence)
         except _EVIDENCE_ERRORS as error:
             errors.append(str(error))
     source_current = exact_source and target_current
@@ -386,11 +549,7 @@ def _review_view(
         "source_current": source_current,
         "verification": "verified" if verified else "unverified",
         "source_errors": errors,
-        **(
-            {"behavior_evidence": source.to_dict()["behavior_evidence"]}
-            if source is not None and source.behavior_evidence is not None
-            else {}
-        ),
+        **({"behavior_evidence": packet} if packet is not None else {}),
         **({"acceptance_evidence": gate} if gate is not None else {}),
         "current_eligible": source_current
         and source is not None
@@ -490,9 +649,12 @@ def _dispatch_review(
     link: IntegrationReviewLink,
     directory: Path,
     operation: str,
-    source: IntegrationReviewInput,
+    lease: ExecutorLease,
+    database: _Database,
     seats: tuple[str, ...] | None = None,
     confirmation_id: str | None = None,
+    *,
+    historical: bool = False,
 ) -> tuple[dict[str, Any], int]:
     async def execute(stop: asyncio.Event) -> None:
         await runner.execute_round(
@@ -504,12 +666,29 @@ def _dispatch_review(
         )
 
     _, interrupted = asyncio.run(_interruptible(execute))
-    target_current = (
-        read_ref(Path(record.repository), record.target_ref) == record.target_baseline
-    )
+    source = None
+    errors = []
+    if historical:
+        errors.append(
+            "Historical confirmation only. Check outstanding findings and review the current evidence."
+        )
+    else:
+        try:
+            reopened = _reopen_review_source(store, record, link, lease, database)
+            _check_target(record)
+            source = reopened
+        except _EVIDENCE_ERRORS as error:
+            errors.append(str(error))
     view = _review_view(
-        store, link, source, target_current=target_current, accepted=False
+        store,
+        record,
+        link,
+        source,
+        target_current=source is not None,
+        accepted=source is not None
+        and store.load_integration_acceptance(record.integration_id) is not None,
     )
+    view["source_errors"].extend(errors)
     result = {
         "operation": operation,
         "integration_id": record.integration_id,
@@ -519,6 +698,49 @@ def _dispatch_review(
     if confirmation_id is not None:
         result["confirmation"] = runner.view_round(store, confirmation_id)
     return result, 130 if interrupted else 0 if view["current_eligible"] else 1
+
+
+def _restore_unresolved_behavior(
+    store: IntegrationStore,
+    record: IntegrationRecord,
+    source: IntegrationReviewInput,
+    *,
+    supplied: bool,
+) -> IntegrationReviewInput | None:
+    # Earlier versions could omit a failed packet when the registration
+    # changed. Only a new review can restore it, never a read of the old round.
+    if behavior_verdict(source.behavior_evidence) is not True:
+        return None
+    links = store.integration_reviews(record.integration_id)
+    if not links:
+        return None
+    pending = store.unresolved_behavior(record.integration_id, links[-1].round_id)
+    # Another commit's observations must never be copied into this review.
+    if (
+        pending is None
+        or pending.inherited_from is not None
+        or task_execution_json(pending.packet)
+        == task_execution_json(source.behavior_evidence)
+    ):
+        return None
+    if supplied:
+        raise ValueError(
+            f"unresolved behavior from integration review {pending.round_id}. "
+            "Start a review without new observations to restore that evidence first."
+        )
+    if pending.repeat_snapshot_id == source.snapshot_id:
+        # The previous execution stopped before the amendment was qualified.
+        # Review its exact input again, still without automatic rework.
+        return source
+    gate = task_execution_value(source.acceptance_evidence)
+    if gate is not None:
+        gate = coverage.ledger(gate["plan"], coverage.criteria(record.members), [])
+    return replace(
+        source,
+        version=3 if gate is not None else 2,
+        behavior_evidence=freeze_json(pending.packet),
+        acceptance_evidence=freeze_json(gate),
+    )
 
 
 def _review(
@@ -536,9 +758,10 @@ def _review(
     if store.load_integration_acceptance(record.integration_id) is not None:
         raise ValueError("integration already has an immutable acceptance receipt")
     check_confirmation_decisions(store, record)
-    if getattr(
-        args, "require_acceptance_evidence", False
-    ) and not store.acceptance_plan(record.integration_id):
+    registration = store.acceptance_plan(record.integration_id)
+    if registration is not None:
+        store.require_inherited_probes(record.integration_id, registration["plan"])
+    elif getattr(args, "require_acceptance_evidence", False):
         store.register_acceptance_plan(
             record.integration_id, _empty_plan(record, store), None
         )
@@ -549,29 +772,44 @@ def _review(
     supplement_of = getattr(args, "supplement_acceptance", None)
     if supersede is not None and packet_path is None:
         raise ValueError("a behavioral amendment requires replacement observations")
+    restored = _restore_unresolved_behavior(
+        store,
+        record,
+        source,
+        supplied=packet_path is not None or supplement_of is not None,
+    )
+    if restored is not None:
+        source = restored
     if packet_path is not None:
         runner.ensure_external(packet_path, source)
         packet = read_behavior_evidence(packet_path, source.source.candidate or "")
+        if not coverage.current_command_witnesses(packet, source):
+            raise ValueError(
+                "behavior observations differ from the current test commands"
+            )
         if supersede is not None:
             prior = _current_review(store, record, supersede)
+            # Inspect the original registration. Only the new observations can
+            # earn credit on the current plan. The test and all other inputs stay fixed.
+            saved = runner.snapshot_for(store, prior.snapshot_id)
+            if not isinstance(
+                saved, IntegrationReviewInput
+            ) or integration_review_basis(saved.to_dict()) != integration_review_basis(
+                source.to_dict()
+            ):
+                raise ValueError(
+                    "review does not refer to the current integration test evidence"
+                )
             verified = inspect_integration_review(
-                store, supersede, source, require_ready=False
+                store, supersede, saved, require_ready=False
             )
             amendment = packet.get("amendment", {})
             if (
-                source.behavior_evidence is None
-                or source.to_dict()["behavior_evidence"] == packet
+                saved.behavior_evidence is None
+                or task_execution_json(saved.behavior_evidence)
+                == task_execution_json(packet)
                 or not verified["assessment"]
-                or not isinstance(amendment, dict)
-                or amendment.get("prior_round") != prior.round_id
-                or amendment.get("prior_snapshot") != source.snapshot_id
-                or not isinstance(amendment.get("reason"), str)
-                or not amendment["reason"].strip()
-                or not isinstance(amendment.get("sources"), list)
-                or not amendment["sources"]
-                or not all(
-                    _cited_contract(citation) for citation in amendment["sources"]
-                )
+                or not amends_behavior(amendment, prior.round_id, prior.snapshot_id)
             ):
                 raise ValueError(
                     "replacement observations must identify the prior review and cite the governing contract"
@@ -582,7 +820,8 @@ def _review(
             or (
                 supplement_of is None
                 and source.behavior_evidence is not None
-                and source.to_dict()["behavior_evidence"] != packet
+                and task_execution_json(source.behavior_evidence)
+                != task_execution_json(packet)
             )
         ):
             raise ValueError("candidate already has different frozen behavior evidence")
@@ -624,20 +863,19 @@ def _review(
                 "supplement requires prior registered evidence and independent review"
             )
 
-        def original(s: IntegrationReviewInput) -> str:
-            return replace(
-                s, version=1, acceptance_evidence=None, behavior_evidence=None
-            ).snapshot_id
-
-        if original(saved) != original(source):
+        old = saved.to_dict()
+        new = source.to_dict()
+        if integration_review_basis(old) != integration_review_basis(new):
             raise ValueError(
                 "supplement requires the same integration, members, candidate and registered test evidence"
             )
+        if not coverage.current_command_witnesses(
+            task_execution_value(saved.behavior_evidence), source
+        ):
+            raise ValueError("supplement requires current command observations")
         verified = inspect_integration_review(
             store, supplement_of, saved, require_ready=False
         )
-        old = saved.to_dict()
-        new = source.to_dict()
         active_plan = new["acceptance_evidence"]["plan"]
         packet, values = supplement(
             old["acceptance_evidence"],
@@ -660,7 +898,7 @@ def _review(
         )
     seats = tuple(
         SeatConfig(f"seat-{index}", *values)
-        for index, values in enumerate(args.seat, 1)
+        for index, values in enumerate(args.seat or [FLAGSHIP], 1)
     )
     runner.validate_review_settings(seats, timeout=args.timeout, grace=args.grace)
     executables = {
@@ -674,11 +912,13 @@ def _review(
         attempt,
         source,
         directory,
+        lease=lease,
+        database=database,
         seats=seats,
         timeout=args.timeout,
         grace=args.grace,
         executables=executables,
-        auto_rework=not args.no_auto_rework,
+        auto_rework=restored is None and not args.no_auto_rework,
     )
     return maybe_rework_integration(store, lease, record, database, link, result, code)
 
@@ -690,6 +930,8 @@ def run_integration_review_cycle(
     source: IntegrationReviewInput,
     directory: Path,
     *,
+    lease: ExecutorLease,
+    database: _Database,
     seats: tuple[SeatConfig, ...],
     timeout: float,
     grace: float,
@@ -720,9 +962,54 @@ def run_integration_review_cycle(
             record.integration_id, link, attempt.evidence_hash
         )
         result, code = _dispatch_review(
-            store, record, link, directory, "review", source
+            store, record, link, directory, "review", lease, database
         )
     return link, result, code
+
+
+def _historical_confirmation_input(
+    store: IntegrationStore,
+    record: IntegrationRecord,
+    link: IntegrationReviewLink,
+    lease: ExecutorLease,
+    database: _Database,
+) -> IntegrationReviewInput:
+    """Reopen the exact test underlying an outstanding historical confirmation."""
+    if store.load_integration_acceptance(record.integration_id) is not None:
+        raise ValueError("integration already has an immutable acceptance receipt")
+    current = _current_test(store, record)
+    original = next(
+        (
+            a
+            for a, _ in store.integration_test_history(record.integration_id)
+            if a.number == link.test_attempt
+        ),
+        None,
+    )
+    if original is None or original.number > current.number:
+        raise ValueError("missing original integration test")
+    saved = runner.snapshot_for(store, link.snapshot_id)
+    rebuilt = _review_input(record, original, lease, database, store=store)
+    if not isinstance(saved, IntegrationReviewInput) or integration_review_basis(
+        saved.to_dict()
+    ) != integration_review_basis(rebuilt.to_dict()):
+        raise ValueError("historical confirmation differs from the tested integration")
+
+    # Registration can advance independently of the test. Use the sealed packet
+    # and ledger only for the original opinion, never to credit the current plan.
+    prior_plan = (task_execution_value(saved.acceptance_evidence) or {}).get("plan")
+    active_plan = (task_execution_value(rebuilt.acceptance_evidence) or {}).get("plan")
+    if (
+        current.number == original.number
+        and task_execution_json(prior_plan) == task_execution_json(active_plan)
+        and read_ref(Path(record.repository), record.target_ref)
+        == record.target_baseline
+    ):
+        raise ValueError("use ordinary retry-review for a current confirmation")
+    # A review can retain an earlier, now stale command observation. It is
+    # part of the question the seat must answer. Only a current review may
+    # credit observations, and it checks its own command witnesses separately.
+    return saved
 
 
 def _retry_review(
@@ -738,18 +1025,41 @@ def _retry_review(
     if not links:
         raise ValueError("integration has no review rounds")
     link = links[-1]
-    attempt = _current_test(store, record, link.test_attempt)
-    source = _review_input(record, attempt, lease, database, store=store)
-    directory = _review_directory(link)
+    historical = args.historical_confirmation
+    directory = integration_review_directory(link)
     with runner.execution_lock(directory):
-        if runner.snapshot_for(store, link.snapshot_id) != source:
-            raise ValueError("review retry differs from the original frozen snapshot")
+        if historical:
+            if (
+                args.review == link.round_id
+                or not args.seat
+                or not args.expected_attempt
+            ):
+                raise ValueError(
+                    "historical retry requires a confirmation ID, --seat and --expected-attempt"
+                )
+            source = _historical_confirmation_input(
+                store, record, link, lease, database
+            )
+        else:
+            attempt = _current_test(store, record, link.test_attempt)
+            source = _review_input(record, attempt, lease, database, store=store)
+            if (
+                runner.snapshot_for(store, link.snapshot_id).snapshot_id
+                != source.snapshot_id
+            ):
+                raise ValueError(
+                    "review retry differs from the original frozen snapshot"
+                )
         confirmation_id = None
         if args.review != link.round_id:
             check_integration_confirmation_link(
                 store, link.round_id, source, args.review
             )
             confirmation_id = args.review
+            if historical:
+                store.require_task_review_executions(
+                    link.round_id, allow_incomplete=True
+                )
         seats = runner.prepare_retry(
             store,
             args.review,
@@ -763,10 +1073,15 @@ def _retry_review(
             link,
             directory,
             "retry-review",
-            source,
+            lease,
+            database,
             seats,
             confirmation_id,
+            historical=historical,
         )
+    if historical:
+        result["historical_confirmation"] = True
+        return result, code
     return maybe_rework_integration(store, lease, record, database, link, result, code)
 
 
@@ -784,7 +1099,7 @@ def _confirm(
         raise ValueError("integration already has an immutable acceptance receipt")
     attempt = _current_test(store, record, link.test_attempt)
     source = _review_input(record, attempt, lease, database, store=store)
-    directory = _review_directory(link)
+    directory = integration_review_directory(link)
     with runner.execution_lock(directory):
         inspect_integration_review(store, link.round_id, source, require_ready=False)
         child = runner.new_confirmation(store, link.round_id)
@@ -794,7 +1109,8 @@ def _confirm(
             link,
             directory,
             "confirm",
-            source,
+            lease,
+            database,
             confirmation_id=child,
         )
     return maybe_rework_integration(store, lease, record, database, link, result, code)
@@ -807,13 +1123,10 @@ def _accept(
     record: IntegrationRecord,
     database: _Database,
 ) -> tuple[dict[str, Any], int]:
-    from .integration_autorework import check_confirmation_decisions
-
-    check_confirmation_decisions(store, record)
     link = _current_review(store, record, args.review)
     attempt = _current_test(store, record, link.test_attempt)
     candidate = inspect_integration_candidate(record)
-    directory = _review_directory(link)
+    directory = store.require_current_review_authority(record, link)
     with runner.execution_lock(directory):
         try:
             with verify_integration_refs(
@@ -907,6 +1220,45 @@ def prepare_integration_rework_source(
     }
 
 
+def _explain_unverified_review(
+    store: IntegrationStore,
+    identifier: str,
+    review: dict[str, Any],
+    acceptance: IntegrationAcceptance | None,
+) -> None:
+    # A missing test log or an incomplete execution can prevent the regular
+    # review inspection from reaching the history check. Neither resolves it.
+    if review["verification"] == "verified" or "unresolved_behavior_round_id" in review:
+        return
+    if acceptance is not None:
+        if acceptance.review_round_id != review["round_id"]:
+            return
+    elif not (
+        review["source_current"]
+        and (review["assessment"] or {}).get("status")
+        in ("ready", "needs_rework", "user_decision")
+        and (review.get("behavior_evidence") or {}).get("amendment")
+    ):
+        return
+    try:
+        pending = store.unresolved_behavior(identifier, review["round_id"])
+    except _EVIDENCE_ERRORS as error:
+        review["source_errors"].append(str(error))
+        return
+    if pending is None:
+        return
+    if acceptance is None:
+        if pending.repeat_snapshot_id != review["snapshot_id"]:
+            return
+        review["repeat_amendment"] = True
+    review["unresolved_behavior_round_id"] = pending.round_id
+    if pending.inherited_from is not None:
+        review["unresolved_behavior_integration_id"] = pending.inherited_from
+    review["source_errors"].append(
+        str(UnresolvedBehaviorError(pending.round_id, pending.inherited_from))
+    )
+
+
 def verification_view(
     store: IntegrationStore,
     record: IntegrationRecord,
@@ -921,13 +1273,7 @@ def verification_view(
     rework = (
         store.integration_rework(identifier) if store.has_integration_rework() else None
     )
-    superseded = (
-        rework["child_id"]
-        if rework
-        and rework["child_id"]
-        and rework["child_id"] not in store.integration_ancestry(identifier)
-        else None
-    )
+    superseded = store.superseding_integration(identifier) if rework else None
     source = None
     verified = False
     errors = []
@@ -942,7 +1288,11 @@ def verification_view(
                         store,
                         record,
                         prepare_integration_review(
-                            record, attempt.number, attempt.evidence_hash, commands
+                            record,
+                            attempt.number,
+                            attempt.evidence_hash,
+                            commands,
+                            store=store,
                         ),
                     )
         except _EVIDENCE_ERRORS as error:
@@ -950,22 +1300,39 @@ def verification_view(
     reviews = [
         _review_view(
             store,
+            record,
             link,
             source if link == links[-1] else None,
             target_current=target_current and superseded is None,
             accepted=acceptance is not None,
             history=history,
+            include_frozen=history or link == links[-1],
         )
         for link in links
     ]
+    if reviews:
+        _explain_unverified_review(store, identifier, reviews[-1], acceptance)
     current_review = reviews[-1] if reviews and source is not None else None
+    gate = current_review.get("acceptance_evidence") if current_review else None
+    if source is not None and links[-1].snapshot_id != source.snapshot_id:
+        gate = task_execution_value(source.acceptance_evidence)
+        current_review = None
+    criteria = coverage.criteria(record.members)
+    if source is None and isinstance(record.result, IntegrationCandidate):
+        # No current review input. Show what is registered without assigning
+        # observations from a different test attempt.
+        try:
+            registration = store.acceptance_plan(identifier)
+            if registration is not None:
+                plan = coverage.check_plan(
+                    registration["plan"], identifier, record.result.commit, criteria
+                )
+                gate = coverage.ledger(plan, criteria, [])
+        except _EVIDENCE_ERRORS as error:
+            errors.append(str(error))
     value = {
-        "acceptance_criteria": coverage.criteria(record.members),
-        **(
-            {"acceptance_evidence": current_review["acceptance_evidence"]}
-            if current_review and "acceptance_evidence" in current_review
-            else {}
-        ),
+        "acceptance_criteria": criteria,
+        **({"acceptance_evidence": gate} if gate is not None else {}),
         "rebased_from": store.integration_parent(identifier),
         "test": _test_view(attempt) if attempt else None,
         "test_evidence_verification": "verified" if verified else "unverified",
@@ -978,8 +1345,28 @@ def verification_view(
         else [],
         "acceptance": task_execution_value(acceptance),
         "rework": rework,
+        "rework_parent_id": store.integration_rework_parent(identifier)
+        if rework
+        else None,
         "superseded_by": superseded,
     }
+    # A missing test log can prevent review inspection from reaching the
+    # confirmation check. It cannot resolve a dispute on an accepted delivery.
+    unverified_receipt = acceptance is not None and (
+        current_review is None or current_review["verification"] != "verified"
+    )
+    if current_review is not None and (
+        pending := current_review.get("unresolved_confirmation_round_id")
+    ):
+        value["unresolved_confirmation_round_id"] = pending
+    elif unverified_receipt or (
+        current_review is None and verified and target_current and superseded is None
+    ):
+        # A retest or rebuild can still need an earlier confirmation.
+        try:
+            store.require_confirmation_decisions(record)
+        except UnresolvedConfirmationError as error:
+            value["unresolved_confirmation_round_id"] = error.confirmation_id
     if history:
         value["test_history"] = [
             _test_view(prior) | {"late_results": task_execution_value(late)}

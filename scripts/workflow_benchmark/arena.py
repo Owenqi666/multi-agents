@@ -251,15 +251,17 @@ def public_checks(root, repo, case, libraries, passive_files):
         raise RuntimeError(
             f"Selected public command failed at freeze: {output[-1000:]}"
         )
+    from multi_agent.core.model_policy import EFFORT, MODEL, PROVIDER
+
     rules = {
         "version": 1,
         "commands": {"public": {"executable": command[0], "args": command[1:]}},
         "protected_paths": [".multi-agent/**", *candidates, *passive_files],
         "implementation": [],
         "default_implementation": {
-            "provider": "claude-code",
-            "default_model": "claude-sonnet-5-5",
-            "default_effort": "high",
+            "provider": PROVIDER,
+            "default_model": MODEL,
+            "default_effort": EFFORT,
         },
     }
     save(conf / "rules.yaml", rules)

@@ -1,5 +1,7 @@
 """Run frozen named checks, import probes and delivered scanners in a host-owned sandbox."""
 
+from __future__ import annotations
+
 import hashlib
 import json
 import os

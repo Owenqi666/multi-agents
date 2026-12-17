@@ -132,6 +132,7 @@ def _check_delivery(service, integration, receipt, test):
         "review": f"/reviews/{receipt['review_round_id']}",
     }
     markdown = delivery["markdown"]
+    assert "测试和审核仍可能遗漏需求。请对照原始目标逐项核对验收证据。" in markdown
     for value in (
         receipt["candidate"]["commit"],
         receipt["candidate"]["ref"],

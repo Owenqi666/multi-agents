@@ -15,7 +15,6 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
-from multi_agent.core.path_patterns import path_matches
 from multi_agent.core.state import Disposition
 from multi_agent.core.task_events import (
     TaskCandidateFrozen,
@@ -31,12 +30,12 @@ from .snapshot import MAX_FILE_BYTES, MAX_FILES, MAX_SNAPSHOT_BYTES
 from .task_context import _check_lease, _Database, _store_database
 from .task_evidence import TaskExecutionManifest, inspect_task_execution
 from .workspaces import (
-    DeliveryRejected,
     ExecutorLease,
     _baseline_files,
     _blob_id,
     _git,
     _inspection,
+    check_delivery_paths,
     freeze_delivery,
 )
 
@@ -363,8 +362,9 @@ def _revision(
     tree = trees[0]
     for oid in (tree, *parents):
         _oid(oid, object_format)
-    entries = _git(repository, "ls-tree", "-r", "-t", "-z", "--full-tree", tree)
+    entries = _git(repository, "ls-tree", "-r", "-t", "-z", "-l", "--full-tree", tree)
     tree_ids = {tree}
+    blob_records: list[bytes] = []
     records = entries.split(b"\0")
     if len(records) > MAX_FILES * 4 + 1:
         raise ValueError("Git tree exceeds the entry limit")
@@ -372,14 +372,16 @@ def _revision(
         if not record:
             continue
         metadata, _ = record.split(b"\t", 1)
-        mode, kind, oid = metadata.decode("ascii").split()
+        mode, kind, oid, length = metadata.decode("ascii").split()
         _oid(oid, object_format)
-        if kind == "tree" and mode == "040000":
+        if kind == "tree" and mode == "040000" and length == "-":
             tree_ids.add(oid)
-        elif kind != "blob" or mode not in ("100644", "100755", "120000"):
+        elif kind == "blob" and mode in ("100644", "100755", "120000"):
+            blob_records.append(record)
+        else:
             raise ValueError("candidate tree contains a gitlink or special entry")
     _objects(repository, tuple(sorted(tree_ids)), "tree", object_format)
-    files = _baseline_files(repository, revision)
+    files = _baseline_files(repository, tree, blob_records=blob_records)
     if any(_blob_id(item.content, object_format) != item.oid for item in files):
         raise ValueError("Git blob bytes do not match their content address")
     return tree, parents, files
@@ -429,19 +431,11 @@ def _verify_git(
     )
     if delivery.changed_paths != changed:
         raise ValueError("candidate changed paths differ from the original baseline")
-    forbidden = tuple(
-        path
-        for path in changed
-        if not any(
-            path_matches(path, pattern) for pattern in guard.value.card.write_scope
-        )
-        or any(
-            path_matches(path, pattern)
-            for pattern in guard.value.frozen_rules.rules.protected_paths
-        )
+    check_delivery_paths(
+        changed,
+        guard.value.card.write_scope,
+        guard.value.frozen_rules.rules.protected_paths,
     )
-    if forbidden:
-        raise DeliveryRejected(forbidden)
     if _refs(guard, delivery.candidate) != before:
         raise ValueError("candidate ref changed during object inspection")
     return before

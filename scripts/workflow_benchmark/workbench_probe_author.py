@@ -3,30 +3,27 @@
 import argparse
 import asyncio
 import hashlib
-import io
 import json
 import sys
-import tarfile
 from pathlib import Path
 
-from cohort import git, save
+from cohort import save
 
 
 def export_source(repo, candidate, destination, *, public_only=False):
+    from multi_agent.cli.workspaces import _baseline_files, _materialize
+
+    # Read the exact commit without Git archive substitutions, exclusions or filters.
+    files = _baseline_files(Path(repo), candidate)
+    if public_only:
+        files = tuple(
+            f
+            for f in files
+            if f.mode != "120000"
+            and not {".git", ".multi-agent"}.intersection(Path(f.path).parts)
+        )
     destination.mkdir(mode=0o700)
-    with tarfile.open(
-        fileobj=io.BytesIO(git(repo, "archive", "--format=tar", candidate))
-    ) as archive:
-        members = None
-        if public_only:
-            # Read-only model tools follow symlinks. Only expose regular, committed public files.
-            members = [
-                m
-                for m in archive
-                if (m.isfile() or m.isdir())
-                and not {".git", ".multi-agent"}.intersection(Path(m.name).parts)
-            ]
-        archive.extractall(destination, members=members, filter="data")
+    _materialize(destination, files)
 
 
 def program(value):
@@ -44,7 +41,7 @@ def program(value):
 
 
 def authored_probe(bench, entry, failure, member, facts):
-    from workbench import SONNET, require
+    from workbench import FLAGSHIP, require
     from workbench_behavior import file_hash
 
     from multi_agent.adapters.project_planner import _run_project_turn
@@ -79,8 +76,8 @@ def authored_probe(bench, entry, failure, member, facts):
     )
     source, error, runtime = asyncio.run(
         _run_project_turn(
-            PlanningRequest("claude", *SONNET[1:]),
-            executable=bench.job["claude_bin"],
+            PlanningRequest(*FLAGSHIP),
+            executable=bench.job["codex_bin"],
             timeout=bench.remaining(),
             grace=2,
             cwd=ctx,
@@ -103,7 +100,7 @@ def authored_probe(bench, entry, failure, member, facts):
             "error": error,
             "prompt": prompt,
             "candidate": failure.candidate,
-            "role": SONNET,
+            "role": FLAGSHIP,
         },
     )
     require(

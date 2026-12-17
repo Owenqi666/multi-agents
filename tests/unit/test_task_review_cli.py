@@ -150,6 +150,7 @@ def test_task_review_feature_same_candidate_and_cold_show(feature, monkeypatch):
     assert output["source_current"] is True
     assert output["verification"] == "verified"
     assert output["current_eligible"] is True
+    assert "execution_incomplete" not in output
     assert output["assessment"]["status"] == "ready"
     assert output["assessment"]["tests"]["executed_by_workbench"] is True
     assert len(output["seats"]) == 2
@@ -168,6 +169,7 @@ def test_task_review_feature_same_candidate_and_cold_show(feature, monkeypatch):
     )
     assert shown.returncode == 0, (shown.stdout, shown.stderr)
     cold = json.loads(shown.stdout)
+    assert "execution_incomplete" not in cold
     assert cold["snapshot_id"] == output["snapshot_id"]
     assert cold["candidate"] == output["candidate"]
     assert cold["assessment"] == output["assessment"]

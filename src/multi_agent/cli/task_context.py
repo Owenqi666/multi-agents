@@ -371,19 +371,32 @@ def _dispatch(
 
 
 def _check_projected_handoff(
-    store: PlanningStore, provenance: ProjectedPlanningProvenance
+    store: PlanningStore,
+    provenance: ProjectedPlanningProvenance,
+    *,
+    revision_only: bool = False,
 ) -> None:
     from .continued_member import handoff_evidence, verified_repair_contract
+    from .leaf_revision import verified_leaf_revision
 
     projection = provenance.projection
+    revision = store.leaf_revision(projection.stage_run_id, provenance.card.id)
+    if revision and revision["split_run_id"] != projection.split_run_id:
+        revision = None
+    if revision_only and revision is None:
+        return
+    previous = None
     continued = store.continued_member(projection.stage_run_id)
     if continued:
         parent = store.continued_stage_handoff(projection.stage_run_id)
+    elif revision:
+        parent, previous = verified_leaf_revision(store, provenance, revision)
     else:
         parent = store.load_planning_input(projection.split_run_id)
     parse_projected_handoff(
         provenance,
         parent_stage=parent.requirements.partition("\n")[2],
+        previous_review=previous,
         archived_evidence=handoff_evidence(continued) if continued else None,
         verified_contract=verified_repair_contract(store, provenance, continued)
         if continued
@@ -445,9 +458,12 @@ def _provenance(
         attempts = (("draft", stored.draft), *attempts)
     else:
         inspect_projected_draft(store, planning_run_id, state, lease=lease)
-        if template_version == TASK_HANDOFF_VERSION:
-            # The short renderer attributes this text to the verified parent split.
-            _check_projected_handoff(store, stored)
+        if template_version is not None:
+            # All templates carry a revised card's rejection. The short renderer
+            # also attributes the original stage text to the verified split.
+            _check_projected_handoff(
+                store, stored, revision_only=template_version != TASK_HANDOFF_VERSION
+            )
     for stage, attempt in attempts:
         if not inspect_planning_execution(
             store, planning_run_id, stage, attempt.number
@@ -1254,6 +1270,7 @@ def prepare_task_launch(
     template_version: str | None = None,
     unavailable: frozenset[tuple[str, str]] = frozenset(),
     batch: TaskLaunchBatch | None = None,
+    authorize_choice: Callable[[str, str, str], None] | None = None,
 ) -> Iterator[TaskLaunch]:
     """Reserve and yield one new launch while retaining its store and executor lease."""
     database = _database(database_path)
@@ -1291,6 +1308,9 @@ def prepare_task_launch(
             != {"codex": "codex", "claude-code": "claude"}[decision.choice.provider]
         ):
             raise ValueError("task policy provider differs from its selected request")
+        if authorize_choice is not None:
+            choice = decision.choice
+            authorize_choice(choice.provider, choice.model, choice.effort)
         direct, stage_preference = store.direct_stage_preference(planning_run_id)
         source = handoff_source(provenance, direct=direct, reported_splitter=reported)
         if state.attempts:
@@ -1326,10 +1346,12 @@ def prepare_task_launch(
                 template_version, selection = first_handoff(
                     stage_preference or template_version, source, decision
                 )
-        if template_version == TASK_HANDOFF_VERSION and not isinstance(
-            provenance, PlanningProvenance
-        ):
-            _check_projected_handoff(store, provenance)
+        if isinstance(provenance, ProjectedPlanningProvenance):
+            _check_projected_handoff(
+                store,
+                provenance,
+                revision_only=template_version != TASK_HANDOFF_VERSION,
+            )
         history = store.load_task_history(task_run_id)
         number = len(state.attempts) + 1
         when = datetime.now(UTC).isoformat()
@@ -1399,6 +1421,7 @@ def prepare_task_rework_launch(
     repository: Path,
     directory: Path,
     unavailable: frozenset[tuple[str, str]] = frozenset(),
+    authorize_choice: Callable[[str, str, str], None] | None = None,
 ) -> Iterator[TaskLaunch]:
     """Reserve the one rework and retain both existing locks through settlement."""
     from multi_agent.store.task_review_store import TaskReviewStore
@@ -1459,6 +1482,9 @@ def prepare_task_rework_launch(
                 raise ValueError(
                     "task policy provider differs from its selected request"
                 )
+            if authorize_choice is not None:
+                choice = decision.choice
+                authorize_choice(choice.provider, choice.model, choice.effort)
             history = store.load_task_history(task_run_id)
             if (
                 len(history) != source.task_history_length

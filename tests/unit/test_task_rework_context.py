@@ -284,15 +284,15 @@ def test_task_rework_inline_handoff_keeps_full_binary_and_legacy_bytes(reviewed)
             "initial_workspace_digest": prepared.initial_workspace_digest,
         }
         legacy = task_prompt.task_prompt(original, **arguments)
-        # Literal instructions from e694d99a:src/multi_agent/cli/task_prompt.py,
-        # with its version field set to implementation-managed-v1.
-        instructions = (
+        # Literal instructions from task_prompt.py at e694d99a793cb079ac9b7fc1dc9aaef1bc78c64b.
+        # Keep the historical oracle independent of this checkout and the current renderer.
+        fixture = (
             Path(__file__).resolve().parents[1]
             / "fixtures/handoffs/pre-t52-implementation-instructions.txt"
-        ).read_bytes()
-        assert (
-            hashlib.sha256(instructions).hexdigest()
-            == "06ae77d80829a21c0e80b8584393381ca8bc9003e9ad8802e7b1c6b5ffd3676f"
+        )
+        instructions = fixture.read_bytes()
+        assert hashlib.sha256(instructions).hexdigest() == (
+            "06ae77d80829a21c0e80b8584393381ca8bc9003e9ad8802e7b1c6b5ffd3676f"
         )
         payload = {
             "task_hash": original.card.task_hash,

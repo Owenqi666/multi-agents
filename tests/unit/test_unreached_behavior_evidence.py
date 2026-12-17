@@ -139,3 +139,60 @@ def test_required_unreached_receipt_remains_unverified_after_freeze(tmp_path):
     result.write_text(json.dumps({**raw, "passed": True}))
     with pytest.raises(ValueError, match="candidate-bound"):
         coverage.observed(plan, reg, evidence, repository)
+
+
+@pytest.mark.parametrize("layout", ["inline", "slice", "duplicate", "nested"])
+def test_registered_probe_owns_its_exact_inputs(tmp_path, layout):
+    # These observations even have identical names, outputs and verdicts.
+    probes = [PROBE, "e" * 64]
+    plan = {
+        "candidate": CANDIDATE,
+        "integration_id": "target",
+        "required_probes": probes,
+    }
+    registration = {"probes": dict.fromkeys(probes, 0)}
+    parts, executions, rows = [], [], []
+    for i, probe in enumerate(probes):
+        row = {"name": "length", "passed": True, "input": i, "actual": 5, "expected": 5}
+        raw = tmp_path / probe
+        raw.write_text(
+            json.dumps({"candidate": CANDIDATE, "passed": True, "checks": [row]})
+        )
+        sha = hashlib.sha256(raw.read_bytes()).hexdigest()
+        executions.append({"path": str(raw), "sha256": sha, "probe_sha256": probe})
+        part = {**packet(True, [row]), "probe_sha256": probe, "result_sha256": sha}
+        if layout == "slice":
+            del part["checks"]
+            part["repair_check_slice"] = [i, i + 1]
+        if layout == "nested":
+            part["component_evidence"] = [dict(part)]
+        parts.append(part)
+        rows.append(row)
+    evidence = {
+        **packet(True, rows),
+        "component_evidence": parts,
+        "acceptance_coverage": {
+            "version": 1,
+            "integration_id": plan["integration_id"],
+            "plan_sha256": task_execution_hash(plan),
+            "executions": executions[::-1],
+        },
+    }
+
+    def measured():
+        return coverage.observed(plan, registration, evidence, tmp_path / "repo")
+
+    assert [v["probe_sha256"] for v in measured()] == probes[::-1]
+    # Keep the total set of submitted rows fixed.
+    if layout == "nested":
+        for part, other in zip(parts, reversed(parts), strict=True):
+            (leaf,) = part["component_evidence"]
+            leaf.update({k: other[k] for k in ("probe_sha256", "result_sha256")})
+    elif layout == "duplicate":
+        parts.append({k: v for k, v in parts[0].items() if k != "checks"})
+    elif layout == "slice":
+        rows.reverse()
+    else:
+        parts[0]["checks"], parts[1]["checks"] = parts[1]["checks"], parts[0]["checks"]
+    with pytest.raises(ValueError, match="component"):
+        measured()

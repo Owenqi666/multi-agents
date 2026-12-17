@@ -20,6 +20,8 @@ from test_workflow_workbench_recovery import arm, delivered, finish_stage, split
         "repair-baseline",
         "resumed-baseline",
         "acceptance",
+        "lost-review",
+        "wrong-round",
     ],
 )
 def test_final_candidate_replays_effective_repair_chain(tmp_path, monkeypatch, fault):
@@ -69,6 +71,12 @@ def test_final_candidate_replays_effective_repair_chain(tmp_path, monkeypatch, f
         i["integration_id"]: {
             "acceptance": deepcopy(i["acceptance"]),
             "verification": "verified",
+            "reviews": [
+                {
+                    "round_id": i["acceptance"]["review_round_id"],
+                    "verification": "verified",
+                }
+            ],
         }
         for i in (a, repair, b)
     }
@@ -93,6 +101,10 @@ def test_final_candidate_replays_effective_repair_chain(tmp_path, monkeypatch, f
         b["baseline"] = failed
     elif fault == "acceptance":
         stored["iid-repair"]["acceptance"]["review_round_id"] = "other"
+    elif fault == "lost-review":
+        del stored["iid-repair"]["reviews"]
+    elif fault == "wrong-round":
+        stored["iid-repair"]["reviews"][0]["round_id"] = "other"
     observed = []
 
     def read(label, *args):
@@ -172,16 +184,17 @@ def test_workbench_executes_original_read_only_stage_with_frozen_runtime(
 ):
     import workbench as w
     from public_runtime import clean_python
-    from test_project_stage import _planned_project
+    from test_workflow_acceptance_closeout import flagship_project
 
     public = clean_python(workflow.base)
+    monkeypatch.delenv("MULTI_AGENT_PROFILE", raising=False)
     library = workflow.base / "clean-libraries"
     library.mkdir()
     repo = workflow.repository
     workflow.rules["default_implementation"] = {
-        "provider": "claude-code",
-        "default_model": w.SONNET[1],
-        "default_effort": "high",
+        "provider": "codex",
+        "default_model": w.FLAGSHIP[1],
+        "default_effort": "ultra",
     }
     workflow.rules["commands"]["public"] = {
         "executable": str(public),
@@ -190,14 +203,7 @@ def test_workbench_executes_original_read_only_stage_with_frozen_runtime(
     (repo / ".multi-agent/rules.yaml").write_text(json.dumps(workflow.rules))
     cli.git(repo, "commit", "-qam", "Bind the toy public interpreter")
     workflow.baseline = cli.git(repo, "rev-parse", "HEAD")
-    plan = _planned_project(workflow)
-    transport = workflow.base / "bin/codex-transport.py"
-    transport.write_text(
-        transport.read_text().replace(
-            'name = "model-2" if "cursor" in params else "model-1"',
-            'name = "gpt-6.1-terra" if "cursor" in params else "gpt-6.2-sol"',
-        )
-    )
+    plan = flagship_project(workflow)
     card = {
         "id": "T-0021",
         "goal": "Record source observation",
@@ -205,11 +211,11 @@ def test_workbench_executes_original_read_only_stage_with_frozen_runtime(
         "write_scope_root": "stage_scratch",
         "test_refs": ["public"],
     }
-    codex = cli.executable(workflow, "codex", "stage-delegate", split_cards=[card])
-    claude = cli.executable(
+    codex = cli.executable(
         workflow,
-        "claude",
+        "codex",
         "stage-delegate",
+        split_cards=[card],
         scratch_response={
             "artifacts": [
                 {"path": "check.py", "content": "print('plain text record')\n"}
@@ -233,7 +239,6 @@ if Path('review-input.json').exists():
             "repo": repo,
             "state_dir": workflow.base,
             "codex_bin": str(codex),
-            "claude_bin": str(claude),
             "workbench_src": str(cli.REPOSITORY),
             "deadline_epoch": time.time() + 75,
             "runtime_read_paths": [str(public.parent.parent), str(library)],

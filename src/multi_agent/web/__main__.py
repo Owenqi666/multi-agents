@@ -4,6 +4,7 @@ import argparse
 from pathlib import Path
 
 import multi_agent
+from multi_agent.adapters.codex_isolation import default_codex
 
 from .server import WorkspaceServer
 from .workspace import Workspace
@@ -21,7 +22,7 @@ def main() -> int:
     )
     parser.add_argument("--frontend-dist", type=Path, metavar="DIR")
     parser.add_argument("--port", type=int, default=0)
-    parser.add_argument("--codex-bin", default="codex")
+    parser.add_argument("--codex-bin", default=default_codex())
     parser.add_argument("--claude-bin", default="claude")
     parser.add_argument("--tool-directory", action="append", type=Path, default=[])
     parser.add_argument("--runtime-read-path", action="append", type=Path, default=[])

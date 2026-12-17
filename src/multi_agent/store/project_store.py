@@ -2,6 +2,8 @@
 
 import json
 import sqlite3
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import asdict, replace
 from typing import Any, cast
 from uuid import uuid4
@@ -34,7 +36,15 @@ from multi_agent.core.transitions import (
     require_project_consultation_seat,
 )
 
+from .integration_store import (
+    matches_reviewed_inputs,
+    read_integration_review_evidence,
+    read_unresolved_behavior,
+    require_current_integration_test,
+)
 from .task_review_store import TaskReviewStore
+
+type _StageGuard = Callable[[], AbstractContextManager[None]]
 
 
 class ProjectStore(TaskReviewStore):
@@ -523,6 +533,88 @@ class ProjectStore(TaskReviewStore):
                 "INSERT INTO project_plan_revisions VALUES (?, ?)", (new_id, source_id)
             )
 
+    def continued_stage_ids(self, plan_id: str) -> set[str]:
+        """Find possible cross-goal claims, leaving actual eligibility to the resolver."""
+        if not self._has_project_consultations():
+            return set()
+        rows = self._connection.execute(
+            """WITH RECURSIVE lineage(plan_id) AS (
+                 SELECT ? UNION
+                 SELECT r.source_plan_id FROM project_plan_revisions r
+                 JOIN lineage USING(plan_id)
+               )
+               SELECT s.stage_id FROM lineage
+               JOIN project_plans p USING(plan_id)
+               JOIN project_stage_runs s USING(plan_id)
+               WHERE p.goal_id <> (SELECT goal_id FROM project_plans WHERE plan_id = ?)""",
+            (plan_id, plan_id),
+        )
+        return {row[0] for row in rows}
+
+    def matches_continued_acceptance(
+        self, repository: str, stage: StageRun, acceptance: dict[str, Any]
+    ) -> bool:
+        """Compare the carry with the independent records in this DB snapshot."""
+        identifier = acceptance.get("integration_id")
+        if not isinstance(identifier, str) or stage.mode != "delegate":
+            return False
+        row = self._connection.execute(
+            """SELECT a.payload, a.acceptance_id, a.review_round_id,
+                      l.test_attempt, r.snapshot_id, i.target_ref, i.target_baseline,
+                      i.candidate_ref, i.candidate_commit, i.candidate_tree, i.members_payload
+               FROM integration_acceptances a
+               JOIN integrations i ON i.integration_id = a.integration_id
+               JOIN integration_review_links l
+                 ON l.integration_id = i.integration_id AND l.round_id = a.review_round_id
+               JOIN round_inputs r ON r.round_id = l.round_id
+               WHERE i.integration_id = ? AND i.repository = ?""",
+            (identifier, repository),
+        ).fetchone()
+        if row is None or planning_json(json.loads(row["payload"])) != planning_json(
+            acceptance
+        ):
+            return False
+        members = json.loads(row["members_payload"])
+        expected = sorted(self.leaf_runs(stage.stage_run_id).values())
+        test = require_current_integration_test(
+            self,
+            identifier,
+            acceptance["test_attempt"],
+            acceptance["test_evidence_hash"],
+        )
+        checkpoint, snapshot = read_integration_review_evidence(
+            self, row["review_round_id"]
+        )
+        return (
+            bool(expected)
+            and sorted(item["planning_run_id"] for item in members) == expected
+            and type(acceptance["test_attempt"]) is int
+            and acceptance["review_checkpoint_hash"] == checkpoint
+            and matches_reviewed_inputs(
+                snapshot, members, acceptance["test_evidence_hash"]
+            )
+            and read_unresolved_behavior(self, identifier, row["review_round_id"])
+            is None
+            and acceptance["candidate"] == asdict(test.request.candidate)
+            and all(
+                acceptance[key] == row[key]
+                for key in (
+                    "acceptance_id",
+                    "review_round_id",
+                    "test_attempt",
+                    "snapshot_id",
+                    "target_ref",
+                    "target_baseline",
+                )
+            )
+            and acceptance["candidate"]
+            == {
+                "ref": row["candidate_ref"],
+                "commit": row["candidate_commit"],
+                "tree": row["candidate_tree"],
+            }
+        )
+
     def continue_plan(
         self, source_id: str, repository: str, common: str, created_at: str
     ) -> str:
@@ -670,13 +762,37 @@ class ProjectStore(TaskReviewStore):
                 ],
             }
 
+    def _stage_revision(self) -> tuple[int, int]:
+        # data_version covers other connections. total_changes covers this one.
+        db = self._connection
+        return db.execute("PRAGMA data_version").fetchone()[0], db.total_changes
+
+    @contextmanager
+    def _stage_write(self, guard: _StageGuard | None) -> Iterator[None]:
+        # Evidence inspection and Git lock acquisition precede the SQLite write
+        # lock. A concurrent commit (even an unrelated one) warrants a fresh
+        # inspection, never a retry of the actual inserts.
+        for _ in range(2):
+            revision = self._stage_revision() if guard else None
+            with guard() if guard else nullcontext(), self._connection:
+                self._connection.execute("BEGIN IMMEDIATE")
+                if revision is None or revision == self._stage_revision():
+                    yield
+                    return
+        raise ValueError("stage prerequisites changed during reservation; retry start")
+
     def reserve_stage(
         self,
         stage: StageRun,
         planning: PlanningInput,
         *,
         continued_member: dict[str, Any] | None = None,
+        _guard: _StageGuard | None = None,
     ) -> None:
+        if stage.dependencies and _guard is None:
+            raise ValueError(
+                "stage prerequisites require verification before reservation"
+            )
         grant = stage.stage_run_id if stage.scratch_identity is not None else None
         if planning.scratch_workspace_id != grant or (
             grant and stage.mode != "delegate"
@@ -689,8 +805,19 @@ class ProjectStore(TaskReviewStore):
                 splitter=planning.draft_request,
                 reviewer=planning.review_request,
             )
-        with self._connection:
-            self._connection.execute("BEGIN IMMEDIATE")
+        with self._stage_write(_guard):
+            document = self._plan_row(stage.plan_id)["document"]
+            if document is not None:
+                required = next(
+                    (
+                        item["depends_on"]
+                        for item in json.loads(document)["stages"]
+                        if item["stage_id"] == stage.stage_id
+                    ),
+                    None,
+                )
+                if required != [dep["stage_id"] for dep in stage.dependencies]:
+                    raise ValueError("stage prerequisites differ from the saved plan")
             self._insert_planning(stage.planning_run_id, planning, stage.created_at)
             if stage.mode == "delegate":
                 self._connection.execute(

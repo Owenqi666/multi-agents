@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import signal
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
@@ -47,6 +47,7 @@ from multi_agent.core.events import (
     ProcessExited,
     thaw_json,
 )
+from multi_agent.core.model_policy import legacy_profile, require_flagship
 from multi_agent.core.reports import assess
 from multi_agent.core.review_input import (
     ExecutedReviewInput,
@@ -81,6 +82,7 @@ from .prompt import (
     INTEGRATION_REVIEW_VERSION,
     REVIEW_PROMPT,
     REVIEW_VERSION,
+    USER_DECLARATIONS_INSTRUCTION,
     targets_for,
     validate_confirmation,
 )
@@ -129,8 +131,10 @@ def ensure_external(directory: Path, snapshot: ReviewInput) -> None:
 def validate_review_settings(
     seats: tuple[SeatConfig, ...], *, timeout: float, grace: float
 ) -> None:
-    if len(seats) not in (1, 2) or len({seat.model for seat in seats}) != len(seats):
-        raise ValueError("select one or two distinct models")
+    if len(seats) not in (1, 2) or len({seat.key for seat in seats}) != len(seats):
+        raise ValueError("select one or two distinct review seats")
+    if legacy_profile() and len({seat.model for seat in seats}) != len(seats):
+        raise ValueError("legacy review requires distinct models")
     for seat in seats:
         if (
             seat.provider not in ("codex", "claude")
@@ -142,6 +146,7 @@ def validate_review_settings(
             )
         if any("\0" in text for text in (seat.model, seat.effort)):
             raise ValueError("seat fields cannot contain NUL")
+        require_flagship(seat.provider, seat.model, seat.effort)
     if any(not math.isfinite(number) or number <= 0 for number in (timeout, grace)):
         raise ValueError("timeout and grace must be positive finite durations")
 
@@ -151,6 +156,18 @@ def _review_protocol(
     *,
     confirmation: bool = False,
     frozen_version: str | None = None,
+) -> tuple[str, str]:
+    version, prompt = _base_review_protocol(snapshot, confirmation, frozen_version)
+    if (
+        isinstance(snapshot, (ExecutedReviewInput, IntegrationReviewInput))
+        and snapshot.user_declarations
+    ):
+        prompt += USER_DECLARATIONS_INSTRUCTION
+    return version, prompt
+
+
+def _base_review_protocol(
+    snapshot: ReviewInput, confirmation: bool, frozen_version: str | None
 ) -> tuple[str, str]:
     if isinstance(snapshot, IntegrationReviewInput):
         if snapshot.acceptance_evidence is not None:
@@ -275,6 +292,11 @@ def confirmation_seats(parent: RoundState) -> tuple[SeatConfig, ...]:
     )
 
 
+def _validate_seat_models(seats: Sequence[SeatState]) -> None:
+    for seat in seats:
+        require_flagship(seat.config.provider, seat.config.model, seat.config.effort)
+
+
 def new_confirmation(store: ReviewStore, parent_id: str) -> str:
     parent = store.load_round(parent_id)
     metadata = metadata_for(store, parent_id)
@@ -291,6 +313,7 @@ def new_confirmation(store: ReviewStore, parent_id: str) -> str:
     selected = tuple(SeatState(config) for config in confirmation_seats(parent))
     if not selected:
         raise ValueError("there are no P0/P1 findings to cross-confirm")
+    _validate_seat_models(selected)
     identifier = uuid4().hex
     template_version, _ = _review_protocol(
         snapshot_for(store, parent.snapshot_id), confirmation=True
@@ -373,6 +396,7 @@ def prepare_retry(
             raise ValueError(
                 "abandoned running attempt requires explicit --recover; orphan CLI status is unknown"
             )
+    _validate_seat_models(selected)
     for seat in selected:
         if seat.attempts and seat.attempts[-1].status == AttemptStatus.RUNNING:
             store.apply(
@@ -507,6 +531,7 @@ async def execute_round(
     ]
     if not selected:
         raise ValueError("no dispatchable seats")
+    _validate_seat_models(selected)
     signal_owned = stop is None
     stop = stop if stop is not None else asyncio.Event()
     stop_event = stop
@@ -655,7 +680,19 @@ async def execute_round(
                         seat.config.model, seat.config.effort, Permission.READ_ONLY, cwd
                     )
                 )
-                turn = await adapter.submit_turn(session, prompt)
+                instructions = prompt
+                if (
+                    len(state.seats) == 2
+                    and state.seats[0].config.model == state.seats[1].config.model
+                    and not confirmation
+                ):
+                    focus = (
+                        "Start with requirements and trace the observable behavior through the changed code."
+                        if key == state.seats[0].config.key
+                        else "Start with counterexamples, untested boundaries, and regressions in unchanged callers."
+                    )
+                    instructions += f"\n{focus} Still assess the full change.\nIndependent review seat: {key}"
+                turn = await adapter.submit_turn(session, instructions)
                 terminal: Completed | Error | None = None
                 process_exit: ProcessExited | None = None
 

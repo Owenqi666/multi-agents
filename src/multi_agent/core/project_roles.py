@@ -10,6 +10,7 @@ from .dispatch import (
     resolve_dispatch,
 )
 from .model_identity import model_parts
+from .model_policy import FLAGSHIP, legacy_profile
 from .planning import DEFAULT_TASK_DRAFT, PlanningInput, PlanningRequest
 from .tasks import FrozenProjectRules, TaskCard
 
@@ -152,6 +153,9 @@ def split_topology(splitter: PlanningRequest) -> str:
 def independent_card_reviewer(
     splitter: PlanningRequest, reviewer: PlanningRequest
 ) -> None:
+    # Astra roles are separate ephemeral sessions bound to the frozen card.
+    if splitter == reviewer == DEFAULT_TASK_DRAFT:
+        return
     if (splitter.provider, splitter.model) == (reviewer.provider, reviewer.model):
         raise ValueError("the independent card reviewer must use a distinct model")
 
@@ -166,6 +170,21 @@ def stage_roles(
 ) -> tuple[PlanningRequest, PlanningRequest]:
     if sol is not None and splitter is not None:
         raise ValueError("--sol and --splitter are mutually exclusive")
+    if (
+        not legacy_profile()
+        and (splitter or sol or DEFAULT_TASK_DRAFT) == DEFAULT_TASK_DRAFT
+    ):
+        if mode not in ("direct", "delegate"):
+            raise ValueError("stage mode must be direct or delegate")
+        if mode == "direct" and (topology is not None or splitter is not None):
+            raise ValueError("--topology and --splitter require delegate mode")
+        if topology not in (None, "two-tier"):
+            raise ValueError(
+                "Astra delegation uses two-tier with an independent review session"
+            )
+        reviewer = reviewer or DEFAULT_TASK_DRAFT
+        independent_card_reviewer(DEFAULT_TASK_DRAFT, reviewer)
+        return DEFAULT_TASK_DRAFT, reviewer
     if sol is not None and _family(sol.provider, sol.model) != "sol":
         raise ValueError("--sol requires an explicit GPT Sol model")
     if mode == "direct":
@@ -183,7 +202,11 @@ def stage_roles(
             )
     else:
         raise ValueError("stage mode must be direct or delegate")
-    reviewer = reviewer or (_SOL if lead.provider == "claude" else DEFAULT_TASK_DRAFT)
+    reviewer = reviewer or (
+        _SOL
+        if lead.provider == "claude"
+        else PlanningRequest("claude", "claude-opus-5-5", "high")
+    )
     independent_card_reviewer(lead, reviewer)
     return lead, reviewer
 
@@ -191,6 +214,12 @@ def stage_roles(
 def validate_leaf_executor(
     splitter: PlanningRequest, executor: ImplementationChoice
 ) -> None:
+    if splitter == DEFAULT_TASK_DRAFT:
+        if executor != ImplementationChoice(*FLAGSHIP):
+            raise ValueError(
+                "the Astra splitter requires a matching Astra Ultra leaf executor"
+            )
+        return
     topology = split_topology(splitter)
     provider = {"codex": "codex", "claude-code": "claude"}.get(executor.provider, "")
     family = _family(provider, executor.model)

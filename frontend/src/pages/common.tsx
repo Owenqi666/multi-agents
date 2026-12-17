@@ -1,9 +1,9 @@
 import { useRef, type ReactNode } from 'react';
 import { api, isLockingKind } from '../api/client';
-import { useRead } from '../api/reads';
+import { lockBusy, useRead } from '../api/reads';
 import type { Query } from '../api/transport';
-import type { ArtifactRef, NextAction, Resource, RoleRequest } from '../api/types';
-import { KIND_LABEL, nextText, shortId } from '../app/labels';
+import type { ArtifactRef, NextAction, Resource, RoleRequest, Stage } from '../api/types';
+import { actionLabel, KIND_LABEL, nextText, shortId } from '../app/labels';
 import { Link, to } from '../app/router';
 import { Requested, Unconfirmed } from '../components/Badge';
 import { reportedFull } from '../stage/models';
@@ -59,9 +59,47 @@ export function RecordLink({ kind, id, label }: { kind: string; id: string; labe
   return base ? <Link href={to(base, id)}>{text}</Link> : <span>{text}</span>;
 }
 
+type LogLabel = {
+  log: 'command' | 'test' | 'frozen' | 'plan' | 'advisor' | 'session';
+  command?: number | string;
+  attempt?: number | string;
+  seat?: number | string;
+  index?: number | string;
+  stream?: string;
+};
+
+export function sessionTitle(attempt: number | string, seat?: string | null): string {
+  return seat == null ? tx('实施尝试 {0}', attempt) : tx('席位 {0} · 尝试 {1}', seat, attempt);
+}
+
+/** Old links and artifact names are literal. Only our own templates follow the page language. */
+export function logTitle(query: URLSearchParams): string {
+  const title = query.get('title');
+  if (title !== null) return title;
+  const action = query.get('action');
+  const command = query.get('command') ?? '';
+  const attempt = query.get('attempt') ?? '';
+  const stream = query.get('stream');
+  const index = query.get('index') ?? '';
+  const seat = query.get('seat');
+  switch (query.get('log')) {
+    case 'job': return action === null || stream === null ? tx('日志') : `${actionLabel(action)} ${stream}`;
+    case 'command': return tx('命令 {0} {1}', command, stream ?? '');
+    case 'test': return tx('测试 {0} · 命令 {1} · {2}', attempt, command, stream ?? tx('日志'));
+    case 'frozen': return tx('冻结日志 · 命令 {0} · {1}', command, stream ?? tx('日志'));
+    case 'plan': return index ? tx('规划日志 {0}', index) : tx('规划日志');
+    case 'advisor':
+      if (seat === null) return tx('日志');
+      return index ? tx('顾问 {0} · {1} {2}', seat, stream ?? tx('日志'), index)
+        : `${tx('顾问 {0}', seat)} · ${stream ?? tx('日志')}`;
+    case 'session': return `${sessionTitle(attempt, seat)} · ${stream ?? tx('会话输出')}`;
+    default: return tx('日志');
+  }
+}
+
 export function ArtifactLinks({ artifacts, label, linkText, locking = false }: {
   artifacts: readonly ArtifactRef[];
-  label?: (artifact: ArtifactRef) => string;
+  label?: (artifact: ArtifactRef) => LogLabel | undefined;
   linkText?: (artifact: ArtifactRef) => string;
   locking?: boolean;
 }) {
@@ -69,8 +107,12 @@ export function ArtifactLinks({ artifacts, label, linkText, locking = false }: {
   return (
     <ul className="plain-list">
       {artifacts.map((artifact) => {
-        const title = label?.(artifact) ?? artifact.key ?? artifact.stream ?? tx('日志');
-        const query = new URLSearchParams({ title });
+        const fields = label?.(artifact) ?? { title: artifact.key ?? artifact.stream };
+        const query = new URLSearchParams();
+        for (const [key, value] of Object.entries(fields)) {
+          if (value != null) query.set(key, String(value));
+        }
+        const title = logTitle(query);
         if (locking) query.set('locking', '1');
         return (
           <li key={artifact.artifact_id}>
@@ -108,6 +150,23 @@ export function useResource<T>(kind: string, id: string | null | undefined, quer
     pollWhileJob: opts.pollWhileJob ?? !isLockingKind(kind),
     enabled: opts.enabled,
   });
+}
+
+const invalidStage = new Error('Stage does not match request');
+
+/** Check both identifiers before either timeline can cache an answer as successful. */
+export function useStageRecord(id: string | null) {
+  const read = useRead(id ? `timeline-stage/${id}` : null, async () => {
+    const record = await api.resource<Stage>('stage', id!);
+    if (lockBusy(record)) return record;
+    if (record?.kind !== 'stage' || record.id !== id || record.data?.stage_run_id !== id) throw invalidStage;
+    return record;
+  }, { locking: true });
+  return {
+    ...read,
+    data: read.data?.data ?? null,
+    error: read.error === invalidStage ? tx('阶段记录与请求不符，请重新读取。') : read.error,
+  };
 }
 
 /** For a row a link pointed at (a stage of a plan, a card of a stage): the returned ref

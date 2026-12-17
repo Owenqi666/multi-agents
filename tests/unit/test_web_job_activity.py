@@ -3,6 +3,7 @@
 import json
 import time
 
+import test_task_review_workflow as task_reviews
 import test_task_workflow_cli as helpers
 from test_integration_cli import create_args
 from test_integration_rework_cli import _parallel_members, _reviewers, _structural_suite
@@ -10,6 +11,8 @@ from test_integration_verification_cli import _review_arguments, _test_arguments
 from test_web_independent_review import INPUT
 from test_web_project_flow import FABLE, SOL, _fixture, _get, _job, _request
 from test_web_workspace import _serve
+
+from multi_agent.store.task_review_store import TaskReviewStore
 
 workflow = helpers.workflow
 
@@ -149,7 +152,86 @@ def test_legacy_interrupted_retry_requires_an_identified_seat_attempt(workflow):
         assert _get(service, path)["recovery"] == []
 
 
+def test_task_confirmation_retry_expires_on_retest_of_same_candidate(
+    workflow, monkeypatch
+):
+    workflow.database = workflow.base / "reviews.sqlite3"
+    task_reviews.prepare(workflow)
+    parent = helpers.successful(
+        *task_reviews.review_arguments(workflow, dual=True),
+        "--no-auto-rework",
+        code=1,
+    )
+    helpers.configure(workflow.reviewers["codex"], mode="model-error")
+    programs = {name: str(path) for name, path in workflow.reviewers.items()}
+    with _serve(workflow.repository, workflow.base, programs) as service:
+        job = _job(service, "task.confirm", round_id=parent["round_id"], exit_code=1)
+        path = f"jobs/{job['job_id']}/activity"
+        child = job["result"]["round_id"]
+        [action] = _get(service, path)["recovery"]
+        assert action["action"] == "task.retry_review"
+        assert action["args"] == {
+            "round_id": child,
+            "seat_keys": ["reviewer-1"],
+            "expected_attempts": {"reviewer-1": 1},
+        }
+
+        # A retry keeps the successful seats. Their receipts must still be
+        # present on both the original review and its confirmation.
+        load = TaskReviewStore.load_execution
+        for missing in (parent["round_id"], child):
+
+            def without_receipt(store, identifier, target=missing):
+                receipts = load(store, identifier)
+                if identifier == target:
+                    del receipts["reviewer-2"]
+                return receipts
+
+            with monkeypatch.context() as patch:
+                patch.setattr(TaskReviewStore, "load_execution", without_receipt)
+                held = _get(service, path)
+                assert held["recovery"] == []
+                [review] = held["reviews"]
+                assert not any(seat["retryable"] for seat in review["seats"])
+            assert _get(service, path)["recovery"] == [action]
+
+        tested = helpers.successful(
+            *helpers.suite_arguments(
+                workflow,
+                workflow.first["task_run_id"],
+                1,
+                workflow.test_bin,
+                suffix="-again",
+            ),
+            code=1,
+        )
+        assert tested["candidate"] == workflow.first["candidate"]
+        assert tested["test_attempt"] == 2
+        stale = _job(service, action["action"], **action["args"], exit_code=2)
+        assert "current test attempt" in stale["error"]["message"]
+        history = _get(service, path)
+        [review] = history["reviews"]
+        assert review["round_id"] == child
+        assert [seat["state"] for seat in review["seats"]] == ["failed", "succeeded"]
+        assert history["recovery"] == []
+        assert not any(seat["retryable"] for seat in review["seats"])
+
+
 def test_legacy_integration_confirmation_receipt_and_stale_retry(workflow):
+    _expired_confirmation_retry(workflow, register=False)
+
+
+def test_integration_confirmation_retry_expires_on_registration(workflow):
+    _expired_confirmation_retry(workflow, register=True)
+
+
+def test_integration_confirmation_retry_expires_on_target_move(workflow):
+    _expired_confirmation_retry(workflow, register=False, move_target=True)
+
+
+def _expired_confirmation_retry(workflow, *, register, move_target=False):
+    from test_integration_lineage_eligibility import _register
+
     data = workflow.base
     workflow.database = data / "reviews.sqlite3"
     test_bin = _structural_suite(workflow)
@@ -212,7 +294,52 @@ def test_legacy_integration_confirmation_receipt_and_stale_retry(workflow):
         [latest] = _get(service, retry_path)["recovery"]
         assert latest["args"]["expected_attempts"] == {"seat-2": 2}
 
-        helpers.successful(
-            *_test_arguments(workflow, integration, test_bin, "new-tests")
-        )
+        if move_target:
+            helpers.git(
+                workflow.repository, "commit", "--allow-empty", "-qm", "Advance target"
+            )
+            moved = _get(service, retry_path)
+            [history] = moved["reviews"]
+            assert history["round_id"] == child
+            assert [(s["seat"], s["attempt"]) for s in history["seats"]] == [
+                ("seat-2", 2)
+            ]
+            assert moved["recovery"] == []
+            assert not any(s["retryable"] for s in history["seats"])
+            refused = _job(service, latest["action"], **latest["args"], exit_code=2)
+            assert "target branch changed" in refused["error"]["message"]
+            return
+        if register:
+            _register(
+                workflow,
+                integration,
+                {"rows": [], "scenarios": [], "required_probes": []},
+            )
+        else:
+            helpers.successful(
+                *_test_arguments(workflow, integration, test_bin, "new-tests")
+            )
         assert _get(service, retry_path)["recovery"] == []
+        items = _get(service, "attention")["items"]
+        [todo] = [item for item in items if item["id"] == integration_id]
+        assert todo["reason"] == "review_incomplete"
+        if not register:
+            # A rebuild can have no reviews of its own but still need a
+            # decision on the same files in the original confirmation.
+            from test_integration_verification_cli import _arguments
+
+            helpers.git(
+                workflow.repository, "commit", "--allow-empty", "-qm", "Advance target"
+            )
+            rebuilt = helpers.successful(*_arguments(workflow, "rebase", integration))
+            assert rebuilt["candidate"]["tree"] == integration["candidate"]["tree"]
+            helpers.successful(
+                *_test_arguments(workflow, rebuilt, test_bin, "rebuilt-tests")
+            )
+            new_id = rebuilt["integration_id"]
+            items = _get(service, "attention")["items"]
+            [pending] = [item for item in items if item["id"] == new_id]
+            assert pending["reason"] == "review_decision"
+            view = _get(service, f"resources/integration/{new_id}")["data"]
+            assert view["reviews"] == [] and not view["current_eligible"]
+            assert view["unresolved_confirmation_round_id"] == child

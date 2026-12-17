@@ -5,7 +5,7 @@ substitutes add what these pages need to show:
 
 - a plan whose first and last stage can both be claimed at once; the last one fails in planning;
 - an advisor that fails for a goal marked FAIL-CONSULT;
-- an integration review where both seats report the same finding id, and where the Claude seat
+- an integration review where both seats report the same finding id, and where the second seat
   of the very first integration review waits until the service is stopped;
 - an answer to a follow-up question, agreeing cross-confirmations, and a card for a correction
   planned from a finding;
@@ -147,9 +147,12 @@ def workbench_response(root, scenario, provider, prompt):
         }, "success"
     if (path := Path("review-input.json")).is_file():
         frozen = json.loads(path.read_text())
-        if frozen.get("kind") == "executed_integration_review" and provider == "claude":
+        if (
+            frozen.get("kind") == "executed_integration_review"
+            and runtime.review_seat(prompt, provider) == 2
+        ):
             try:
-                (root / "runtime" / "first-claude-integration-review").touch(
+                (root / "runtime" / "first-seat-2-integration-review").touch(
                     exist_ok=False
                 )
             except FileExistsError:

@@ -11,7 +11,7 @@
 import { useEffect, useMemo, useRef } from 'react';
 import { api } from '../api/client';
 import { jobs, useJobs } from '../api/jobs';
-import { HELD, readWithLock, recall, remember, useRead } from '../api/reads';
+import { HELD, readWithLock, recall, useRead } from '../api/reads';
 import { ApiError, errorText } from '../api/transport';
 import type { Attention, AttentionItem } from '../api/types';
 import { KIND_LABEL } from '../app/labels';
@@ -20,7 +20,10 @@ import { Badge } from '../components/Badge';
 import { readTime } from '../components/LogBlock';
 import { translated, tx } from '../i18n';
 
-const FULL = 'attention/complete';
+const INBOX = 'attention';
+// Only a current answer can say a candidate was verified or is ready for the next step.
+const READY = new Set(['choose_stage', 'test_task', 'integrate_stage', 'accept_integration']);
+
 /** How often a partial list is asked again while no job of this page explains it. */
 export const PARTIAL_POLL_MS = 10_000;
 
@@ -37,7 +40,7 @@ export const REASON_LABEL: Record<string, string> = translated({
   implementation_attention: '实施停下了，查看记录和下一步',
   task_test_failed: '测试没有通过，查看证据',
   test_task: '候选已核验，运行任务测试',
-  review_task: '测试已通过，选审核席位开始任务审核',
+  review_task: '选审核席位，开始任务审核',
   integrate_stage: '阶段审核已通过，创建集成',
   integration_conflict: '合并有冲突，查看冲突文件',
   rebuild_integration: '目标分支移动过，重建集成',
@@ -47,7 +50,7 @@ export const REASON_LABEL: Record<string, string> = translated({
   inspect_tests: '测试证据没有核验通过，查看记录',
   review_integration: '选审核席位，开始集成审核',
   review_incomplete: '审核没有完成，补跑缺失的席位',
-  review_decision: '查看审核意见，决定交叉确认或返工',
+  review_decision: '查看审核意见，决定下一步',
   accept_integration: '测试和审核都通过，可以接受',
 });
 
@@ -60,13 +63,13 @@ const TELLING = new Set(['choose_stage', 'planning_question', 'dispatch_failed',
 export const attentionKey = (item: AttentionItem): string => `${item.kind}/${item.id}/${item.reason}/${item.href}`;
 
 export interface AttentionRow extends AttentionItem {
-  /** Known from an earlier full reading; the running job keeps the service from confirming it. */
+  /** Retained from an earlier reading, not confirmed by a current response. */
   pending: boolean;
 }
 
 export interface AttentionState {
   rows: AttentionRow[];
-  /** Nothing has been read yet. */
+  /** Waiting for a current response, possibly with cached rows. */
   loading: boolean;
   /** The last answer was a partial one: the service could not check everything just then. */
   partial: boolean;
@@ -78,19 +81,27 @@ export interface AttentionState {
   reload: () => void;
 }
 
-async function fetchAttention(): Promise<Attention> {
+interface InboxReading extends Attention {
+  previous?: { items: AttentionItem[]; readAt: string };
+}
+
+async function fetchAttention(): Promise<InboxReading> {
   // With no job running this read takes the repository lock on the service, so it waits its
   // turn with the other locking reads. With a job running the service answers at once.
   const held = jobs.idle ? await readWithLock(() => api.attention()) : HELD;
   const answer = held === HELD ? await api.attention() : held;
   // Missing keys read as empty; only an explicit `complete: false` makes the list a partial one.
-  const value: Attention = { items: Array.isArray(answer.items) ? answer.items : [], complete: answer.complete !== false };
-  if (value.complete) remember(FULL, value.items);
-  return value;
+  const items = Array.isArray(answer.items) ? answer.items : [];
+  if (answer.complete !== false) return { items, complete: true };
+  // Carry the last accepted full list inside this reading. A late reply that useRead
+  // discards must not replace the fallback for a later partial list.
+  const last = recall<InboxReading>(INBOX);
+  const previous = last?.data.complete ? { items: last.data.items, readAt: last.readAt } : last?.data.previous;
+  return { items, complete: false, previous };
 }
 
 export function useAttention(partialPollMs: number = PARTIAL_POLL_MS): AttentionState {
-  const read = useRead<Attention>('attention', fetchAttention, { locking: false, pollWhileJob: true });
+  const read = useRead<InboxReading>(INBOX, fetchAttention, { locking: false, pollWhileJob: 'refresh' });
   const data = read.data;
   const { active, submitting } = useJobs();
   // A partial answer with no job of this page behind it (the service closed its read gate, or
@@ -109,25 +120,31 @@ export function useAttention(partialPollMs: number = PARTIAL_POLL_MS): Attention
     return () => clearInterval(timer);
   }, [waiting, partialPollMs]);
   return useMemo(() => {
-    const full = recall<AttentionItem[]>(FULL);
     const unavailable = read.error instanceof ApiError && read.error.status === 404;
-    const rows: AttentionRow[] = (data?.items ?? []).map((item) => ({ ...item, pending: false }));
+    const pending = read.loading || read.stale;
+    const rows: AttentionRow[] = (data?.items ?? []).map((item) => ({ ...item, pending }));
     let fullAt: string | null = null;
-    if (!data?.complete) {
-      // A partial answer (or none yet): rows of the last full reading that it does not repeat stay, marked.
+    if (data?.previous) {
       const seen = new Set(rows.map(attentionKey));
-      const kept = (full?.data ?? []).filter((item) => !seen.has(attentionKey(item))).map((item) => ({ ...item, pending: true }));
-      if (kept.length) fullAt = full!.readAt;
-      rows.push(...kept);
+      const kept = data.previous.items.filter((item) => !seen.has(attentionKey(item)));
+      // If this read is stale too, the pending rows may come from two different times.
+      if (kept.length && (!pending || !rows.length)) fullAt = data.previous.readAt;
+      rows.push(...kept.map((item) => ({ ...item, pending: true })));
     }
     return {
       rows, fullAt, unavailable,
-      loading: data === null && !read.error,
+      loading: read.loading || (data === null && !read.error),
       partial: data !== null && !data.complete,
       error: unavailable ? null : read.error,
       reload: read.reload,
     };
-  }, [data, read.error, read.reload, read.readAt]);
+  }, [data, read.error, read.loading, read.stale, read.reload, read.readAt]);
+}
+
+function reasonText(row: AttentionRow): string {
+  if (row.unresolved_confirmation_review_id) return tx('查看尚未解决的交叉确认');
+  if (row.reason === 'review_task' && row.execution_incomplete) return tx('执行回执不完整，请对同一次测试发起新一轮审核');
+  return REASON_LABEL[row.reason] ?? row.detail;
 }
 
 export function AttentionPanel({ attention }: { attention: AttentionState }) {
@@ -152,7 +169,7 @@ export function AttentionPanel({ attention }: { attention: AttentionState }) {
           {rows.map((row) => (
             <li key={attentionKey(row)} className={row.pending ? 'attention-row pending' : 'attention-row'}>
               <div className="attention-what">
-                <span className="attention-reason">{REASON_LABEL[row.reason] ?? row.detail}</span>
+                {row.pending && READY.has(row.reason) ? null : <span className="attention-reason">{reasonText(row)}</span>}
                 <span className="stamp">{KIND_LABEL[row.kind] ?? row.kind}</span>
                 {row.pending ? <Badge tone="warn">{tx('待刷新')}</Badge> : null}
               </div>

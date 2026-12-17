@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass
 
 from .dispatch import DispatchDecision
 from .model_identity import model_parts
+from .model_policy import MODEL, PROVIDER
 from .planning import (
     ProjectedPlanningProvenance,
     VerifiedPlanningProvenance,
@@ -140,6 +141,14 @@ def first_handoff(
         choice.provider,
         choice.model,
     )
+    # The concise handoff keeps the original goal, decisions and reviewed card,
+    # without asking a peer to parse the host's dispatch and workspace metadata.
+    if (
+        (source.planner_provider, source.planner_model) == (PROVIDER, MODEL)
+        and (choice.provider, choice.model) == (PROVIDER, MODEL)
+        and not _conflicting_report(source)
+    ):
+        return TASK_HANDOFF_VERSION, source.selection(request, "auto_astra_v2")
     reason = _SHORT_ROUTES.get(pair)
     if reason is not None and not _conflicting_report(source):
         return TASK_HANDOFF_VERSION, source.selection(request, reason)

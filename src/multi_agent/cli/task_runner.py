@@ -39,6 +39,7 @@ from multi_agent.core.events import (
     Usage,
     thaw_json,
 )
+from multi_agent.core.model_policy import require_flagship
 from multi_agent.core.state import Disposition
 from multi_agent.core.task_events import (
     TaskDiagnostic,
@@ -863,6 +864,7 @@ async def _execute(
                 template_version=template_version,
                 unavailable=unavailable,
                 batch=batch,
+                authorize_choice=require_flagship,
             )
         else:
             if policy is not None or dispatch_policy is not None:
@@ -875,6 +877,7 @@ async def _execute(
                 repository=repository,
                 directory=directory,
                 unavailable=unavailable,
+                authorize_choice=require_flagship,
             )
         with context as launch:
             start_actor(

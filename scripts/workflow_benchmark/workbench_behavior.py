@@ -2,13 +2,15 @@
 
 import hashlib
 import json
-import os
 import subprocess
 import time
 from pathlib import Path
 
 from cohort import git, save
 from workbench import require, terminate_owned
+
+from multi_agent.core.review_input import behavior_verdict
+from multi_agent.core.task_execution import task_execution_json
 
 
 def frozen_probe(job, stage_id):
@@ -34,24 +36,62 @@ def _leaf_packets(packet):
         yield packet
 
 
-def bind_accepted_probe(entry, spec, observation, *, reviewed=None):
-    """Remember only an executable check attested on the independently accepted candidate."""
-    if spec is None:
-        return
-    accepted = entry["acceptance"]
-    candidate = accepted["candidate"]["commit"]
+def observation_packet(observation):
+    """Check the bytes being used and any redundant fields the writer recorded."""
     data = Path(observation["path"]).read_bytes()
     packet = json.loads(data)
     require(
-        observation["candidate"] == packet["candidate"] == candidate
-        and packet["passed"]
-        and observation["sha256"] == hashlib.sha256(data).hexdigest(),
+        observation["sha256"] == hashlib.sha256(data).hexdigest()
+        and isinstance(packet, dict)
+        and packet.get("candidate") == observation["candidate"]
+        and "passed" in packet
+        and (packet["passed"] is None or type(packet["passed"]) is bool)
+        and ("passed" not in observation or observation["passed"] is packet["passed"])
+        and (
+            "probe_sha256" not in observation
+            or observation["probe_sha256"] == packet.get("probe_sha256")
+        ),
+        "frozen behavior observation changed",
+    )
+    return packet
+
+
+def _probe_manifest(spec):
+    return hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
+
+
+def measured_execution(observation, candidate, spec):
+    """A new single-probe execution binds the raw result as well as the packet."""
+    packet = observation_packet(observation)
+    require(
+        observation["candidate"] == candidate
+        and observation["probe_sha256"] == spec["sha256"]
+        and (
+            "probe_manifest_sha256" not in packet
+            or packet["probe_manifest_sha256"] == _probe_manifest(spec)
+        )
+        and packet["result_sha256"] == file_hash(Path(observation["raw"])),
+        "registered public measurement changed",
+    )
+    return packet, {
+        "probe_sha256": spec["sha256"],
+        "sha256": packet["result_sha256"],
+        "path": observation["raw"],
+    }
+
+
+def _checked_probe(spec, observation, candidate, round_id, reviewed):
+    """Check the signed evidence before any acceptance side effect."""
+    packet = observation_packet(observation)
+    require(
+        observation["candidate"] == candidate and behavior_verdict(packet) is True,
         "behavior gate differs from the accepted candidate or bytes",
     )
     if reviewed is not None:
         require(
-            reviewed["round_id"] == accepted["review_round_id"]
-            and reviewed.get("behavior_evidence") == packet,
+            reviewed["round_id"] == round_id
+            and task_execution_json(reviewed.get("behavior_evidence"))
+            == task_execution_json(packet),
             "accepted review did not bind the executable behavior evidence",
         )
     leaves, signed = list(_leaf_probes(spec)), list(_leaf_packets(packet))
@@ -59,27 +99,77 @@ def bind_accepted_probe(entry, spec, observation, *, reviewed=None):
     for leaf, sealed in zip(leaves, signed, strict=True):
         program = leaf.get("review_program")
         source_sha = leaf.get("files", {}).get(program) if program else None
-        manifest_sha = hashlib.sha256(
-            json.dumps(leaf, sort_keys=True).encode()
-        ).hexdigest()
+        manifest_sha = _probe_manifest(leaf)
         require(
             sealed["probe_sha256"] == leaf["sha256"]
             and sealed.get("public_probe_source_sha256") == source_sha
             and sealed.get("probe_manifest_sha256", manifest_sha) == manifest_sha,
             "executable gate differs from the accepted behavior evidence",
         )
-    entry["accepted_behavior"] = {
-        "review_round_id": accepted["review_round_id"],
+    return {
+        "review_round_id": round_id,
         "observation": observation,
         "probe": json.loads(json.dumps(spec)),
     }
 
 
+def bind_accepted_probe(entry, spec, observation, *, reviewed=None):
+    """Revalidate an earlier stage without accepting it again."""
+    if spec is None:
+        return
+    accepted = entry["acceptance"]
+    entry["accepted_behavior"] = _checked_probe(
+        spec,
+        observation,
+        accepted["candidate"]["commit"],
+        accepted["review_round_id"],
+        reviewed,
+    )
+
+
+def accept_stage(
+    bench, entry, iid, candidate, test, review, spec, observation, *, label
+):
+    """Normal and repaired stages must bind the same evidence before accepting."""
+    require(
+        (spec is None) == (observation is None),
+        "stage behavior gate lacks its observation",
+    )
+    round_id = review["round_id"]
+    binding = (
+        _checked_probe(spec, observation, candidate, round_id, review)
+        if spec is not None
+        else None
+    )
+    accepted = bench.cli(
+        label, "integration", "accept", iid, *bench.registry, "--review", round_id
+    )["acceptance"]
+    require(
+        accepted["target_baseline"] == entry["baseline"]
+        and accepted["candidate"]["commit"] == candidate
+        and accepted["review_round_id"] == round_id
+        and accepted["test_evidence_hash"] == test["evidence_hash"],
+        "accepted coordinates differ",
+    )
+    entry.update(integration_id=iid, acceptance=accepted)
+    if binding is not None:
+        entry["accepted_behavior"] = binding
+
+
+def extend_probes(specs, additions):
+    """Only deduplicate identical declarations. Keep conflicts visible to enrollment."""
+    seen = {task_execution_json(item) for item in specs}
+    for incoming in additions:
+        identity = task_execution_json(incoming)
+        if identity not in seen:
+            specs.append(incoming)
+            seen.add(identity)
+
+
 def combined_gate(stage_id, leaves, extra):
     specs = list(leaves)
-    for leaf in _leaf_probes(extra) if extra else ():
-        if leaf not in specs:
-            specs.append(leaf)
+    if extra:
+        extend_probes(specs, _leaf_probes(extra))
     if len(specs) > 1:
         return {"stage_id": stage_id, "probes": specs}
     return specs[0] if specs else None
@@ -127,14 +217,33 @@ def cumulative_probe(bench, entry, current):
         if not signed:
             prior = combined_gate(stage["stage_id"], leaves, prior)
         bind_accepted_probe(stage, prior, observed)
-        for leaf in _leaf_probes(prior):
-            if leaf not in leaves:
-                leaves.append(leaf)
+        extend_probes(leaves, _leaf_probes(prior))
     return combined_gate(entry["stage_id"], leaves, current)
 
 
 def file_hash(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def record_packet(target, packet, *, reuse, error, previous_components=None):
+    """Return the digest of the same bytes checked against the measurement."""
+    existing = reuse and target.exists()
+    if not existing:
+        save(target, packet)
+        target.chmod(0o600)
+    body = target.read_bytes()
+    actual = task_execution_json(json.loads(body))
+    if (
+        existing
+        and previous_components is not None
+        and actual
+        == task_execution_json({**packet, "component_evidence": previous_components})
+    ):
+        # A combination from before ordinary checks had slices can be read. Never
+        # infer which rows belonged to a child or rewrite an older receipt.
+        return hashlib.sha256(body).hexdigest()
+    require(actual == task_execution_json(packet), error)
+    return hashlib.sha256(body).hexdigest()
 
 
 def _unreached(probe, folder, data, *, replay_only=False):
@@ -185,9 +294,11 @@ def _unreached(probe, folder, data, *, replay_only=False):
     require(
         not path.is_symlink(), "public observer execution receipt is not a regular file"
     )
-    execution = json.loads(path.read_bytes())
+    content = path.read_bytes()
+    execution = json.loads(content)
     require(
-        execution.get("exit_code") == 0
+        type(execution.get("exit_code")) is int
+        and execution["exit_code"] == 0
         and execution.get("truncated") is False
         and isinstance(execution.get("argv"), list)
         and len(execution["argv"]) == 5
@@ -202,11 +313,12 @@ def _unreached(probe, folder, data, *, replay_only=False):
         if line.startswith("PUBLIC_OBSERVATIONS=")
     ]
     require(
-        len(outputs) == 1 and json.loads(outputs[0]) == checks,
+        len(outputs) == 1
+        and task_execution_json(json.loads(outputs[0])) == task_execution_json(checks),
         "isolated execution does not match the unverified observations",
     )
     return {
-        "observer_execution_sha256": file_hash(path),
+        "observer_execution_sha256": hashlib.sha256(content).hexdigest(),
         "declarations_sha256": sealed[str(declarations)],
     }
 
@@ -303,14 +415,13 @@ def run_behavior(
         "stderr": str(folder / "stderr"),
     }
     receipt = folder / "process.json"
-    if receipt_dir is not None and receipt.exists():
+    cached = cached or (receipt_dir is not None and receipt.exists())
+    if cached:
         saved = json.loads(receipt.read_bytes())
         require(
             saved["argv"] == command
             and type(saved.get("exit_code")) is int
-            and saved["exit_code"] in (0, 1, 2)
-            and raw.is_file()
-            and saved.get("raw_sha256") == file_hash(raw),
+            and saved["exit_code"] in (0, 1, 2),
             "previous public probe has no verifiable terminal receipt",
         )
         code = saved["exit_code"]
@@ -340,20 +451,32 @@ def run_behavior(
                 raise
             finally:
                 row.update(end_epoch=time.time(), exit_code=proc.returncode)
-        if receipt_dir is not None:
-            save(
-                receipt,
-                {**row, "raw_sha256": file_hash(raw) if raw.is_file() else None},
+    # Hash and parse one read. A later file at the same path is not this result.
+    body = None
+    if raw.is_file() and not raw.is_symlink():
+        if cached or receipt_dir is None:
+            require(
+                raw.stat().st_size <= 256 * 1024,
+                "public behavior receipt exceeds review input limit",
             )
+        body = raw.read_bytes()
+    result_hash = hashlib.sha256(body).hexdigest() if body is not None else None
+    if cached:
+        require(
+            body is not None and saved.get("raw_sha256") == result_hash,
+            "previous public probe has no verifiable terminal receipt",
+        )
+    elif receipt_dir is not None:
+        save(receipt, {**row, "raw_sha256": result_hash})
     require(
-        code in (0, 1, 2) and raw.is_file() and not raw.is_symlink(),
+        code in (0, 1, 2) and body is not None,
         "public behavior probe failed to return evidence",
     )
     require(
-        raw.stat().st_size <= 256 * 1024,
+        len(body) <= 256 * 1024,
         "public behavior receipt exceeds review input limit",
     )
-    data = json.loads(raw.read_bytes())
+    data = json.loads(body)
     passed = None if code == 2 else code == 0
     require(
         isinstance(data, dict)
@@ -373,10 +496,8 @@ def run_behavior(
             "checks": data["checks"],
             "exit_code": code,
             "probe_sha256": probe["sha256"],
-            "probe_manifest_sha256": hashlib.sha256(
-                json.dumps(probe, sort_keys=True).encode()
-            ).hexdigest(),
-            "result_sha256": file_hash(raw),
+            "probe_manifest_sha256": _probe_manifest(probe),
+            "result_sha256": result_hash,
             **(
                 {
                     "repair_obligations": {
@@ -410,19 +531,17 @@ def run_behavior(
             candidate,
         )
     target = folder / "review-evidence.json"
-    if cached and target.exists():
-        require(
-            json.loads(target.read_bytes()) == packet,
-            "previous public review evidence differs from its execution",
-        )
-    else:
-        save(target, packet)
-        os.chmod(target, 0o600)
+    sealed = record_packet(
+        target,
+        packet,
+        reuse=cached,
+        error="previous public review evidence differs from its execution",
+    )
     return {
         "candidate": candidate,
         "passed": packet["passed"],
         "path": str(target),
-        "sha256": file_hash(target),
+        "sha256": sealed,
         "raw": str(raw),
         "probe_sha256": probe["sha256"],
     }
@@ -436,16 +555,16 @@ def merge_observations(candidate, children):
         verdict_exit_code,
     )
 
-    packets = [json.loads(Path(child["path"]).read_bytes()) for child in children]
-    require(
-        bool(children)
-        and all(
+    require(bool(children), "no behavior receipts to combine")
+    packets = []
+    for child in children:
+        require(
             child["candidate"] == candidate
-            and file_hash(Path(child["path"])) == child["sha256"]
-            for child in children
-        ),
-        "behavior checks refer to different candidates or changed receipts",
-    )
+            and "probe_sha256" in child
+            and "passed" in child,
+            "behavior checks refer to different candidates or changed receipts",
+        )
+        packets.append(decode_behavior_evidence(observation_packet(child), candidate))
     passed = combined_verdict(packets)
     signature = hashlib.sha256(
         json.dumps([child["probe_sha256"] for child in children]).encode()
@@ -457,24 +576,30 @@ def merge_observations(candidate, children):
             "exit_code": verdict_exit_code(passed),
             "probe_sha256": signature,
             "checks": [check for p in packets for check in p["checks"]],
-            "component_evidence": repair_component_summaries(packets)
-            or [{k: v for k, v in p.items() if k != "checks"} for p in packets],
+            "component_evidence": repair_component_summaries(
+                packets, include_ordinary=True
+            ),
         },
         candidate,
     )
     target = Path(children[-1]["path"]).with_name("combined-" + signature + ".json")
+    previous = None
     if target.exists():
-        require(
-            json.loads(target.read_bytes()) == packet, "combined public receipt changed"
-        )
-    else:
-        save(target, packet)
-        os.chmod(target, 0o600)
+        previous = repair_component_summaries(packets) or [
+            {k: v for k, v in p.items() if k != "checks"} for p in packets
+        ]
+    sealed = record_packet(
+        target,
+        packet,
+        reuse=True,
+        error="combined public receipt changed",
+        previous_components=previous,
+    )
     return {
         "candidate": candidate,
         "passed": passed,
         "path": str(target),
-        "sha256": file_hash(target),
+        "sha256": sealed,
         "probe_sha256": signature,
         "components": children,
     }

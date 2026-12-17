@@ -10,23 +10,33 @@ import os
 import re
 import stat
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 from uuid import uuid4
 
+from multi_agent.adapters.codex_isolation import default_codex
 from multi_agent.adapters.project_advisor import (
     ADVICE_PROMPT_VERSION,
     run_project_advisor,
 )
-from multi_agent.core.planning import PlanningRequest
+from multi_agent.core.model_policy import (
+    FLAGSHIP,
+    legacy_profile,
+    model_timeout,
+    require_flagship,
+)
+from multi_agent.core.planning import PlanningRequest, planning_hash, planning_json
+from multi_agent.core.project_plan import ConfirmedGoal
+from multi_agent.core.snapshot import FrozenSnapshot
 from multi_agent.core.state import AttemptStatus
 from multi_agent.job_activity import observe, start_actor
 from multi_agent.store.project_store import ProjectStore
 
 from .errors import CLIRefusal
 from .main import data_directory
+from .owner_records import attempt_folder, read_record, write_record
 from .runner import _tree_digest
 from .snapshot import _resolve_commit, _string, freeze_repository, materialize
 
@@ -59,11 +69,10 @@ def add_consult_parser(
         action="append",
         nargs=3,
         metavar=("PROVIDER", "MODEL", "EFFORT"),
-        required=True,
     )
-    parser.add_argument("--timeout", type=float, default=300)
+    parser.add_argument("--timeout", type=float, default=model_timeout(300))
     parser.add_argument("--grace", type=float, default=2)
-    parser.add_argument("--codex-bin", default="codex")
+    parser.add_argument("--codex-bin", default=default_codex())
     parser.add_argument("--claude-bin", default="claude")
     reconcile = actions.add_parser(
         "reconcile-consultation",
@@ -76,9 +85,10 @@ def _requests(fields: list[list[str]]) -> tuple[PlanningRequest, ...]:
     if not 1 <= len(fields) <= 2:
         raise ValueError("consultation requires one or two advisor seats")
     requests = tuple(PlanningRequest(*row) for row in fields)
-    if len({item.provider for item in requests}) != len(requests):
+    if legacy_profile() and len({item.provider for item in requests}) != len(requests):
         raise ValueError("dual consultation requires one Astra and one Fable advisor")
     for item in requests:
+        require_flagship(item.provider, item.model, item.effort)
         restriction = _ADVISORS.get(item.provider)
         if restriction is None or re.fullmatch(restriction[0], item.model) is None:
             raise ValueError(
@@ -203,10 +213,145 @@ def reconcile_consultation(
     return store.show_consultation(identifier)
 
 
+def _support_snapshot(repository: Path, baseline: str, original: str) -> FrozenSnapshot:
+    return freeze_repository(
+        repository,
+        baseline,
+        baseline,
+        original,
+        ("Consult on the user's original goal against the selected commit.",),
+    )
+
+
+def _stop_unknown(
+    error: dict[str, Any] | None, evidence: dict[str, Any] | None
+) -> bool:
+    # Older seats may have no shutdown fields. An explicit negative always
+    # wins. Lost output alone does not imply a process is still running.
+    flags = evidence or {}
+    required = ("processes_stopped", "resources_released")
+    return any(key in flags and flags[key] is not True for key in required) or (
+        (error or {}).get("raw_type") == "adapter.cleanup_incomplete"
+        and not all(flags.get(key) is True for key in required)
+    )
+
+
+def advisor_stop(response: dict[str, Any], *, locked: bool) -> str | None:
+    for seat in response.get("seats", []):
+        if _stop_unknown(seat.get("error"), seat.get("evidence")) or (
+            seat.get("started_at")
+            and not seat.get("finished_at")
+            and (locked or response["status"] != "running")
+        ):
+            identifier = response["consultation_id"]
+            return f"Advisor stop is unconfirmed for {identifier}. Reconcile the advisor before retrying."
+    return None
+
+
+def support_stop(
+    store: ProjectStore, root: Path, view: dict[str, Any], *, locked: bool
+) -> str | None:
+    """A later choice of advisor must not bypass a prior pending stop."""
+    for attempt in reversed(view["attempts"]):
+        if not attempt.get("support_requests"):
+            continue
+        folder = attempt_folder(root, attempt)
+        for path in sorted(folder.glob("support-*.json")):
+            unknown = f"Cannot verify the advisor stop recorded in {path}."
+            try:
+                saved, _ = read_record(path)
+                binding = saved["binding"]
+                if (
+                    binding["owner_id"] != view["owner_id"]
+                    or binding["attempt"] != attempt["attempt"]
+                    or binding["receipt_sha256"] != attempt["receipt_sha256"]
+                    or path.stem != "support-" + planning_hash(binding)
+                ):
+                    return unknown
+                identifier = _identifier(saved["consultation_id"])
+                try:
+                    response = store.show_consultation(identifier)
+                except KeyError:
+                    # The reservation can precede SQLite, but the snapshot
+                    # address is only recorded after the row exists.
+                    if "workspace" in saved:
+                        return unknown
+                    continue
+                if note := advisor_stop(response, locked=locked):
+                    return note
+            except (KeyError, ValueError, TypeError, OSError, AttributeError):
+                return unknown
+    return None
+
+
+def recover_support(
+    store: ProjectStore,
+    data_path: Path,
+    identifier: str,
+    goal: ConfirmedGoal,
+    baseline: str,
+    original: str,
+    advisor: PlanningRequest,
+    *,
+    completed_only: bool = False,
+) -> dict[str, Any] | None:
+    """Recover an already settled answer only from its exact owner reservation."""
+    from .main import load_snapshot
+
+    identifier = _identifier(identifier)
+    try:
+        response = store.show_consultation(identifier)
+    except KeyError:
+        return None  # No SQLite reservation yet. The controller lock still guards creation.
+    if completed_only and response["status"] != "succeeded":
+        return None
+    (seat,) = response["seats"]
+    source = load_snapshot(store, response["source_snapshot_id"])
+    if (
+        response["project_id"] != goal.project_id
+        or response["repository"] != goal.repository
+        or response["git_common_dir"] != goal.git_common_dir
+        or response["original_goal"] != original
+        or response["baseline_commit"] != baseline
+        or source.snapshot_id
+        != _support_snapshot(Path(goal.repository), baseline, original).snapshot_id
+        or planning_json(seat["request"]) != planning_json(advisor)
+    ):
+        raise ValueError("the consultation belongs to another support request")
+    if response["status"] == "running":
+        response = reconcile_consultation(store, data_path, identifier)
+        (seat,) = response["seats"]
+    if response["status"] != "succeeded":
+        return response
+    if (
+        seat["status"] != "succeeded"
+        or seat["error"] is not None
+        or seat["advice"] is None
+        or not seat["finished_at"]
+        or seat["prompt_template_version"] != ADVICE_PROMPT_VERSION
+        or (seat["evidence"] or {}).get("processes_stopped", True) is not True
+    ):
+        raise ValueError(
+            "completed consultation differs from the owner support request"
+        )
+    return response
+
+
+def _unstarted_controller(data_path: Path, identifier: str) -> tuple[int, int] | None:
+    """Identify an empty controller left between owner reservation and SQLite."""
+    try:
+        info = (data_path / "consultation-owners" / identifier).lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size:
+        raise _unknown_owner()
+    return info.st_dev, info.st_ino
+
+
 def consult(args: argparse.Namespace, data_path: Path) -> dict[str, Any]:
     from .project_cli import _database, _now, _repository, _validate_timing
 
-    requests = _requests(args.advisor)
+    requests = _requests(args.advisor or [list(FLAGSHIP)])
     _validate_timing(args)
     repository, common = _repository(args.repo, data_path)
     baseline = _resolve_commit(repository, args.baseline)
@@ -218,13 +363,7 @@ def consult(args: argparse.Namespace, data_path: Path) -> dict[str, Any]:
         if args.consultation_id is None
         else _identifier(args.consultation_id)
     )
-    snapshot = freeze_repository(
-        repository,
-        baseline,
-        baseline,
-        original,
-        ("Consult on the user's original goal against the selected commit.",),
-    )
+    snapshot = _support_snapshot(repository, baseline, original)
     if snapshot.repository != str(common) or snapshot.baseline != baseline:
         raise ValueError(
             "frozen consultation source differs from the selected Git baseline"
@@ -234,10 +373,24 @@ def consult(args: argparse.Namespace, data_path: Path) -> dict[str, Any]:
     if log_root.resolve() != log_root:
         raise ValueError("consultation log directory must contain no symlinks")
     data_directory(data_path)
+    # Only the owner with the same sealed support request can retry this gap.
+    # Ordinary consultations still create a controller exclusively.
+    resume = getattr(args, "_resume_unstarted", False)
+    expected = _unstarted_controller(data_path, identifier) if resume else None
     with (
-        _consultation_lock(data_path, identifier) as owner,
+        _consultation_lock(data_path, identifier, expected=expected) as owner,
         ProjectStore(_database(data_path, create=True)) as store,
     ):
+        if resume:
+            try:
+                store.consultation_owner(identifier)
+            except KeyError:
+                pass
+            else:
+                raise CLIRefusal(
+                    "consultation_id_in_use",
+                    "Another controller already started this consultation.",
+                )
         store.save_snapshot(source_id, snapshot.to_dict())
         store.start_consultation(
             identifier,
@@ -253,8 +406,12 @@ def consult(args: argparse.Namespace, data_path: Path) -> dict[str, Any]:
         )
         prior: dict[str, Any] | None = None
         for seat, request in enumerate(requests, start=1):
-            with TemporaryDirectory(prefix="multi-agent-consultation-") as temporary:
-                cwd = Path(temporary).resolve()
+            with ExitStack() as cleanup:
+                temporary = TemporaryDirectory(
+                    prefix="multi-agent-consultation-", delete=False
+                )
+                cleanup.callback(temporary.cleanup)
+                cwd = Path(temporary.name).resolve()
                 materialize(snapshot, cwd / "source")
                 source = cwd / "consultation-input.json"
                 source.write_text(
@@ -272,12 +429,21 @@ def consult(args: argparse.Namespace, data_path: Path) -> dict[str, Any]:
                 )
                 source.chmod(0o444)
                 before = _tree_digest(cwd)
+                reservation = getattr(args, "_support_reservation", None)
+                if reservation is not None:
+                    saved, _ = read_record(reservation)
+                    if saved["consultation_id"] != identifier:
+                        raise ValueError("owner support request changed before launch")
+                    write_record(reservation, {**saved, "workspace": str(cwd)})
                 store.reserve_consultation_seat(
                     identifier, seat, ADVICE_PROMPT_VERSION, _now()
                 )
                 start_actor(
                     "consultation", identifier, f"advisor-{seat}", request.provider, 1
                 )
+                # Once the advisor has the input, controller loss must leave
+                # the snapshot intact until shutdown has been confirmed.
+                held = cleanup.pop_all() if reservation is not None else None
                 advice, error, evidence = asyncio.run(
                     run_project_advisor(
                         request,
@@ -292,7 +458,19 @@ def consult(args: argparse.Namespace, data_path: Path) -> dict[str, Any]:
                         snapshot=snapshot,
                     )
                 )
-                if before != _tree_digest(cwd):
+                pending = held is not None and _stop_unknown(error, evidence)
+                if pending:
+                    evidence = {**evidence, "retained_workspace": str(cwd)}
+                    advice = None
+                    error = error or {
+                        "detail": "Advisor stop could not be confirmed",
+                        "failure_category": None,
+                        "retry_after": None,
+                        "raw_type": "adapter.cleanup_incomplete",
+                    }
+                elif held is not None:
+                    cleanup.enter_context(held)
+                if not pending and before != _tree_digest(cwd):
                     advice = None
                     error = {
                         "detail": "frozen consultation input changed during execution",

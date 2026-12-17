@@ -2,15 +2,21 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { describe, expect, it, vi } from 'vitest';
 import { setTransport } from '../api/client';
 import { jobs } from '../api/jobs';
-import type { Candidate, ImplementationAttempt, Job, PlanningView, TaskView, Workspace } from '../api/types';
+import type { Candidate, ImplementationAttempt, Job, PlanningView, ReviewRound, TaskView, Workspace } from '../api/types';
+import { directStage } from '../fixtures/specimen';
+import { setLangForTest } from '../i18n';
+import { ReviewPage } from '../pages/ReviewPage';
 import { TaskPage } from '../pages/TaskPage';
 import { TaskPlanPage } from '../pages/TaskPlanPage';
 import { fakeTransport } from './fake';
+import { renderWithReadyWorkspace } from './ready-workspace';
 
 const sol = { provider: 'codex', model: 'gpt-6.2-sol', effort: 'high' };
 const terra = { provider: 'codex', model: 'gpt-6.1-terra', effort: 'low' };
 const sonnet = { provider: 'claude-code', model: 'claude-sonnet-5-5', effort: 'low' };
+const astra = { provider: 'codex', model: 'gpt-6.3-astra', effort: 'ultra' };
 const candidates: Candidate[] = [
+  { family: 'Astra', provider: 'codex', model: astra.model, efforts: ['ultra'] },
   { family: 'Sol', provider: 'codex', model: sol.model, efforts: ['high'] },
   { family: 'Terra', provider: 'codex', model: terra.model, efforts: ['high', 'low'] },
   { family: 'Sonnet', provider: 'claude', model: sonnet.model, efforts: ['high', 'low'] },
@@ -41,87 +47,52 @@ async function showPlan(record: PlanningView) {
     '/resources/plan/plan-1': read('plan', 'plan-1', record),
   }, { '/jobs': post }));
   await jobs.init();
-  render(<TaskPlanPage id="plan-1" />);
+  await renderWithReadyWorkspace(<TaskPlanPage id="plan-1" />);
   await screen.findByText('Update the checked output');
   return post;
 }
 
 describe('已复核独立单卡的实施配置', () => {
-  it('uses the frozen top-tier restrictions for the default, explicit model and fallbacks', async () => {
+  it.each([true, false])('requests Astra explicitly when allowed (override %s)', async (override) => {
     const post = await showPlan({
-      ...plan,
-      implementation_limits: { allowed_models: [sol.model], default_requires_override: true },
+      ...plan, implementation_limits: { allowed_models: [astra.model, sol.model], default_requires_override: override },
     });
-    expect(screen.queryByLabelText('指定实施模型')).toBeNull();
-    const primary = screen.getByLabelText('实施模型：模型') as HTMLSelectElement;
-    await waitFor(() => expect(primary.value).toBe(sol.model));
-    expect([...primary.options].map((option) => option.value)).toEqual([sol.model]);
-    fireEvent.click(screen.getByRole('button', { name: '添加备选' }));
-    const backup = screen.getByLabelText('备选 1：模型') as HTMLSelectElement;
-    expect([...backup.options].map((option) => option.value)).toEqual([sol.model]);
-    fireEvent.click(screen.getByRole('button', { name: '删除备选 1' }));
+    expect(screen.getByRole('group', { name: '实施模型' }).textContent).toContain(astra.model);
+    expect(screen.queryByRole('button', { name: '添加备选' })).toBeNull();
     fireEvent.change(screen.getByRole('combobox', { name: '实施交接模板' }), { target: { value: 'v2' } });
-    fireEvent.click(screen.getByRole('button', { name: '开始实施' }));
+    const submit = screen.getByRole<HTMLButtonElement>('button', { name: '开始实施' });
+    await waitFor(() => expect(submit.disabled).toBe(false));
+    fireEvent.click(submit);
     await waitFor(() => expect(post).toHaveBeenCalledWith({ action: 'task.run', args: {
-      planning_run_id: 'plan-1', implementation: sol, implementation_template: 'v2',
+      planning_run_id: 'plan-1', implementation: astra, implementation_template: 'v2',
     } }));
     await jobs.waitFor(done.job_id);
   });
 
-  it('disables first execution when the frozen rules offer no legal middle-tier model', async () => {
-    await showPlan({ ...plan, implementation_limits: { allowed_models: [], default_requires_override: true } });
-    expect(screen.getByText(/冻结规则未允许这张卡使用中层执行者/)).toBeTruthy();
+  it.each([{ allowed: [] }, { allowed: [sol.model] }])('disables execution when Astra is outside the frozen rules $allowed', async ({ allowed }) => {
+    await showPlan({ ...plan, implementation_limits: { allowed_models: allowed, default_requires_override: true } });
+    expect(screen.getByText(/冻结规则未允许此模型/)).toBeTruthy();
     expect((screen.getByRole('button', { name: '开始实施' }) as HTMLButtonElement).disabled).toBe(true);
-    expect((screen.getByRole('button', { name: '添加备选' }) as HTMLButtonElement).disabled).toBe(true);
-  });
-
-  it('keeps a legal frozen default available to a top-tier planner', async () => {
-    const post = await showPlan({
-      ...plan, implementation_limits: { allowed_models: [sol.model], default_requires_override: false },
-    });
-    expect(screen.getByLabelText('指定实施模型')).toBeTruthy();
-    expect(screen.queryByLabelText('实施模型：模型')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: '开始实施' }));
-    await waitFor(() => expect(post).toHaveBeenCalledWith({ action: 'task.run', args: { planning_run_id: 'plan-1' } }));
-    await jobs.waitFor(done.job_id);
-  });
-  it('sends the current order and effort after moving and removing backups', async () => {
-    const post = await showPlan(plan);
-    fireEvent.click(screen.getByLabelText('指定实施模型'));
-    await waitFor(() => expect((screen.getByLabelText('实施模型：模型') as HTMLSelectElement).value).toBe(sol.model));
-    const add = screen.getByRole('button', { name: '添加备选' });
-    fireEvent.click(add);
-    fireEvent.change(screen.getByLabelText('备选 1：模型'), { target: { value: terra.model } });
-    fireEvent.change(screen.getByLabelText('备选 1：档位'), { target: { value: 'low' } });
-    fireEvent.click(add);
-    fireEvent.change(screen.getByLabelText('备选 2：模型'), { target: { value: sonnet.model } });
-    fireEvent.change(screen.getByLabelText('备选 2：档位'), { target: { value: 'low' } });
-    fireEvent.click(add);
-    fireEvent.click(screen.getByRole('button', { name: '删除备选 3' }));
-    fireEvent.click(screen.getByRole('button', { name: '备选 2 上移' }));
-    expect((screen.getByLabelText('备选 1：模型') as HTMLSelectElement).value).toBe(sonnet.model);
-    expect((screen.getByLabelText('备选 2：档位') as HTMLSelectElement).value).toBe('low');
-
-    fireEvent.click(screen.getByRole('button', { name: '开始实施' }));
-    await waitFor(() => expect(post).toHaveBeenCalledWith({
-      action: 'task.run', args: { planning_run_id: 'plan-1', implementation: sol, fallbacks: [sonnet, terra] },
-    }));
-    await jobs.waitFor(done.job_id);
+    expect(screen.queryByRole('button', { name: '添加备选' })).toBeNull();
   });
 
   it.each(['auto', 'v1', 'v2'])('submits an explicit %s handoff independently of the model settings', async (choice) => {
     const post = await showPlan(plan);
     const picker = screen.getByLabelText('实施交接模板');
     fireEvent.change(picker, { target: { value: choice } });
-    fireEvent.click(screen.getByRole('button', { name: '开始实施' }));
-    await waitFor(() => expect(post).toHaveBeenCalledWith({ action: 'task.run', args: { planning_run_id: 'plan-1', implementation_template: choice } }));
+    const submit = screen.getByRole<HTMLButtonElement>('button', { name: '开始实施' });
+    await waitFor(() => expect(submit.disabled).toBe(false));
+    fireEvent.click(submit);
+    await waitFor(() => expect(post).toHaveBeenCalledWith({ action: 'task.run', args: { planning_run_id: 'plan-1', implementation: astra, implementation_template: choice } }));
     await jobs.waitFor(done.job_id);
   });
 
-  it('keeps default dispatch when the form is left empty', async () => {
+  it('requests Astra with no fallbacks when the form is left empty', async () => {
     const post = await showPlan(plan);
-    fireEvent.click(screen.getByRole('button', { name: '开始实施' }));
-    await waitFor(() => expect(post).toHaveBeenCalledWith({ action: 'task.run', args: { planning_run_id: 'plan-1' } }));
+    const submit = screen.getByRole<HTMLButtonElement>('button', { name: '开始实施' });
+    await waitFor(() => expect(submit.disabled).toBe(false));
+    fireEvent.click(submit);
+    await waitFor(() => expect(post).toHaveBeenCalledWith({ action: 'task.run', args: { planning_run_id: 'plan-1', implementation: astra } }));
     await jobs.waitFor(done.job_id);
   });
 
@@ -215,6 +186,223 @@ it('separates attempted dispatch, reported usage and runtime reroutes for each i
   expect(blocked.textContent).toContain('The runner has no working python3.');
 });
 
+describe('任务审核的执行回执', () => {
+  function interrupted() {
+    const task = structuredClone(directStage.implementation!);
+    const round: ReviewRound = { ...task.reviews[1]!, candidate: task.candidate,
+      execution_incomplete: true, source_current: false, current_eligible: false, verification: 'unverified' };
+    task.reviews = [round];
+    task.next_action = { kind: 'task_review', test_attempt: 2, detail: 'Choose reviewers.' };
+    return { task, round };
+  }
+
+  async function show(task: TaskView, expectedReviews = 1) {
+    const post = vi.fn(() => ({ job_id: 'review-job', state: 'queued' }));
+    setTransport(fakeTransport({
+      '/jobs': { items: [] }, '/jobs/review-job': { ...done, action: 'task.review', job_id: 'review-job' },
+      '/workspace': { ...workspace, presets: { ...workspace.presets, roles: ['review', 'advisor'].map((id) => ({ id, candidates })) } },
+      [`/resources/task/${task.task_run_id}`]: () => read('task', task.task_run_id, task),
+    }, { '/jobs': post }));
+    await jobs.init();
+    render(<TaskPage id={task.task_run_id} />);
+    expect(await screen.findAllByRole('link', { name: /审核轮|Review round/ })).toHaveLength(expectedReviews);
+    return post;
+  }
+
+  it.each(['zh', 'en'] as const)('starts a fresh review on the same test and keeps the interrupted one on record (%s)', async (lang) => {
+    setLangForTest(lang);
+    const zh = lang === 'zh';
+    const { task, round } = interrupted();
+    const post = await show(task);
+    const warning = zh ? '执行回执不完整' : 'Incomplete execution receipt';
+    const start = zh ? '发起新一轮审核' : 'Start a new review';
+    expect(screen.queryByText(/审核通过|Review passed/)).toBeNull();
+    expect(screen.getByText(warning)).toBeTruthy();
+    expect(screen.getByText(zh ? /沿用测试 2 的结果/ : /results of test 2/)).toBeTruthy();
+    expect(screen.getByText(zh ? /核对席位和自动返工设置/ : /check the seats and automatic rework settings/i)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /补跑|交叉确认|按阻塞意见返工|Retry failed seats|cross-confirm|Rework the/ })).toBeNull();
+    fireEvent.click(screen.getByRole('radio', { name: zh ? '单席' : 'One seat' }));
+    expect(screen.getByText(zh ? /^双席盲审时/ : /^In a two-seat blind review/)).toBeTruthy();
+    const button = screen.getByRole<HTMLButtonElement>('button', { name: start });
+    await waitFor(() => expect(button.disabled).toBe(false));
+    task.reviews.push({ ...round, round_id: 'fresh', execution_incomplete: false, source_current: true,
+      verification: 'verified', current_eligible: true });
+    task.next_action = { kind: 'user_decision', detail: 'Inspect the new review.' };
+    fireEvent.click(button);
+    await waitFor(() => expect(post).toHaveBeenCalledWith({ action: 'task.review', args: {
+      task_run_id: task.task_run_id, implementation_attempt: 2, test_attempt: 2, seats: [astra],
+    } }));
+    expect(await screen.findByText(zh ? '审核通过' : 'Review passed', undefined, { timeout: 4000 })).toBeTruthy();
+    expect(screen.getByText(warning)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: start })).toBeNull();
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['zh', 'en'] as const)('links an unresolved confirmation even after a clean opinion (%s)', async (lang) => {
+    setLangForTest(lang);
+    const { task, round } = interrupted();
+    Object.assign(round, { execution_incomplete: false, source_current: true, verification: 'verified',
+      current_eligible: false, unresolved_confirmation_review_id: 'prior-review' });
+    expect(round.assessment?.status).toBe('ready');
+    task.next_action = { kind: 'user_decision', detail: 'Inspect conflicting findings.' };
+    const post = await show(task);
+    expect(screen.queryByText(/审核通过|Review passed/)).toBeNull();
+    const label = lang === 'zh' ? '查看尚未解决的交叉确认' : 'Inspect unresolved cross-confirmation';
+    expect(screen.getByRole('link', { name: label }).getAttribute('href')).toBe('/reviews/prior-review');
+    expect(screen.queryByRole('button', { name: /返工|开始审核|Rework the|Start review/ })).toBeNull();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('targets the original missing confirmation seats only on a current test (%s)', async (current) => {
+    const { task, round } = interrupted();
+    Object.assign(round, { execution_incomplete: false, source_current: true, verification: 'verified',
+      unresolved_confirmation_review_id: 'first' });
+    const parent: ReviewRound = { ...round, round_id: 'first', confirmation_round_id: 'child', source_current: current,
+      test_attempt: current ? round.test_attempt : 1 };
+    const child: ReviewRound = { ...structuredClone(parent), round_id: 'child', confirmation_round_id: null,
+      status: 'incomplete', metadata: { kind: 'confirmation', parent_round_id: 'first', created_at: 't' } };
+    child.seats[0]!.attempts[0]!.status = 'failed';
+    task.reviews = [parent, round, child];
+    task.next_action = { kind: 'user_decision', review_round_id: 'first', detail: 'Inspect the confirmation.' };
+    const post = await show(task, 2);
+    const label = '补跑失败的席位（reviewer-1）';
+    if (!current) {
+      expect(screen.queryByRole('button', { name: label })).toBeNull();
+      return;
+    }
+    const retry = screen.getByRole('button', { name: label }) as HTMLButtonElement;
+    await waitFor(() => expect(retry.disabled).toBe(false));
+    fireEvent.click(retry);
+    await waitFor(() => expect(post).toHaveBeenCalledWith({ action: 'task.retry_review', args: {
+      round_id: 'child', seat_keys: ['reviewer-1'], expected_attempts: { 'reviewer-1': 1 },
+    } }));
+  });
+
+  it.each([
+    ['zh', 'same'], ['en', 'same'], ['zh', 'task'], ['en', 'snapshot'], ['zh', 'parent'], ['en', 'unavailable'],
+  ] as const)('checks the matching task receipt on a frozen confirmation (%s, %s)', async (lang, source) => {
+    setLangForTest(lang);
+    const zh = lang === 'zh';
+    const { task, round } = interrupted();
+    round.confirmation_round_id = 'child';
+    const child: ReviewRound = { ...round, round_id: 'child', confirmation_round_id: null,
+      metadata: { kind: 'confirmation', parent_round_id: round.round_id, created_at: 't' } };
+    task.reviews.push(child);
+    const frozen: ReviewRound = { round_id: child.round_id, snapshot_id: child.snapshot_id,
+      metadata: child.metadata, status: 'ready_for_assessment', seats: child.seats, assessment: null,
+      assessment_scope: 'historical_frozen_input', independent_review: false, source_current: null, verification: 'unverified' };
+    const input = { kind: 'executed_task_review', executed_suite: { prepared: { checkout: { input: { task_run_id: task.task_run_id } } } } };
+    const related = structuredClone(task);
+    if (source === 'task') related.task_run_id = 'unrelated';
+    if (source === 'snapshot') related.reviews[1]!.snapshot_id = 'different';
+    if (source === 'parent') related.reviews[1]!.metadata.parent_round_id = 'other';
+    const transport = fakeTransport({
+      '/jobs': { items: [] }, '/workspace': workspace,
+      '/resources/review/child': read('review', 'child', frozen),
+      [`/resources/snapshot/${child.snapshot_id}`]: read('snapshot', child.snapshot_id, { input }),
+      [`/resources/task/${task.task_run_id}`]: read('task', task.task_run_id, source === 'unavailable' ? null : related),
+    });
+    setTransport(transport);
+    await jobs.init();
+    const view = render(<ReviewPage id="child" />);
+    await screen.findByRole('link', { name: zh ? '返回实施和审核' : 'Back to implementation and review' });
+    await waitFor(() => expect(transport.calls).toContain(`GET /resources/task/${task.task_run_id}`));
+    expect(screen.queryByText(zh ? '确认完成' : 'Confirmation done')).toBeNull();
+    const warning = zh ? '执行回执不完整' : 'Incomplete execution receipt';
+    if (source === 'same') {
+      expect(await screen.findByText(warning)).toBeTruthy();
+    } else {
+      expect(screen.queryByText(warning)).toBeNull();
+      expect(screen.getByText(zh ? '已收齐确认意见' : 'Confirmation responses received')).toBeTruthy();
+    }
+    expect(view.container.querySelectorAll('.round .badge-ok')).toHaveLength(0);
+    expect(screen.queryByRole('button', { name: /补跑|Retry failed seats/ })).toBeNull();
+  });
+
+  it.each(['zh', 'en'] as const)('links a disputed original review even if its execution evidence is missing (%s)', async (lang) => {
+    setLangForTest(lang);
+    const { task, round } = interrupted();
+    round.confirmation_round_id = 'child';
+    round.unresolved_confirmation_review_id = round.round_id;
+    task.reviews.push({ ...round, round_id: 'child', confirmation_round_id: null,
+      metadata: { kind: 'confirmation', parent_round_id: round.round_id, created_at: 't' } });
+    task.next_action = { kind: 'user_decision', review_round_id: round.round_id, detail: 'Inspect the unresolved cross-confirmation on this candidate.' };
+    const post = await show(task);
+    const label = lang === 'zh' ? '查看尚未解决的交叉确认' : 'Inspect unresolved cross-confirmation';
+    expect(screen.getByRole('link', { name: label }).getAttribute('href')).toBe(`/reviews/${round.round_id}`);
+    expect(screen.queryByRole('button', { name: /补跑|新一轮审核|Retry failed seats|Start a new review/ })).toBeNull();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('does not offer retry of an older failed seat alongside a required fresh review', async () => {
+    const { task, round } = interrupted();
+    round.confirmation_round_id = 'child';
+    const earlier: ReviewRound = { ...structuredClone(round), round_id: 'earlier', confirmation_round_id: null,
+      source_current: true, verification: 'verified', status: 'incomplete', execution_incomplete: false,
+      unresolved_confirmation_review_id: round.round_id, confirmation_execution_incomplete: true };
+    earlier.seats[0]!.attempts[0]!.status = 'failed';
+    const child: ReviewRound = { ...round, round_id: 'child', confirmation_round_id: null,
+      metadata: { kind: 'confirmation', parent_round_id: round.round_id, created_at: 't' } };
+    task.reviews = [round, earlier, child];
+    const post = await show(task, 2);
+    expect(screen.getByRole('button', { name: '发起新一轮审核' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /补跑失败的席位/ })).toBeNull();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('does not claim a confirmation succeeded when its execution receipt is incomplete', async () => {
+    const { task, round } = interrupted();
+    round.confirmation_round_id = 'confirmation';
+    task.reviews.push({ ...round, round_id: 'confirmation',
+      metadata: { kind: 'confirmation', parent_round_id: round.round_id, created_at: 't' } });
+    await show(task);
+    expect(screen.queryByText('确认完成')).toBeNull();
+    expect(screen.getByRole('button', { name: '发起新一轮审核' })).toBeTruthy();
+  });
+
+  it('offers the normal first review after a retest, without repeating recovery for the earlier test', async () => {
+    const { task, round } = interrupted();
+    round.test_attempt = 1;
+    await show(task);
+    expect(screen.getByRole('button', { name: '开始审核' })).toBeTruthy();
+    expect(screen.queryByText(/沿用测试/)).toBeNull();
+  });
+
+  it('does not offer a seat retry when the other seat lacks an execution receipt', async () => {
+    const { task, round } = interrupted();
+    round.status = 'incomplete';
+    round.assessment = { status: 'incomplete', groups: [], reasons: [] };
+    round.seats[0]!.attempts[0]!.status = 'failed';
+    await show(task);
+    expect(screen.queryByRole('button', { name: /补跑失败的席位/ })).toBeNull();
+    expect(screen.getByRole('button', { name: '发起新一轮审核' })).toBeTruthy();
+  });
+
+  it('keeps historical verdicts distinct when an older service does not report the receipt', async () => {
+    const { task, round } = interrupted();
+    delete round.execution_incomplete;
+    task.next_action = null;
+    await show(task);
+    expect(screen.getByText('历史意见 · 审核通过')).toBeTruthy();
+    expect(screen.queryByText('执行回执不完整')).toBeNull();
+    expect(screen.queryByRole('button', { name: '发起新一轮审核' })).toBeNull();
+  });
+
+  it('keeps a failed seat retry available on a current round without the new field', async () => {
+    const { task, round } = interrupted();
+    delete round.execution_incomplete;
+    round.source_current = true;
+    round.verification = 'verified';
+    round.status = 'incomplete';
+    round.assessment = { status: 'incomplete', groups: [], reasons: [] };
+    round.seats[0]!.attempts[0]!.status = 'failed';
+    task.next_action = { kind: 'user_decision', detail: 'Inspect review.' };
+    await show(task);
+    expect(screen.getByRole('button', { name: '补跑失败的席位（reviewer-1）' })).toBeTruthy();
+    expect(screen.queryByText('执行回执不完整')).toBeNull();
+  });
+});
+
 describe('同一个候选重新测试', () => {
   const failedTest = (extra: Record<string, unknown> = {}) => ({
     task_run_id: 'task-1', implementation_attempt: 1, test_attempt: 1, candidate: 'c'.repeat(40), phase: 'failed', verification: 'verified', source_current: true,
@@ -228,6 +416,37 @@ describe('同一个候选重新测试', () => {
     verification: 'verified', attempts: [], tests, reviews: [], rework_used: false, next_action: next, ...extra,
   } as unknown as TaskView);
   const review = { kind: 'task_review', test_attempt: 1, detail: 'Select reviewers.' };
+
+  it.each(['zh', 'en'] as const)('offers retesting without a confirmation or rework target (%s)', async (lang) => {
+    setLangForTest(lang);
+    const zh = lang === 'zh';
+    const round = { ...directStage.implementation!.reviews[0]!, source_current: true, candidate: 'c'.repeat(40),
+      assessment: { status: 'needs_rework', reasons: ['candidate_tests_failed'], groups: [] } };
+    // A stale service can still suggest rework based solely on the failed tests.
+    const next = { kind: 'rework', review_round_id: round.round_id, detail: '' };
+    const task = taskOf('task-1', [failedTest()], next, { reviews: [round] });
+    setTransport(fakeTransport({
+      '/jobs': { items: [] }, '/workspace': workspace, '/resources/task/task-1': read('task', 'task-1', task),
+    }));
+    await jobs.init();
+    render(<TaskPage id="task-1" />);
+    expect(await screen.findByRole('button', { name: zh ? '按原环境重新测试' : 'Test again in the same environment' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /交叉确认|按阻塞意见返工|cross-confirm|Rework the/ })).toBeNull();
+    expect(screen.getByText(zh ? /请先查看失败的测试/ : /Inspect the failed tests/)).toBeTruthy();
+  });
+
+  it('keeps both actions for a current round with a blocking finding', async () => {
+    const round = { ...directStage.implementation!.reviews[0]!, source_current: true, candidate: 'c'.repeat(40) };
+    const next = { kind: 'rework', review_round_id: round.round_id, detail: '' };
+    const task = taskOf('task-1', [failedTest()], next, { reviews: [round] });
+    setTransport(fakeTransport({
+      '/jobs': { items: [] }, '/workspace': workspace, '/resources/task/task-1': read('task', 'task-1', task),
+    }));
+    await jobs.init();
+    render(<TaskPage id="task-1" />);
+    expect(await screen.findByRole('button', { name: '请两席交叉确认' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '按阻塞意见返工' })).toBeTruthy();
+  });
 
   it('repeats the commands and declaration of the failed test and shows why the service refused', async () => {
     const post = vi.fn(() => ({ job_id: 'job-t', state: 'queued' }));

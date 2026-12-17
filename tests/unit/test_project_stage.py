@@ -404,9 +404,10 @@ def test_project_baseline_can_use_verified_integrated_member(workflow, monkeypat
     proof = {
         "superseded_by": None,
         "test_evidence_verification": "verified",
-        "test": {"attempt": 2, "evidence_hash": "test-evidence"},
+        "test": {"attempt": 2, "evidence_hash": "test-evidence", "status": "succeeded"},
         "reviews": [
             {
+                "test_attempt": 2,
                 "verification": "verified",
                 "assessment": {"status": "ready"},
                 "round_id": "integration-review",
@@ -438,6 +439,17 @@ def test_project_baseline_can_use_verified_integrated_member(workflow, monkeypat
         "review_round_id": "integration-review",
         "review_snapshot_id": "review-source",
     }
+    proof["reviews"][-1]["test_attempt"] = 1
+    with pytest.raises(ValueError, match="verified prerequisite candidate"):
+        project_stage._execution_baseline(
+            repo,
+            common,
+            workflow.database,
+            workflow.baseline,
+            (dependency,),
+            descendant,
+        )
+    proof["reviews"][-1]["test_attempt"] = 2
     proof["reviews"][-1]["assessment"]["status"] = "needs_rework"
     with pytest.raises(ValueError, match="verified prerequisite candidate"):
         project_stage._execution_baseline(

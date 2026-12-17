@@ -449,6 +449,8 @@ def test_normal_cli_qualifies_missing_partial_and_executed_behavior(workflow, ca
             and "qualified reference resolution never exercised"
             in accept(unsigned).stderr
         )
+        components = unsigned["behavior_evidence"]["component_evidence"]
+        assert [p["repair_check_slice"] for p in components] == [[0, 1], [1, 3]]
         assert [
             s["status"]
             for s in unsigned["acceptance_evidence"]["rows"][0]["obligations"][0][
@@ -494,6 +496,125 @@ def test_normal_cli_qualifies_missing_partial_and_executed_behavior(workflow, ca
             for r in reviewed["rows"]
         )
         assert all(item["status"] == "passed" for item in reviewed["required_probes"])
+
+
+def test_registration_distinguishes_checks_with_the_same_name_on_different_probes():
+    from multi_agent.core.acceptance_witnesses import substitutes
+    from multi_agent.core.behavior_history import _registered_scenarios, review_verdict
+
+    a, b = "a" * 64, "b" * 64
+    criterion = {
+        "task_run_id": "t",
+        "ordinal": 1,
+        "task_hash": "c" * 64,
+        "text": "Ready",
+    }
+    first = {"id": "status", "probe_sha256": a, "expected": True}
+    other = {**first, "id": "api", "check_name": "status", "probe_sha256": b}
+    row = {
+        **criterion,
+        "coverage": "joint",
+        "obligations": [
+            {
+                "id": "both",
+                "text": "Both paths are ready",
+                "scenarios": ["status", "api"],
+            }
+        ],
+    }
+    plan = {
+        "version": 1,
+        "integration_id": "i",
+        "candidate": "e" * 40,
+        "rows": [row],
+        "scenarios": [first, other],
+    }
+
+    def register(item):
+        return check_plan(
+            {**plan, "scenarios": [first, item]}, "i", plan["candidate"], [criterion]
+        )
+
+    assert register(other) == plan
+    for change in (
+        {"check_name": "  "},
+        {"check_name": True},
+        {"probe_sha256": a},
+        {"id": "status"},
+    ):
+        with pytest.raises(ValueError):
+            register({**other, **change})
+    assert not permits_extension(plan, register({**other, "check_name": "later"}))
+
+    def measure(probe):
+        return {
+            "id": "status",
+            "probe_sha256": probe,
+            "result_sha256": "f" * 64,
+            "expected": True,
+            "actual": True,
+            "passed": True,
+            "observation": {
+                "public_test": "x",
+                "file_sha256": "1" * 64,
+                "phase_results": [],
+                "pytest_exit": 0,
+            },
+        }
+
+    left, right = measure(a), measure(b)
+    for values in (
+        [left],
+        [right],
+        [left, {**right, "id": "api"}],
+        [left, {**right, "actual": 1}],
+    ):
+        assert not ledger(plan, [criterion], values)["passed"]
+    gate = ledger(plan, [criterion], [left, right])
+    assert gate["passed"] and gate["observations"] == [left, right]
+    assert [x["id"] for x in gate["rows"][0]["obligations"][0]["scenarios"]] == [
+        "status",
+        "api",
+    ]
+    packet = {
+        "candidate": plan["candidate"],
+        "acceptance_coverage": {
+            "plan_sha256": gate["plan_sha256"],
+            "integration_id": "i",
+            "executions": [{"probe_sha256": p, "sha256": "f" * 64} for p in (a, b)],
+        },
+    }
+    assert not substitutes(gate, gate["rows"][0], {"status"}, packet)
+    gap = {
+        "candidate": plan["candidate"],
+        "probe_sha256": b,
+        "passed": True,
+        "exit_code": 0,
+        "checks": [
+            {"name": "control", "passed": True},
+            {"name": "status", "kind": "unverified", "reason": "no fixture"},
+        ],
+    }
+    assert review_verdict(gap, None) is True
+    assert review_verdict(gap, gate) is None
+    assert review_verdict({**gap, "probe_sha256": "d" * 64}, gate) is True
+    # Report both plan IDs when the next candidate lacks both scenarios.
+    cases = _registered_scenarios(plan)
+    assert {item.name for item in cases} == {"status", "api"}
+    assert cases == _registered_scenarios(
+        {
+            **plan,
+            "scenarios": [first, {**other, "id": "web"}],
+            "rows": [
+                {
+                    **row,
+                    "obligations": [
+                        {**row["obligations"][0], "scenarios": ["status", "web"]}
+                    ],
+                }
+            ],
+        }
+    )
 
 
 def test_wrong_identity_and_incomplete_scope_never_gain_credit(tmp_path):
@@ -585,6 +706,24 @@ def test_registered_command_reuses_the_verified_suite_bytes_and_exit(tmp_path):
     }
     row = {"observation": observation, "actual": 0, "expected": 0, "passed": True}
     assert _runtime_witness(row, tmp_path, candidate, (command,), test_hash)
+    # Two individually valid receipts cannot form a single observation by
+    # borrowing the public output of a different registered command.
+    public = ExecutedLog(
+        content=b'PUBLIC_BEHAVIOR={"actual":0,"expected":0,"passed":true}\n'
+    )
+    other = ExecutedCommand(manifest={}, stdout=public, stderr=ExecutedLog(content=b""))
+    combined = {
+        **row,
+        "observation": {**observation, "command_stdout_sha256": public.sha256},
+    }
+    assert not _runtime_witness(
+        combined, tmp_path, candidate, (command, other), test_hash
+    )
+    unnamed = {**combined, "observation": dict(combined["observation"])}
+    del unnamed["observation"]["registered_command"]
+    assert not _runtime_witness(
+        unnamed, tmp_path, candidate, (command, other), test_hash
+    )
     for mismatch in [
         {"registered_command": "other"},
         {"argv": ["other"]},

@@ -1,12 +1,9 @@
 import { expect, test, type Page } from '@playwright/test';
 import type { DelegateStage, IntegrationRecord, PlanningView, ReviewRound, TaskView } from '../src/api/types';
 import { claim, directStage, goalToPlan, integrationReview, reviewCandidate } from './flow';
-import { act, jobRequest, NetworkLog, OfflineEnv, pick, readback } from './support';
+import { act, ASTRA, jobRequest, NetworkLog, OfflineEnv, expectRole, readback } from './support';
 
-const DUAL: [string, string][] = [['claude-opus-5-5', 'low'], ['gpt-6.2-astra', 'low']];
 const END = 'END OF OFFLINE DIAGNOSTIC';
-const OVERRIDE_REVIEW = { provider: 'claude', model: 'claude-fable-5-2', effort: 'low' };
-const INHERITED_REVIEW = { provider: 'claude', model: 'claude-opus-5-5', effort: 'low' };
 
 async function continueConfirmation(page: Page, base: string, parent: ReviewRound, action: string, onRoundPage: boolean) {
   const id = parent.confirmation_round_id!;
@@ -23,7 +20,9 @@ async function continueConfirmation(page: Page, base: string, parent: ReviewRoun
   }
   const submitted = jobRequest(page, action);
   await act(page, name);
-  expect((await submitted).postDataJSON().args).toMatchObject({ round_id: id, seat_keys: failedSeats });
+  const request = (await submitted).postDataJSON().args;
+  expect(request).toMatchObject({ round_id: id, seat_keys: failedSeats });
+  expect(request.expected_attempts).toEqual({ [failedSeats[0]!]: 1 });
   const repaired = await readback<ReviewRound>(page, url);
   for (const seat of repaired.seats) {
     expect(seat.attempts.at(-1)?.status).toBe('succeeded');
@@ -59,30 +58,28 @@ test('review-fixes：上游返工后重新冻结下游子卡，并补跑任务�
     const upstream = page.locator('.leaf').filter({ has: page.getByText('T-0800', { exact: true }) });
     const downstream = page.locator('.leaf').filter({ has: page.getByText('T-0801', { exact: true }) });
     await expect(downstream.getByRole('button', { name: '领取子卡' })).toBeDisabled();
-    const chooseReview = '为此子卡指定复核模型';
-    await pick(upstream, '执行者', 'claude-sonnet-5-5', 'low');
-    await upstream.getByLabel(chooseReview, { exact: true }).check();
-    await pick(upstream, '子卡复核', OVERRIDE_REVIEW.model, OVERRIDE_REVIEW.effort);
+    await expectRole(upstream, '执行者');
+    await expectRole(upstream, '子卡复核');
     await upstream.getByLabel('复核后先停下，不马上实施', { exact: true }).uncheck();
     const claimUpstream = jobRequest(page, 'project.stage.leaf');
     await act(page, '领取子卡', upstream);
     const upstreamArgs = (await claimUpstream).postDataJSON().args;
-    expect(upstreamArgs).toMatchObject({ card_id: 'T-0800', card_review: OVERRIDE_REVIEW });
+    expect(upstreamArgs).toMatchObject({ card_id: 'T-0800', card_review: ASTRA });
     expect(upstreamArgs).not.toHaveProperty('review_only');
-    await pick(downstream, '执行者', 'claude-sonnet-5-5', 'low');
-    await expect(downstream.getByLabel(chooseReview, { exact: true })).not.toBeChecked();
+    await expectRole(downstream, '执行者');
+    await expectRole(downstream, '子卡复核');
     const claimDownstream = jobRequest(page, 'project.stage.leaf');
     await act(page, '领取子卡', downstream);
     const downstreamArgs = (await claimDownstream).postDataJSON().args;
     expect(downstreamArgs.card_id).toBe('T-0801');
-    expect(downstreamArgs).not.toHaveProperty('card_review');
+    expect(downstreamArgs.card_review).toEqual(ASTRA);
     await expect(downstream.getByRole('button', { name: '实施', exact: true })).toBeEnabled();
     const initial = await readback<DelegateStage>(page, stageApi);
     const oldPlan = initial.leaves[1]!.planning_run_id!;
     const oldCandidate = initial.leaves[0]!.candidate!;
     expect(initial.leaves[1]!.planning?.card?.baseline_commit).toBe(oldCandidate);
     const leafReviewers = [];
-    for (const [index, requested] of [OVERRIDE_REVIEW, INHERITED_REVIEW].entries()) {
+    for (const [index, requested] of [ASTRA, ASTRA].entries()) {
       const leaf = initial.leaves[index]!;
       const frozen = await readback<PlanningView>(page, `${env.url}/api/resources/plan/${leaf.planning_run_id}?implementation=1`);
       expect(frozen.details?.input?.review_request).toEqual(requested);
@@ -93,7 +90,7 @@ test('review-fixes：上游返工后重新冻结下游子卡，并补跑任务�
     await upstream.getByRole('link', { name: '实施详情' }).click();
     const taskApi = `${env.url}/api/resources/task/${page.url().split('/').at(-1)}`;
     await act(page, '运行测试');
-    await reviewCandidate(page, DUAL);
+    await reviewCandidate(page, 2);
     await act(page, '请两席交叉确认');
     const task = await readback<TaskView>(page, taskApi);
     const taskConfirmation = await continueConfirmation(page, env.url, task.reviews.find((r) => r.confirmation_round_id)!, 'task.retry_review', true);
@@ -124,14 +121,14 @@ test('review-fixes：上游返工后重新冻结下游子卡，并补跑任务�
     for (const leaf of delivered.leaves) {
       for (const attempt of leaf.implementation!.attempts) {
         expect(attempt.events).toEqual(expect.arrayContaining([
-          expect.objectContaining({ policy: expect.objectContaining({ timeout: 300, grace: 2 }) }),
+          expect.objectContaining({ policy: expect.objectContaining({ timeout: 1200, grace: 2 }) }),
         ]));
       }
     }
     await act(page, '合并子卡');
     await expect(page).toHaveURL(/\/integrations\//);
 
-    await integrationReview(page, DUAL);
+    await integrationReview(page, 2);
     const integrationUrl = page.url();
     const integrationApi = `${env.url}/api/resources/integration/${integrationUrl.split('/').at(-1)}`;
     await checkLongLog(page, '测试 1 · 命令 2 · stdout');

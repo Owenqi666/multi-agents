@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { setTransport } from '../api/client';
 import { jobs } from '../api/jobs';
 import type { DelegateStage, DirectStage, Job, ProjectPlan, Resource, ReviewRound, StageRun, Workspace } from '../api/types';
-import { candidatesFor, effortsFor, type RoleId } from '../components/ModelPicker';
+import { requestFrom, type RoleId } from '../components/RoleModel';
 import { RoundSummary } from '../pages/bits';
 import { IntegrationPage } from '../pages/IntegrationPage';
 import { JobPage } from '../pages/JobPages';
@@ -26,7 +26,7 @@ function sample<T>(scenario: string, file: string): T {
 const have = Object.keys(files).some((k) => k.endsWith('/cancel/050.json'));
 const workspace = () => sample('accept', '006.json');
 
-it.each(['accept', 'cancel', 'dual-partial', 'rework'])('offers the recorded model efforts in every %s role', (scenario) => {
+it.each(['accept', 'cancel', 'dual-partial', 'rework'])('preserves historical model evidence without choosing it for a live %s role', (scenario) => {
   const ws = sample<Workspace>(scenario, '006.json');
   const families = {
     advisor: ['Astra', 'Fable'], planner: ['Astra', 'Fable'], stage_lead: ['Sol'], stage_splitter: ['Sol', 'Opus'],
@@ -37,12 +37,12 @@ it.each(['accept', 'cancel', 'dual-partial', 'rework'])('offers the recorded mod
   const claudeEfforts = ['low', 'medium', 'high', 'xhigh', 'max'];
   const codexEfforts = [...claudeEfforts, 'ultra'];
   for (const role of Object.keys(families) as RoleId[]) {
-    const candidates = candidatesFor(ws, role);
+    const candidates = ws.presets.roles.find((row) => row.id === role)!.candidates;
+    expect(requestFrom(ws, role)).toBeNull();
     expect(candidates.map((candidate) => candidate.family), role).toEqual(families[role]);
     for (const candidate of candidates) {
       const expected = ['Astra', 'Sol', 'Terra'].includes(candidate.family) ? codexEfforts : claudeEfforts;
       expect(candidate.efforts, `${role} / ${candidate.family}`).toEqual(expected);
-      expect(effortsFor(candidate)).toEqual(expected);
     }
   }
 });
@@ -54,7 +54,7 @@ describe.skipIf(!have)('录制样例里的页面状态', () => {
     await screen.findByText(/概况/);
   };
 
-  it('submits a historical delegate claim using that workspace’s Sol-only contract', async () => {
+  it('does not submit a stale delegate claim from a legacy catalog', async () => {
     const ws = sample<Workspace>('accept', '006.json');
     ws.presets.roles = ws.presets.roles.filter((r) => ['advisor', 'planner', 'stage_lead', 'implementation', 'fallback', 'review'].includes(r.id));
     delete ws.defaults!.delegation;
@@ -73,14 +73,9 @@ describe.skipIf(!have)('录制样例里的页面状态', () => {
     fireEvent.click(within(form).getByRole('radio', { name: /分派：/ }));
     expect(within(form).queryByRole('radio', { name: /^两层/ })).toBeNull();
     const claim = within(form).getByRole('button', { name: '领取这个阶段' }) as HTMLButtonElement;
-    await waitFor(() => expect(claim.disabled).toBe(false));
+    expect(claim.disabled).toBe(true);
     fireEvent.click(claim);
-    await waitFor(() => expect(submit).toHaveBeenCalledWith({
-      action: 'project.stage.start', args: {
-        plan_id: plan.id, stage_id: plan.data!.document!.stages[0]!.stage_id,
-        mode: 'delegate', sol: ws.defaults!.sol, card_review: ws.defaults!.card_review,
-      },
-    }));
+    expect(submit).not.toHaveBeenCalled();
   });
 
   it('exit code 2 without a result: refused, stderr as written', async () => {
@@ -120,10 +115,16 @@ describe.skipIf(!have)('录制样例里的页面状态', () => {
     }));
     await jobs.init();
     const stage = render(<StagePage id="stage-100001c0000000000000000000000000" />);
-    expect(await screen.findByText('作业运行中，结束后可读')).toBeTruthy();
+    expect(await screen.findByText('上次读取时仓库正忙')).toBeTruthy();
+    expect(screen.getByText('请稍后重新读取阶段。')).toBeTruthy();
+    expect(screen.queryByText(/作业运行中|自动读取/)).toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: '重新读取' }).disabled).toBe(false);
     stage.unmount();
     render(<DiffPage kind="task" id="10000110000000000000000000000000" />);
-    expect(await screen.findByText(/作业运行中，结束后可读/)).toBeTruthy();
+    expect(await screen.findByText('上次读取时仓库正忙')).toBeTruthy();
+    expect(screen.getByText('请稍后重新读取diff。')).toBeTruthy();
+    expect(screen.queryByText(/作业运行中|自动读取/)).toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: '重新读取' }).disabled).toBe(false);
   });
 
   it('a lock_busy log page has no text to show', async () => {
@@ -131,7 +132,10 @@ describe.skipIf(!have)('录制样例里的页面状态', () => {
     expect(page.lock_busy).toBe(true);
     setTransport(fakeTransport({ '/artifacts/x': page }));
     render(<LogPage id="x" title="测试日志" locking={false} />);
-    expect(await screen.findByText('作业运行中，结束后可读')).toBeTruthy();
+    expect(await screen.findByText('上次读取时仓库正忙')).toBeTruthy();
+    expect(screen.getByText('请稍后重新读取日志。')).toBeTruthy();
+    expect(screen.queryByText(/作业运行中|自动读取/)).toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: '重新读取' }).disabled).toBe(false);
   });
 
   it('dual review with an unreported model, and a single review', () => {
@@ -274,7 +278,7 @@ describe.skipIf(!have)('录制样例里的页面状态', () => {
     setTransport(fakeTransport({ '/jobs': { items: [] }, '/workspace': workspace(), [`/resources/stage/${stage.stage_run_id}`]: response }));
     await jobs.init();
     render(<StagePage id={stage.stage_run_id} />);
-    expect(await screen.findByText(/拆卡实报为顶层模型/)).toBeTruthy();
+    expect(await screen.findByText(/原阶段的执行设置不兼容/)).toBeTruthy();
     expect(screen.getByText('T-0801')).toBeTruthy();
     expect(screen.getByText('implementation-managed-v1')).toBeTruthy();
     expect(screen.queryByRole('button', { name: '实施' })).toBeNull();

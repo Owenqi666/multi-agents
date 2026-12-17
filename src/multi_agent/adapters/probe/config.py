@@ -1,8 +1,12 @@
 """Fixed requests for the development probe; no runtime evidence is inferred."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+
+from multi_agent.core.model_policy import EFFORT, MODEL
+
+from ..codex_isolation import default_codex
 
 STEPS = ("codex-env", "codex-sandbox") + tuple(
     f"{provider}-{step}"
@@ -45,10 +49,10 @@ CLAUDE_SESSION_ARGS = (
 @dataclass(frozen=True)
 class Options:
     out: Path = Path("probe-runs")
-    codex_bin: str = "codex"
+    codex_bin: str = field(default_factory=default_codex)
     claude_bin: str = "claude"
-    codex_model: str = "gpt-6.1-sol"
-    codex_effort: str = "high"
+    codex_model: str = MODEL
+    codex_effort: str = EFFORT
     claude_model: str = "claude-opus-5-5"
     claude_effort: str = "high"
     claude_session_args: tuple[str, ...] | None = None

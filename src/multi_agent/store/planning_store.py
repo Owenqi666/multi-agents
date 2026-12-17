@@ -21,6 +21,7 @@ from multi_agent.core.planning_events import (
     PlanningTaskBound,
 )
 from multi_agent.core.project_roles import validate_projected_roles
+from multi_agent.core.review_input import ReviewDeclarations
 from multi_agent.core.snapshot import FrozenSnapshot
 from multi_agent.core.task_state import TaskInput
 from multi_agent.core.tasks import TaskCard
@@ -367,6 +368,76 @@ class PlanningStore(TaskStore):
                 raise KeyError(task_run_id)
             return decode_planning_provenance(row["payload"])
 
+    def review_declarations(
+        self, tasks: tuple[tuple[str, str | None, TaskInput], ...]
+    ) -> tuple[ReviewDeclarations, ...] | None:
+        """Derive the declarations without modifying a task or a prior snapshot."""
+        with self._connection:
+            self._connection.execute("BEGIN")
+            return self._read_review_declarations(tasks)
+
+    def _read_review_declarations(
+        self, tasks: tuple[tuple[str, str | None, TaskInput], ...]
+    ) -> tuple[ReviewDeclarations, ...] | None:
+        result = []
+        for task_run_id, expected_plan, task in tasks:
+            row = self._connection.execute(
+                """SELECT p.planning_run_id, p.plan_hash, p.payload, r.input_hash
+                   FROM task_runs t
+                   LEFT JOIN task_planning_provenance p ON p.task_run_id = t.run_id
+                   LEFT JOIN planning_runs r ON r.run_id = p.planning_run_id
+                   WHERE t.run_id = ?""",
+                (task_run_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError("review task does not exist")
+            plan_id = row["planning_run_id"]
+            if plan_id is None:
+                # A legacy task created directly has no declaration source.
+                # A planned task with missing provenance must never downgrade.
+                if (
+                    expected_plan is not None
+                    or self._connection.execute(
+                        "SELECT 1 FROM planning_runs WHERE bound_task_run_id = ?",
+                        (task_run_id,),
+                    ).fetchone()
+                    is not None
+                ):
+                    raise ValueError(
+                        "review requires the task's bound planning provenance"
+                    )
+                continue
+            state = self._read_planning(plan_id)
+            saved = decode_planning_provenance(row["payload"])
+            original = saved.planning_input
+            if (
+                (expected_plan is not None and expected_plan != plan_id)
+                or state.bound_task_run_id != task_run_id
+                or state.phase != PlanningPhase.BOUND
+                or not state.evidence_ready
+                or state.provenance().plan_hash != row["plan_hash"]
+                or saved.plan_hash != row["plan_hash"]
+                or original.input_hash != row["input_hash"]
+                or saved.card.task_hash != task.card.task_hash
+                or planning_json(original.frozen_rules)
+                != planning_json(task.frozen_rules)
+                or original.requirements != task.requirements
+            ):
+                raise ValueError(
+                    "review declarations differ from the bound task or plan"
+                )
+            if original.dependencies or original.decisions:
+                result.append(
+                    ReviewDeclarations(
+                        task_run_id=task_run_id,
+                        planning_run_id=plan_id,
+                        plan_hash=row["plan_hash"],
+                        dependencies=original.dependencies,
+                        decisions=original.decisions,
+                    )
+                )
+        return tuple(result) or None
+
     def delegated_stage_baseline(self, stage_run_id: str) -> str:
         row = self._connection.execute(
             "SELECT execution_baseline FROM project_stage_runs WHERE stage_run_id = ? AND mode = 'delegate'",
@@ -389,6 +460,26 @@ class PlanningStore(TaskStore):
             if row is not None
             else None
         )
+
+    def leaf_revision_origin(
+        self, stage_run_id: str, card_id: str, rejected_id: str
+    ) -> tuple[str, str, str]:
+        """Find the original split and the first replacement, before any refreeze."""
+        row = self._connection.execute(
+            """SELECT s.planning_run_id, s.execution_baseline, replacement.planning_run_id
+               FROM project_stage_runs AS s
+               JOIN project_stage_leaves AS old USING(stage_run_id)
+               JOIN project_stage_leaves AS replacement
+                 ON replacement.stage_run_id = s.stage_run_id
+                AND replacement.card_id = old.card_id
+                AND replacement.revision = old.revision + 1
+               WHERE s.stage_run_id = ? AND s.mode = 'delegate'
+                 AND old.card_id = ? AND old.planning_run_id = ?""",
+            (stage_run_id, card_id, rejected_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError("revision lacks the registered rejection and replacement")
+        return row[0], row[1], row[2]
 
     def continued_stage_handoff(self, stage_run_id: str) -> PlanningInput:
         row = self._connection.execute(

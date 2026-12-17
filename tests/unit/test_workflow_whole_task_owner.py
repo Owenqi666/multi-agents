@@ -20,6 +20,7 @@ from multi_agent.cli import project_owner,project_consult
 from multi_agent.cli.main import main
 
 async def advisor(*args,**kwargs):
+    assert (args[0].provider, args[0].model, args[0].effort) == ("codex","gpt-6.3-astra","ultra")
     if error := os.environ.get("OWNER_TEST_SUPPORT_ERROR"):
         return None,json.loads(error),{}
     return {"draft_goal":"Wire the second public module.","repository_observations":[], "assumptions":[],
@@ -27,11 +28,15 @@ async def advisor(*args,**kwargs):
 
 def reply(role,args,cwd,folder,prompt,schema,workspace=None):
     ctx=json.loads((folder/"input.json").read_bytes()) if (folder/"input.json").exists() else {}
+    assert role=={"provider":"codex","model":"gpt-6.3-astra","effort":"ultra"}
     if workspace is not None:
-        assert role["model"]=="gpt-6.2-sol" and "Implement both modules" in prompt
+        assert "Implement both modules" in prompt
         assert "advisor can read and search frozen source" in prompt
         if not (cwd/"feature.py").exists():
             (cwd/"feature.py").write_text("ready = False\\n")
+            if os.environ.get("OWNER_TEST_DELIVERY_QUESTION"):
+                (cwd/"consumer.py").write_text("from feature import ready\\n")
+                return {"status":"delivered","summary":"Both modules ready for review","support_requests":["Locate second entry point"]},None,{}
             return {"status":"needs_support","summary":"First file in progress","support_requests":["Locate second entry point"]},None,{}
         if not (cwd/"consumer.py").exists():
             if error := os.environ.get("OWNER_TEST_SUPPORT_ERROR"):
@@ -49,9 +54,15 @@ def reply(role,args,cwd,folder,prompt,schema,workspace=None):
             (cwd/"consumer.py").write_text("from feature import ready\\n")
             return {"status":"delivered","summary":"Both modules implemented","support_requests":[]},None,{}
         assert "Check the false value" in prompt
+        if os.environ.get("OWNER_TEST_DELIVERY_QUESTION"):
+            assert "Wire the second public module" in prompt
+            assert "Locate second entry point" in prompt
         (cwd/"feature.py").write_text("ready = True\\n")
         return {"status":"delivered","summary":"Corrected false value","support_requests":[]},None,{}
-    assert role["model"]=="gpt-6.1-terra" and "public_test" in prompt
+    assert "public_test" in prompt
+    if os.environ.get("OWNER_TEST_DELIVERY_QUESTION"):
+        assert "Locate second entry point" not in prompt
+        assert "Wire the second public module" not in prompt
     success = '"status":"passed"' in prompt.replace(" ","").replace('\\\\"','"')
     return ({"outcome":"approved","summary":"Both clear","findings":[]} if success else
             {"outcome":"needs_work","summary":"Check the false value","findings":["Check the false value"]}),None,{}
@@ -65,6 +76,7 @@ raise SystemExit(main())
 @pytest.fixture
 def job(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(SCRIPTS))
+    from cohort import model_protocol
     from public_runtime import clean_python
 
     repo = tmp_path / "repo"
@@ -96,13 +108,13 @@ def job(tmp_path, monkeypatch):
         "baseline": cli.git(repo, "rev-parse", "HEAD"),
         "arm": "W",
         "problem_statement": "Implement both modules",
-        "workflow_mode": "whole_task_owner",
+        "model_protocol": model_protocol()["model_protocol"],
+        **model_protocol()["W"],
         "state_dir": str(tmp_path / "state"),
         "receipt": str(tmp_path / "delivery.json"),
         "workbench_src": str(cli.REPOSITORY / "src"),
         "python": sys.executable,
         "codex_bin": "not-launched",
-        "claude_bin": "not-launched",
         "isolated_workbench_entry": str(entry),
         "deadline_epoch": time.time() + 90,
         "visible_command": [str(python), "-ISB", ".multi-agent/public.py"],
@@ -199,6 +211,29 @@ def test_real_product_owner_and_review_cross_the_benchmark_boundary(job, support
         json.loads(p.read_bytes())["specialist"] is None
         for p in (b.root / "whole-task/checks").glob("*/review-input.json")
     )
+
+
+def test_consultation_on_delivery_reaches_only_the_repairing_owner(job):
+    from workbench import Workbench
+
+    bench = Workbench(job)
+    bench.env["OWNER_TEST_DELIVERY_QUESTION"] = "1"
+    candidate = bench.execute()
+    assert bench.whole_task["candidate"] == candidate
+    assert bench.whole_task["review"] == "signed"
+    assert [c["label"] for c in bench.calls] == [
+        "owner-goal",
+        "owner-run",
+        "owner-support",
+        "owner-review",
+        "owner-run",
+        "owner-review",
+    ]
+    checks = bench.root / "whole-task/checks"
+    inputs = [json.loads(p.read_bytes()) for p in checks.glob("*/review-input.json")]
+    assert len(inputs) == 2
+    assert {item["public_test"]["status"] for item in inputs} == {"passed", "failed"}
+    assert all(item["specialist"] is None for item in inputs)
 
 
 def test_interrupted_public_verification_retains_only_full_candidate(job, monkeypatch):

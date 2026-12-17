@@ -2,13 +2,11 @@ import { expect, test, type Page } from '@playwright/test';
 import { createHash } from 'node:crypto';
 import type { ReviewRound, Workspace } from '../src/api/types';
 import { checkSessionLog, sessionArtifacts, sessionResource } from './session-logs';
-import { act, jobRequest, NetworkLog, OfflineEnv, pick, readback, refreshEnvironments } from './support';
+import { act, ASTRA, jobRequest, NetworkLog, OfflineEnv, expectRole, readback, refreshEnvironments } from './support';
 
 const AMOUNT = 'backend/amount.py';
 const REQUIREMENTS = 'Check the amount threshold in this isolated change.';
 const ACCEPTANCE = 'The amount meets the declared threshold.';
-const CODEX = { provider: 'codex', model: 'gpt-6.2-astra', effort: 'low' };
-const CLAUDE = { provider: 'claude', model: 'claude-opus-5-5', effort: 'low' };
 const PATCH = [
   `--- a/${AMOUNT}`,
   `+++ b/${AMOUNT}`,
@@ -59,11 +57,11 @@ function roundAt(page: Page, origin: string, id: string) {
   return sessionResource<ReviewRound>(page, origin, 'review', id);
 }
 
-async function startReview(page: Page, origin: string, snapshot: Snapshot, seats: (typeof CODEX)[]) {
+async function startReview(page: Page, origin: string, snapshot: Snapshot, seats: (typeof ASTRA)[]) {
   await refreshEnvironments(page);
   await page.getByRole('radio', { name: seats.length === 1 ? '单席' : '双席盲审', exact: true }).check();
-  for (const [index, seat] of seats.entries()) {
-    await pick(page, `审核席位 ${index + 1}`, seat.model, seat.effort);
+  for (const index of seats.keys()) {
+    await expectRole(page, `审核席位 ${index + 1}`);
   }
   const request = jobRequest(page, 'review.run');
   await act(page, '开始审核');
@@ -111,7 +109,7 @@ test('提交对审核标记用户测试，成功的席位仍报告可核验的�
     await page.getByText('查看测试输出', { exact: true }).click();
     await expect(page.getByText(tests.results[0]!.log, { exact: true })).toBeVisible();
 
-    const round = await startReview(page, env.url, snapshot, [CODEX]);
+    const round = await startReview(page, env.url, snapshot, [ASTRA]);
     expect(round.data.seats[0]!.attempts).toMatchObject([{ number: 1, status: 'succeeded', exit_code: 0 }]);
     expect(round.data.assessment).toMatchObject({
       status: 'needs_rework',
@@ -164,7 +162,7 @@ test('粘贴补丁双审仅补失败席，双侧定位并从同一父轮交叉�
     const raw = page.locator('details').filter({ hasText: '补丁原文' });
     await raw.getByText('补丁原文', { exact: true }).click();
     expect(await raw.locator('pre').textContent()).toBe(PATCH);
-    const parent = await startReview(page, env.url, snapshot, [CODEX, CLAUDE]);
+    const parent = await startReview(page, env.url, snapshot, [ASTRA, ASTRA]);
     const [codex, failed] = parent.data.seats;
     expect(codex!.attempts).toMatchObject([{ number: 1, status: 'succeeded' }]);
     expect(failed!.attempts).toMatchObject([{ number: 1, status: 'failed', failure_category: 'model_unavailable' }]);
@@ -172,7 +170,9 @@ test('粘贴补丁双审仅补失败席，双侧定位并从同一父轮交叉�
 
     const submitted = jobRequest(page, 'review.retry');
     await act(page, `补跑失败的席位（${failed!.key}）`);
-    expect((await submitted).postDataJSON().args).toEqual({ round_id: parent.data.round_id, seat_keys: [failed!.key] });
+    expect((await submitted).postDataJSON().args).toEqual({
+      round_id: parent.data.round_id, seat_keys: [failed!.key], expected_attempts: { [failed!.key]: 1 },
+    });
     const repaired = await roundAt(page, env.url, parent.data.round_id);
     expect(repaired.data.snapshot_id).toBe(snapshot.snapshot_id);
     expect(repaired.data.seats[0]).toEqual(codex);
@@ -223,7 +223,7 @@ test('粘贴补丁双审仅补失败席，双侧定位并从同一父轮交叉�
     await page.goto(`${env.url}/reviews/${parent.data.round_id}`);
     const logs = [];
     for (const attempt of [1, 2]) {
-      logs.push(await checkSessionLog(page, env.url, sessionArtifacts(reread, { seat: 2, review_attempt: attempt }), 'claude independent review payload end', attempt === 2));
+      logs.push(await checkSessionLog(page, env.url, sessionArtifacts(reread, { seat: 2, review_attempt: attempt }), 'codex independent review payload end', attempt === 2));
     }
     await page.getByRole('link', { name: '查看交叉确认', exact: true }).click();
     await expect(page).toHaveURL(`${env.url}/reviews/${childId}`);
@@ -268,7 +268,7 @@ test('CRLF 补丁保留冻结原文并定位旧侧和新侧意见', async ({ pag
     await expect(diff.locator('.dl-del .tx')).toHaveText('AMOUNT = 0');
     await expect(diff.locator('.dl-add .tx')).toHaveText('AMOUNT = 1');
 
-    const parent = await startReview(page, env.url, snapshot, [CODEX, CLAUDE]);
+    const parent = await startReview(page, env.url, snapshot, [ASTRA, ASTRA]);
     await act(page, `补跑失败的席位（${parent.data.seats[1]!.key}）`);
     const roundUrl = `${env.url}/reviews/${parent.data.round_id}`;
     const coordinates = [

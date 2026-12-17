@@ -1,18 +1,17 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useState } from 'react';
 import { ApiError, errorText } from '../api/transport';
 import { api } from '../api/client';
 import { useJobs } from '../api/jobs';
 import { useRead } from '../api/reads';
-import type { HandoffChoice, ImplementationLimits, PlanningView, RunItem, Workspace } from '../api/types';
+import type { HandoffChoice, ImplementationLimits, PlanningView, RunItem } from '../api/types';
 import { useArchiveMode, useWorkspace, useWorkspaceWritesAllowed } from '../api/workspace';
 import { shortId, timeText, VERIFICATION_LABEL } from '../app/labels';
 import { Link, navigate, to } from '../app/router';
 import { ActionButton } from '../components/Action';
 import { handoffArgs, HandoffPicker } from '../components/HandoffTemplate';
 import { Badge } from '../components/Badge';
-import { candidatesFor, ModelPicker, requestFrom, type PickerChoice } from '../components/ModelPicker';
+import { EnvironmentHint, RoleModel, requestFrom } from '../components/RoleModel';
 import { ReadFrame } from '../components/ReadNote';
-import { EnvironmentHint } from './GoalPages';
 import { Facts, NextNote, Page, Raw, Section, useResource } from './common';
 import { PlanningAttempts } from './PlanningAttempts';
 import { tx } from '../i18n';
@@ -57,102 +56,26 @@ export function OpenTaskPlanPage() {
   );
 }
 
-interface Backup {
-  id: number;
-  choice: PickerChoice | null;
-}
-
-function BackupPicker({ backup, index, length, ws, choose, move, remove }: {
-  backup: Backup;
-  index: number;
-  length: number;
-  ws: Workspace | null;
-  choose: (id: number, value: PickerChoice | null) => void;
-  move: (index: number, direction: -1 | 1) => void;
-  remove: (id: number) => void;
-}) {
-  const label = tx('备选 {0}', index + 1);
-  const onChange = useCallback((value: PickerChoice | null) => choose(backup.id, value), [backup.id, choose]);
-  return (
-    <li className="task-backup">
-      <ModelPicker ws={ws} role="fallback" value={backup.choice} onChange={onChange} label={label} />
-      <div className="row">
-        <button type="button" className="btn small quiet" aria-label={tx('{0} 上移', label)} disabled={index === 0} onClick={() => move(index, -1)}>{tx('上移')}</button>
-        <button type="button" className="btn small quiet" aria-label={tx('{0} 下移', label)} disabled={index === length - 1} onClick={() => move(index, 1)}>{tx('下移')}</button>
-        <button type="button" className="btn small quiet" aria-label={tx('删除{0}', label)} onClick={() => remove(backup.id)}>{tx('删除')}</button>
-      </div>
-    </li>
-  );
-}
-
 export function DispatchForm({ planId, stale, limits }: { planId: string; stale: boolean; limits?: ImplementationLimits }) {
-  const { data: workspace } = useWorkspace();
-  const ws = useMemo(() => {
-    if (!workspace || !limits) return workspace;
-    const roles = workspace.presets.roles.map((role) => role.id === 'implementation' || role.id === 'fallback'
-      ? { ...role, candidates: role.candidates.filter((model) => ['Sol', 'Opus'].includes(model.family) && (!limits.allowed_models || limits.allowed_models.includes(model.model))) }
-      : role);
-    return { ...workspace, presets: { ...workspace.presets, roles } };
-  }, [workspace, limits]);
+  const { data: ws } = useWorkspace();
   const { active, settling, submitting } = useJobs();
   const [handoff, setHandoff] = useState<HandoffChoice>();
-  const [manuallySelected, setExplicit] = useState(false);
-  const explicit = manuallySelected || limits?.default_requires_override === true;
-  const [primary, setPrimary] = useState<PickerChoice | null>(null);
-  const [backups, setBackups] = useState<Backup[]>([]);
-  const nextId = useRef(0);
-  const choose = useCallback((id: number, value: PickerChoice | null) => {
-    setBackups((items) => items.map((item) => item.id === id ? { ...item, choice: value } : item));
-  }, []);
-  const remove = (id: number) => setBackups((items) => items.filter((item) => item.id !== id));
-  const add = () => {
-    const id = nextId.current++;
-    setBackups((items) => [...items, { id, choice: null }]);
-  };
-  const move = (index: number, direction: -1 | 1) => {
-    setBackups((items) => {
-      const picked = items[index];
-      if (!picked) return items;
-      return items.toSpliced(index, 1).toSpliced(index + direction, 0, picked);
-    });
-  };
-
-  const implementation = explicit ? requestFrom(ws, 'implementation', primary) : null;
-  const fallbacks = backups.map((backup) => requestFrom(ws, 'fallback', backup.choice));
-  const incomplete = (explicit && !implementation) || fallbacks.some((fallback) => fallback === null);
+  const implementation = requestFrom(ws, 'implementation');
+  const blocked = implementation && limits?.allowed_models && !limits.allowed_models.includes(implementation.model);
   const busy = stale || active !== null || settling || submitting !== null;
 
   return (
-    <Section title={tx('实施配置')} note={tx('主选默认取冻结规则。备选按列表顺序检查，规则不允许的型号会被跳过。')}>
+    <Section title={tx('实施配置')} note={tx('实施遵循当前任务的冻结规则。模型不可用时不会自动切换。')}>
       {ws?.read_only ? <p className="muted">{tx('当前工作区为只读。')}</p> : (
         <>
           <EnvironmentHint ws={ws} />
           <fieldset className="task-dispatch" aria-label={tx('实施配置')} disabled={busy}>
-            {limits ? <p className="muted">{limits.allowed_models?.length === 0
-              ? tx('冻结规则未允许这张卡使用中层执行者。请在允许 Sol 或 Opus 的基线上重新规划。')
-              : limits.default_requires_override
-              ? tx('顶层草拟者无法使用冻结规则的默认执行者。请选择规则允许的 Sol 或 Opus。')
-              : tx('顶层草拟者的实施和备选模型可选 Sol 或 Opus。')}</p> : null}
-            {limits?.default_requires_override ? null : <label className="check">
-              <input type="checkbox" checked={explicit} onChange={(event) => setExplicit(event.target.checked)} /> {tx('指定实施模型')}
-            </label>}
-            {explicit && limits?.allowed_models?.length !== 0 ? <ModelPicker ws={ws} role="implementation" value={primary} onChange={setPrimary} label={tx('实施模型')} /> : null}
-            {backups.length ? (
-              <ol className="task-backups" aria-label={tx('备选模型链')}>
-                {backups.map((backup, index) => (
-                  <BackupPicker key={backup.id} backup={backup} index={index} length={backups.length} ws={ws} choose={choose} move={move} remove={remove} />
-                ))}
-              </ol>
-            ) : null}
+            <RoleModel request={implementation} label={tx('实施模型')} />
             <HandoffPicker value={handoff} onChange={setHandoff} />
             <div className="row">
-              <button className="btn" type="button" onClick={add} disabled={!candidatesFor(ws, 'fallback').length}>{tx('添加备选')}</button>
-              <ActionButton action="task.run" primary label={tx('开始实施')} disabled={incomplete} reason={tx('先选好各项模型和档位。')}
-                args={() => ({
-                  planning_run_id: planId, ...handoffArgs(handoff),
-                  ...(implementation ? { implementation } : {}),
-                  ...(fallbacks.length ? { fallbacks } : {}),
-                })}
+              <ActionButton action="task.run" primary label={tx('开始实施')} disabled={!implementation || !!blocked}
+                reason={blocked ? tx('冻结规则未允许此模型。请在允许该模型的基线上重新规划。') : tx('请检查 Codex 环境。')}
+                args={() => implementation && ({ planning_run_id: planId, implementation, ...handoffArgs(handoff) })}
                 onDone={(job) => {
                   if (window.location.pathname !== to('task-plans', planId)) return;
                   const task = job.resources?.find((resource) => resource.kind === 'task');
@@ -176,7 +99,7 @@ export function TaskPlanPage({ id, reused = false }: { id: string; reused?: bool
   const [refused, setRefused] = useState<string | null>(null);
   return (
     <Page title={tx('单卡规划')} aside={<Link className="btn small" href="/task-plans">{tx('打开其他规划')}</Link>}>
-      {reused ? <p className="stale-note" role="status">{tx('这是之前那次提交已经建好的规划，这一次没有重复创建。它还没开始或没有完成时，可以在本页点「重试规划」继续。规划预算用完时，相同的输入不会重置预算：要改需求、基线、指定的模型或声明再提交，才会建新的一份。')}</p> : null}
+      {reused ? <p className="stale-note" role="status">{tx('这是之前那次提交已经建好的规划，这一次没有重复创建。它还没开始或没有完成时，可以在本页点「重试规划」继续。规划预算用完时，相同的输入不会重置预算：要改需求、基线或声明再提交，才会建新的一份。')}</p> : null}
       <ReadFrame read={{ ...read, data: plan }} what={tx('单卡规划')}>
         {(record) => {
           const input = record.details?.input;
@@ -185,7 +108,7 @@ export function TaskPlanPage({ id, reused = false }: { id: string; reused?: bool
           const next = record.next_action;
           return <>
             <Section title={tx('卡片')} note={archive ? undefined : blocked ? tx('回答阻塞问题后新建一份规划。')
-              : next?.kind === 'budget_exhausted' ? tx('冻结的规划预算已用完。相同的输入不会重置预算：要改需求、基线、指定的模型或声明，新建一份规划。')
+              : next?.kind === 'budget_exhausted' ? tx('冻结的规划预算已用完。相同的输入不会重置预算：要改需求、基线或声明，新建一份规划。')
                 : next?.kind === 'plan_retry' ? next.detail : <NextNote next={next} />}>
               <Facts rows={[
                 [tx('规划运行 ID'), <code className="task-data">{record.planning_run_id}</code>],

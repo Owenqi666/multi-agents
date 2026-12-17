@@ -19,6 +19,8 @@ from multi_agent.cli.task_inputs import (
 )
 from multi_agent.core.dispatch import resolve_dispatch
 from multi_agent.core.planning import (
+    DEFAULT_TASK_DRAFT,
+    DEFAULT_TASK_PLAN_REVIEW,
     LEGACY_PLANNING_PROVIDERS,
     DependencyReceipt,
     PlanningInput,
@@ -105,17 +107,31 @@ def validate_planning_input(
         raise ValueError(
             "scratch planning requires a frozen stage workspace identifier"
         )
+    current_roles = (value.draft_request, value.review_request) == (
+        DEFAULT_TASK_DRAFT,
+        DEFAULT_TASK_PLAN_REVIEW,
+    )
     for stage, provider in LEGACY_PLANNING_PROVIDERS.items():
-        _request(value.request_for(stage), None if configured_roles else provider)
+        _request(
+            value.request_for(stage),
+            None if configured_roles or current_roles else provider,
+        )
     baseline = _string(value.frozen_rules.baseline_commit, "rules baseline")
+    validate_user_declarations(value.dependencies, value.decisions, baseline)
+
+
+def validate_user_declarations(
+    receipts: tuple[DependencyReceipt, ...],
+    decisions: tuple[UserDecision, ...],
+    baseline: str,
+) -> None:
+    """Use identical declaration rules for planning and frozen review inputs."""
     if not _COMMIT_ID.fullmatch(baseline):
         raise ValueError("invalid frozen rules baseline")
-    if not isinstance(value.dependencies, tuple) or not isinstance(
-        value.decisions, tuple
-    ):
+    if not isinstance(receipts, tuple) or not isinstance(decisions, tuple):
         raise TypeError("planning declarations must be immutable tuples")
     dependencies: set[str] = set()
-    for receipt in value.dependencies:
+    for receipt in receipts:
         _record(receipt, DependencyReceipt, "dependency receipt")
         task_id = _string(receipt.task_id, "dependency task id")
         if not _TASK_ID.fullmatch(task_id) or task_id in dependencies:
@@ -127,7 +143,7 @@ def validate_planning_input(
             raise ValueError("dependency receipt must be user_declared")
         _string(receipt.detail, "dependency receipt detail", nonempty=True)
     questions: set[str] = set()
-    for decision in value.decisions:
+    for decision in decisions:
         _record(decision, UserDecision, "user decision")
         question = _string(decision.question, "user question", nonempty=True)
         if question in questions:

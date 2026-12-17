@@ -1,4 +1,4 @@
-"""Project the chosen Git workspace and the six workbench model presets."""
+"""Project the chosen Git workspace and the exact workbench model contract."""
 
 import argparse
 import os
@@ -16,35 +16,23 @@ from multi_agent.cli.task_inputs import (
     freeze_project_rules,
 )
 from multi_agent.core.dispatch import resolve_dispatch
-from multi_agent.core.planning import DEFAULT_TASK_DRAFT, DEFAULT_TASK_PLAN_REVIEW
+from multi_agent.core.model_policy import EFFORT, MODEL, PROVIDER, legacy_profile
+from multi_agent.core.planning import task_defaults
 from multi_agent.core.project_roles import stage_roles
 from multi_agent.core.tasks import FrozenProjectRules, ImplementationConfig, TaskCard
 from multi_agent.store.database import ArchivedDatabase
 
-_CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
-_MODELS = (
-    ("Astra", "codex", "gpt-6.2-astra", None),
-    ("Sol", "codex", "gpt-6.2-sol", None),
-    ("Terra", "codex", "gpt-6.1-terra", None),
-    ("Fable", "claude", "claude-fable-5-2", _CLAUDE_EFFORTS),
-    ("Opus", "claude", "claude-opus-5-5", _CLAUDE_EFFORTS),
-    ("Sonnet", "claude", "claude-sonnet-5-5", _CLAUDE_EFFORTS),
-)
-_MIDDLE = ("Sol", "Opus")
-_LEAF = ("Terra", "Sonnet")
-_TOP = ("Astra", "Fable")
-_IMPLEMENTATION = _MIDDLE + _LEAF
+_MODELS = (("Astra", PROVIDER, MODEL, (EFFORT,)),)
 _ROLES = (
-    ("advisor", "需求顾问", _TOP),
-    ("planner", "项目规划", _TOP),
-    ("stage_lead", "阶段负责人", ("Sol",)),
-    ("stage_splitter", "中层拆卡", _MIDDLE),
-    ("top_level_splitter", "顶层拆卡", _TOP),
-    ("leaf_executor", "末层子卡实施", _LEAF),
-    ("middle_executor", "中层子卡实施", _MIDDLE),
-    ("implementation", "实施", _IMPLEMENTATION),
-    ("fallback", "实施备选", _IMPLEMENTATION),
-    ("review", "独立审核", tuple(family for family, _, _, _ in _MODELS)),
+    ("advisor", "需求顾问"),
+    ("planner", "项目规划"),
+    ("stage_lead", "阶段负责人"),
+    ("stage_splitter", "阶段拆卡"),
+    ("top_level_splitter", "阶段拆卡"),
+    ("leaf_executor", "子卡实施"),
+    ("middle_executor", "子卡实施"),
+    ("implementation", "实施"),
+    ("review", "独立审核"),
 )
 
 _MODEL_PATTERNS = {
@@ -147,8 +135,34 @@ class Workspace:
             head = None
         return branch or None, head
 
-    def view(self, environments: dict[str, Any]) -> dict[str, Any]:
+    def view(
+        self, environments: dict[str, Any], checks: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         branch, head = self.branch_head()
+        if legacy_profile():
+            from .legacy_presets import MODELS as models
+            from .legacy_presets import role_options
+        else:
+            models, role_options = _MODELS, _role_options
+        # Keep the raw observations available for history, but suppress stale
+        # options, including presets synthesized by the legacy profile.
+        roles = role_options(environments)
+        unavailable = {
+            provider
+            for provider, check in (checks or {}).items()
+            if check is not None
+            and (
+                check.get("state") not in (None, "finished")
+                or check.get("error") is not None
+                or check.get("logged_in") is False
+            )
+        }
+        for role in roles:
+            role["candidates"] = [
+                option
+                for option in role["candidates"]
+                if option["provider"] not in unavailable
+            ]
         return {
             "repository": str(self.repository),
             "target_branch": branch,
@@ -165,9 +179,9 @@ class Workspace:
                         "model": model,
                         "efforts": efforts,
                     }
-                    for family, provider, model, efforts in _MODELS
+                    for family, provider, model, efforts in models
                 ],
-                "roles": _role_options(environments),
+                "roles": roles,
                 "rules": _rules(self.repository, head),
             },
             "environments": environments,
@@ -197,8 +211,9 @@ def _stage_defaults() -> dict[str, Any]:
     add_stage_parser(parser.add_subparsers(required=True))
     args = parser.parse_args(["stage", "start", "plan", "stage"])
     direct, reviewer = stage_roles(args.mode)
+    draft, review = task_defaults()
     delegation = {}
-    for topology in ("three-tier", "two-tier"):
+    for topology in ("three-tier", "two-tier") if legacy_profile() else ("two-tier",):
         splitter, card_review = stage_roles("delegate", topology=topology)
         delegation[topology] = {
             "splitter": asdict(splitter),
@@ -208,8 +223,8 @@ def _stage_defaults() -> dict[str, Any]:
         "source": "cli_default",
         "stage_mode": args.mode,
         "task_plan": {
-            "draft": asdict(DEFAULT_TASK_DRAFT),
-            "plan_review": asdict(DEFAULT_TASK_PLAN_REVIEW),
+            "draft": asdict(draft),
+            "plan_review": asdict(review),
         },
         "sol": {"model": direct.model, "effort": direct.effort},
         "card_review": asdict(reviewer),
@@ -217,63 +232,31 @@ def _stage_defaults() -> dict[str, Any]:
     }
 
 
-def _latest_models(provider: str, catalog: list[str]) -> dict[str, str]:
-    newest: dict[str, tuple[tuple[int, ...], str]] = {}
-    for model in catalog:
-        match = _MODEL_PATTERNS[provider].fullmatch(model)
-        if match is None:
-            continue
-        family = match["family"].capitalize()
-        version = tuple(int(part) for part in re.split(r"[.-]", match["version"]))
-        entry = (version, model)
-        if family not in newest or entry > newest[family]:
-            newest[family] = entry
-    return {family: model for family, (_, model) in newest.items()}
+def flagship_available(observed: dict[str, Any]) -> bool:
+    """Offer the exact model and effort only if the logged-in catalog lists both."""
+    return (
+        observed.get("logged_in") is True
+        and MODEL in (observed.get("models") or ())
+        and EFFORT in ((observed.get("model_efforts") or {}).get(MODEL) or ())
+    )
 
 
 def _role_options(environments: dict[str, Any]) -> list[dict[str, Any]]:
-    selected = {
-        provider: _latest_models(provider, observation["models"])
-        for provider, observation in environments.items()
-        if observation is not None and observation["models"] is not None
-    }
-    candidates = {}
-    effort_source: str | None
-    for family, provider, preset_model, suggested_efforts in _MODELS:
-        if provider not in selected:
-            if provider == "codex":
-                continue
-            model = preset_model
-            source = "workbench_preset"
-            efforts = suggested_efforts
-            effort_source = source
-        else:
-            if family not in selected[provider]:
-                continue
-            model = selected[provider][family]
-            source = "runtime_catalog"
-            model_efforts = environments[provider]["model_efforts"]
-            efforts = model_efforts.get(model) if model_efforts is not None else None
-            effort_source = source if efforts is not None else None
-        candidates[family] = {
-            "family": family,
-            "provider": provider,
-            "model": model,
-            "efforts": efforts,
-            "source": source,
-            "effort_source": effort_source,
-        }
-
+    candidates = []
+    if flagship_available(environments.get(PROVIDER) or {}):
+        candidates.append(
+            {
+                "family": "Astra",
+                "provider": PROVIDER,
+                "model": MODEL,
+                "efforts": [EFFORT],
+                "source": "runtime_catalog",
+                "effort_source": "runtime_catalog",
+            }
+        )
     return [
-        {
-            "id": role,
-            "label": label,
-            "families": families,
-            "candidates": [
-                candidates[family] for family in families if family in candidates
-            ],
-        }
-        for role, label, families in _ROLES
+        {"id": role, "label": label, "families": ["Astra"], "candidates": candidates}
+        for role, label in _ROLES
     ]
 
 
@@ -344,7 +327,7 @@ def _rules(repository: Path, head: str | None) -> dict[str, Any]:
         "task_types": [],
         "applies_to": [
             "implementation",
-            "fallback",
+            *(["fallback"] if legacy_profile() else []),
             "leaf_executor",
             "middle_executor",
         ],

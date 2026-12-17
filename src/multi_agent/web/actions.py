@@ -21,6 +21,7 @@ from multi_agent.core.dispatch import (
     RuleConflict,
 )
 from multi_agent.core.handoff_routing import TEMPLATE_CHOICES, normalize_template
+from multi_agent.core.model_policy import legacy_profile, require_flagship
 from multi_agent.core.planning import PlanningPhase, PlanningRequest
 from multi_agent.core.project_roles import (
     ImplementationHandoffError,
@@ -101,6 +102,9 @@ def _role(
     provider = "codex" if implicit_codex else _token(fields["provider"], "provider")
     model = _token(fields["model"], "model")
     effort = _token(fields["effort"], "effort")
+    if not legacy_profile():
+        require_flagship(provider, model, effort)
+        return provider, model, effort
     providers = ("codex", "claude-code") if implementation else ("codex", "claude")
     if provider not in providers:
         raise ValueError("provider is unavailable for this role")
@@ -140,7 +144,7 @@ class _Command:
 
     def bins(self, *, codex_only: bool = False) -> None:
         self.argv.extend(("--codex-bin", self.executables["codex"]))
-        if not codex_only:
+        if not codex_only and legacy_profile():
             self.argv.extend(("--claude-bin", self.executables["claude"]))
 
     def owned(self, name: str, kind: str) -> str:
@@ -165,12 +169,14 @@ class _Command:
                 raise ValueError(f"invalid {name}")
             self.argv.extend((_flag(name), value))
 
-    def revision(self, name: str) -> None:
+    def revision(self, name: str) -> str | None:
         if name in self.args:
             revision = _string(self.args[name], name, nonempty=True)
             if revision.startswith("-") or "\r" in revision or "\n" in revision:
                 raise ValueError(f"invalid {name} commit revision")
             self.argv.extend((_flag(name), revision))
+            return revision
+        return None
 
     def attempt(self, name: str) -> None:
         if name in self.args:
@@ -204,7 +210,9 @@ class _Command:
             raise ValueError(f"{name} must contain one or two roles")
         choices = [_role(value, _ADVISORY if advisors else _REVIEW) for value in values]
         coordinate = 0 if advisors else 1
-        if len({choice[coordinate] for choice in choices}) != len(choices):
+        if legacy_profile() and len({choice[coordinate] for choice in choices}) != len(
+            choices
+        ):
             raise ValueError(f"{name} must contain distinct roles")
         for choice in choices:
             self.argv.extend(("--advisor" if advisors else "--seat", *choice))
@@ -343,7 +351,7 @@ def _stage(command: _Command, action: str) -> None:
         command.token("mode", ("direct", "delegate"))
         command.token("topology", ("three-tier", "two-tier"))
         stage_scratch = command.boolean("stage_scratch")
-        command.revision("baseline")
+        baseline = command.revision("baseline")
         command.token("implementation_template", TEMPLATE_CHOICES)
         sol = splitter = reviewer = None
         if "sol" in command.args:
@@ -372,6 +380,7 @@ def _stage(command: _Command, action: str) -> None:
                     splitter=splitter,
                     reviewer=reviewer,
                     stage_scratch=stage_scratch,
+                    baseline=baseline,
                     implementation_template=(
                         str(command.args["implementation_template"])
                         if "implementation_template" in command.args
@@ -464,7 +473,7 @@ def _planning(command: _Command, action: str) -> None:
     if "review_anchor" in command.args:
         _review_anchor(command)
     for name, provider, families in (
-        ("draft", "claude", _DRAFT),
+        ("draft", "claude" if legacy_profile() else "codex", _DRAFT),
         ("plan_review", "codex", _PLAN_REVIEW),
     ):
         if name in command.args:
@@ -581,6 +590,10 @@ def _task_run(command: _Command, action: str) -> None:
         command.argv.extend(("--implementation", *primary))
     if "fallbacks" in command.args:
         for item in _array(command.args["fallbacks"], "fallbacks", minimum=0):
+            if not legacy_profile():
+                raise ValueError(
+                    "the fixed Astra workflow does not accept model fallbacks"
+                )
             fallback = _role(item, _IMPLEMENTATION, implementation=True)
             fallbacks.append(ImplementationChoice(*fallback))
             command.argv.extend(("--fallback", *fallback))
@@ -716,14 +729,17 @@ _ACTIONS: dict[str, _Spec] = {
     "project.owner.work": (
         "project owner work",
         _project_owner,
-        ("goal_id", "seat"),
-        ("implementation", "advisor", "candidate", "feedback", "timeout"),
+        ("goal_id",),
+        ("seat", "implementation", "advisor", "candidate", "feedback", "timeout"),
     ),
     "project.owner.review": (
         "project owner review",
         _project_owner,
-        ("goal_id", "seat", "candidate"),
-        ("feedback",),
+        ("goal_id", "candidate"),
+        (
+            "seat",
+            "feedback",
+        ),
     ),
     "project.stage.start": (
         "project stage start",

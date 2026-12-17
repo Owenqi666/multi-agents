@@ -8,6 +8,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,6 +30,9 @@ CASES = (
     "mwaskom__seaborn.7001ebe7.test_plot.b645d353.lv1",
 )
 PROJECT = Path(__file__).resolve().parents[2]
+# CLI entry points also run from sealed source checkouts outside the development venv.
+if (PROJECT / "src/multi_agent").is_dir() and str(PROJECT / "src") not in sys.path:
+    sys.path.insert(0, str(PROJECT / "src"))
 ORDERS = list(itertools.permutations(("W", "S", "O"))) * 2
 
 
@@ -74,6 +78,51 @@ def git(repo, *args):
     )
 
 
+MODEL_PROTOCOL = "whole-task-matched-direct-v2"
+
+
+def model_protocol():
+    """Use both historical direct slots as independent repetitions, keeping the paired order."""
+    from whole_task_delivery import MODE
+
+    from multi_agent.core.model_policy import FLAGSHIP
+
+    provider, model, effort = FLAGSHIP
+    return {
+        "model_protocol": MODEL_PROTOCOL,
+        "W": {
+            "workflow_mode": MODE,
+            "whole_task_roles": {
+                role: list(FLAGSHIP) for role in ("owner", "support", "reviewer")
+            },
+        },
+        **{
+            arm: {
+                "provider": provider,
+                "model": model,
+                "effort": effort,
+                "sessions": 1,
+                "direct_replicate": index,
+            }
+            for index, arm in enumerate(("S", "O"), 1)
+        },
+    }
+
+
+def active_protocol(root):
+    """Historical scores remain readable. Only the current registration can launch jobs."""
+    target = root / "registration.json"
+    raw = target.read_bytes()
+    if read(root / "registration-seal.json")["sha256"] != digest(raw):
+        raise ValueError("registration differs from its seal")
+    protocol = json.loads(raw)["protocol"]
+    if any(protocol.get(k) != v for k, v in model_protocol().items()):
+        raise ValueError(
+            "Historical or incompatible model protocol. Register a new batch in a fresh directory."
+        )
+    return protocol
+
+
 def register(root):
     target = root / "registration.json"
     protocol = {
@@ -84,35 +133,11 @@ def register(root):
         "paid_pilots": 0,
         "deadline_seconds": 3600,
         "concurrent_arms": 1,
-        "maximum_W_parallel_leaves": 2,
-        "maximum_stage_reworks": 1,
         "case_order": [
             {"case": f"F{i:02d}", "instance_id": instance, "order": list(order)}
             for i, (instance, order) in enumerate(zip(CASES, ORDERS, strict=True), 1)
         ],
-        "W": {
-            "requirement": "claude-fable-5-2",
-            "formal_planner": "claude-fable-5-2",
-            "splitter": "gpt-6.2-sol",
-            "card_reviewer": "claude-opus-5-5",
-            "implementer": "claude-sonnet-5-5",
-            "integration_reviewer": "gpt-6.1-terra",
-            "effort": "high",
-            "handoff": "auto",
-            "fallback": False,
-        },
-        "S": {
-            "provider": "codex",
-            "model": "gpt-6.2-sol",
-            "effort": "high",
-            "sessions": 1,
-        },
-        "O": {
-            "provider": "claude-code",
-            "model": "claude-opus-5-5",
-            "effort": "high",
-            "sessions": 1,
-        },
+        **model_protocol(),
         "outcome": {
             "primary": "official resolved per 12",
             "untested_is_unknown": True,
@@ -128,27 +153,10 @@ def register(root):
             (PROJECT / "docs/workflow-benchmark-plan.md").read_bytes()
         ),
     }
-    # Existing registrations retain precisely the arm they originally enrolled.
-    frozen = read(target) if target.exists() else None
-    if frozen is None or "workflow_mode" in frozen["protocol"]["W"]:
-        from whole_task_delivery import MODE
-
-        del protocol["maximum_W_parallel_leaves"], protocol["maximum_stage_reworks"]
-        protocol["W"] = {
-            "workflow_mode": MODE,
-            "whole_task_roles": {
-                "owner": ["codex", "gpt-6.2-sol", "high"],
-                "support": ["claude", "claude-fable-5-2", "high"],
-                "reviewer": ["codex", "gpt-6.1-terra", "high"],
-            },
-        }
-    if frozen is not None:
-        if read(root / "registration-seal.json")["sha256"] != digest(
-            target.read_bytes()
-        ):
-            raise ValueError("registration differs from its seal")
-        protocol["source_plan_sha256"] = frozen["protocol"]["source_plan_sha256"]
-        if frozen["protocol"] != protocol:
+    if target.exists():
+        frozen = active_protocol(root)
+        protocol["source_plan_sha256"] = frozen["source_plan_sha256"]
+        if frozen != protocol:
             raise ValueError("registration differs from the sealed protocol")
         return
     save(target, {"registered_utc": utc(), "protocol": protocol})
@@ -164,12 +172,8 @@ def registered_case(root, case):
 
 
 def driver_directory(root):
-    if (
-        read(root / "registration.json")["protocol"].get("W", {}).get("workflow_mode")
-        == "whole_task_owner"
-    ):
-        return root / "software/checkout/scripts/workflow_benchmark"
-    return Path(__file__).resolve().parent
+    active_protocol(root)
+    return root / "software/checkout/scripts/workflow_benchmark"
 
 
 def snapshot(root):

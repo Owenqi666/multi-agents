@@ -99,14 +99,18 @@ def run(root, source):
         save(folder / "job.json", job)
         changed = ".multi-agent/rules.yaml" if scenario == "protected" else "example.py"
         cand = sample(repo, changed, "VALUE = 2\n")
-        start = time.time()
+        # Exercise a genuine overrun. Its completion precedes this observation.
+        start = time.time() - (102 if scenario == "deadline" else 0)
         deadline = start + 100
+        delivered = start + (101 if scenario == "deadline" else 0)
         save(
             folder / "delivery.json",
             {
                 "status": "delivered",
                 "candidate": cand,
-                "delivered_epoch": start + (101 if scenario == "deadline" else 0),
+                "arm": row["arm"],
+                "delivered_epoch": delivered,
+                "finished_epoch": delivered,
             },
         )
         update(db, row, started=start, deadline=deadline, phase="running")

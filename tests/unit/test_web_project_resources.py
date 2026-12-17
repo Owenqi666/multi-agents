@@ -5,10 +5,11 @@ import json
 import os
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 
 import pytest
+import test_runtime as runtime_helpers
 from test_project_stage import _model_card
-from test_runtime import fake
 from test_task_workflow_cli import git
 from test_web_project_flow import _get, _job, _request
 from test_web_workspace import _serve
@@ -27,6 +28,10 @@ from multi_agent.web.resources import (
     require_owned,
 )
 from multi_agent.web.workspace import Workspace
+
+synthetic_codex_auth_and_fake_environment = (
+    runtime_helpers.synthetic_codex_auth_and_fake_environment
+)
 
 
 def _repository(root):
@@ -170,8 +175,14 @@ def test_workspace_upgrades_v11_goals_before_serving_http(bound, tmp_path, monke
         "shared_interfaces": [],
         "stages": [_model_card("deliver", [])],
     }
-    monkeypatch.setenv("FAKE_RUNTIME_REPORT", json.dumps(document))
-    programs = {provider: fake(tmp_path, provider) for provider in ("codex", "claude")}
+    # The migrated goal has no frozen planner. Launch a new Astra plan against it.
+    monkeypatch.delenv("MULTI_AGENT_PROFILE", raising=False)
+    program = Path(runtime_helpers.fake(tmp_path, "codex"))
+    shebang, body = program.read_text().split("\n", 1)
+    program.write_text(
+        f"{shebang}\nimport os\nos.environ['FAKE_RUNTIME_REPORT'] = {json.dumps(document)!r}\n{body}"
+    )
+    programs = {"codex": str(program), "claude": str(tmp_path / "missing-claude")}
     with _serve(workspace.repository, workspace.data_dir, programs) as service:
         with closing(sqlite3.connect(database)) as connection:
             assert connection.execute("PRAGMA user_version").fetchone() == (
@@ -187,9 +198,9 @@ def test_workspace_upgrades_v11_goals_before_serving_http(bound, tmp_path, monke
             "project.plan",
             goal_id="goal-local",
             planner={
-                "provider": "claude",
-                "model": "claude-fable-5-2",
-                "effort": "high",
+                "provider": "codex",
+                "model": "gpt-6.3-astra",
+                "effort": "ultra",
             },
         )["result"]
         assert (

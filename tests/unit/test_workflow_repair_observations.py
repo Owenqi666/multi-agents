@@ -89,32 +89,15 @@ def repair_selection(mode):
 
 
 def use_offline_selector(workflow, bench, mode):
-    provider = workflow.base / "bin/claude-finding-fixture"
-    provider.with_suffix(".json").write_text(
-        json.dumps(
-            {
-                "first": initial_or_supplement(False),
-                "supplement": initial_or_supplement(True),
-                "repair": repair_selection(mode),
-                "transport": str(workflow.base / "bin/claude-transport.py"),
-            }
-        )
+    cli.configure(
+        Path(bench.job["codex_bin"]),
+        selector_capture=str(workflow.base / "selector-inputs.jsonl"),
+        selector_replies={
+            "first": initial_or_supplement(False),
+            "supplement": initial_or_supplement(True),
+            "repair": repair_selection(mode),
+        },
     )
-    provider.write_text(
-        f"#!{sys.executable}\n"
-        + """import os, sys, json, runpy
-from pathlib import Path
-settings = json.loads(Path(sys.argv[0]).with_suffix('.json').read_bytes())
-if '-p' in sys.argv:
-    context = json.loads(Path('planning-input.json').read_bytes())
-    schema = sys.argv[sys.argv.index('--json-schema')+1]
-    role = 'repair' if 'finding_observations' in schema else 'supplement' if 'supplement' in context else 'first'
-    os.environ['FAKE_RUNTIME_REPORT'] = json.dumps(settings[role])
-runpy.run_path(settings['transport'], run_name='__main__')
-"""
-    )
-    provider.chmod(0o755)
-    bench.job["claude_bin"] = str(provider)
 
 
 @pytest.mark.parametrize(
@@ -128,7 +111,7 @@ def test_source_review_needs_a_real_observation_before_dispatch(
     from workbench import StageFailure
 
     monkeypatch.setattr(project_planner, "_run_project_turn", real_turn)
-    writer = Path(bench.job["claude_bin"])
+    writer = Path(bench.job["codex_bin"])
     quote = (
         '        raise ValueError("nonempty")'
         if mode == "exception"
@@ -292,9 +275,9 @@ def test_source_review_needs_a_real_observation_before_dispatch(
         ]
         assert request["member"]["task_run_id"] == note["owner_task_run_id"]
         assert request["requested_actor"]["decision"]["choice"] == {
-            "provider": "claude-code",
-            "model": "claude-sonnet-5-5",
-            "effort": "high",
+            "provider": "codex",
+            "model": "gpt-6.3-astra",
+            "effort": "ultra",
         }
         (same_probe,) = (
             p

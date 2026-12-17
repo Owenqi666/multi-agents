@@ -1,8 +1,8 @@
 // Mock mode replays the bridge's recorded samples. Runs when samples are present
 // (docs/web-api/samples after T-0069, or SAMPLES_DIR); skipped otherwise.
 import { describe, expect, it } from 'vitest';
-import { ApiError } from '../api/transport';
-import type { Job } from '../api/types';
+import { ApiError, UnrecordedRead } from '../api/transport';
+import type { Diff, Job, Onboarding, Resource, RunItem } from '../api/types';
 import { MockTransport, scenarios } from './transport';
 
 const have = scenarios().includes('accept');
@@ -34,6 +34,90 @@ describe.skipIf(!have)('mock mode', () => {
 
 const ROUND = '10000360000000000000000000000000';
 const PARENT = '10000330000000000000000000000000';
+const CHILD = '10000390000000000000000000000000';
+const TASK = '10000100000000000000000000000000';
+
+describe.skipIf(!scenarios().includes('rework'))('mock mode: recorded queries', () => {
+  it.each([69, 70, 80])('does not substitute a cumulative diff for a missing increment at %d', async (at) => {
+    const t = new MockTransport('rework', at);
+    await expect(t.get('/diffs/integration/' + CHILD, { against: 'parent' })).rejects.toBeInstanceOf(UnrecordedRead);
+  });
+
+  it('keeps both recorded comparisons when the increment arrives', async () => {
+    const t = new MockTransport('rework', 81);
+    const path = '/diffs/integration/' + CHILD;
+    const increment = await t.get<Diff>(path, { against: 'parent' });
+    expect(increment.parent_candidate).toBe('200000b000000000000000000000000000000000');
+    expect(increment.diff).toContain('status = "draft"');
+    expect(increment.diff).not.toContain('banner.js');
+    expect((await t.get<Diff>(path)).diff).toContain('banner.js');
+    await expect(t.get('/diffs/integration/' + PARENT, { against: 'parent' })).rejects.toBeInstanceOf(UnrecordedRead);
+  });
+
+  it('matches the frozen side and filename regardless of parameter order', async () => {
+    const t = new MockTransport('rework');
+    const file = '/snapshots/300004f000000000000000000000000000000000000000000000000000000000/file';
+    const path = 'frontend/status.js';
+    await expect(t.get(file, { path, side: 'candidate' })).resolves.toMatchObject({ text: expect.stringContaining('"draft"') });
+    await expect.soft(t.get(file, { path, side: 'baseline' })).rejects.toBeInstanceOf(UnrecordedRead);
+    await expect.soft(t.get(file, { path: 'frontend/banner.js', side: 'candidate' })).rejects.toBeInstanceOf(UnrecordedRead);
+  });
+
+  it('keeps test attempts and log offsets separate, including when the viewer asks for a larger page', async () => {
+    const t = new MockTransport('rework');
+    const tests = '/resources/task-test/' + TASK;
+    const record = await t.get<Resource<unknown>>(tests, { test_attempt: 1, implementation_attempt: 1 });
+    const log = '/artifacts/' + record.artifacts.find((a) => a.stream === 'stdout')!.artifact_id;
+    const page = await t.get(log, { offset: 0, limit: 4096 });
+    expect(page).toMatchObject({ offset: 0, next_offset: null, text: 'Offline build wrote artifact.bin\n' });
+    await expect(t.get(log, { offset: 0, limit: 8192 })).resolves.toEqual(page);
+    await expect(t.get(log)).resolves.toEqual(page);
+    await expect.soft(t.get(log, { offset: 1, limit: 8192 })).rejects.toBeInstanceOf(UnrecordedRead);
+    await expect.soft(t.get(log, { offset: 0, limit: 4 })).rejects.toBeInstanceOf(UnrecordedRead);
+    await expect.soft(t.get(tests, { implementation_attempt: 1, test_attempt: 2 })).rejects.toBeInstanceOf(UnrecordedRead);
+    await expect.soft(t.get(tests, { implementation_attempt: 2, test_attempt: 1 })).rejects.toBeInstanceOf(UnrecordedRead);
+  });
+
+  it('can show recorded details with optional fields absent, but cannot supply missing history', async () => {
+    const t = new MockTransport('rework');
+    await expect(t.get('/resources/review/' + ROUND, { session_logs: 1 })).resolves.toMatchObject({ id: ROUND });
+    await expect(t.get('/resources/task/' + TASK, { implementation: 1, session_logs: 1 })).resolves.toMatchObject({ id: TASK });
+    await expect(t.get('/resources/plan/10000400000000000000000000000000', { implementation: 1 })).resolves.toMatchObject({ data: { phase: 'ready' } });
+    await expect(t.get('/resources/goal/goal-10000080000000000000000000000000', { owner: 1 })).resolves.toMatchObject({ kind: 'goal' });
+    await expect.soft(t.get('/resources/review/' + ROUND, { history: 1, session_logs: 1 })).rejects.toBeInstanceOf(UnrecordedRead);
+    await expect.soft(t.get('/resources/integration/' + PARENT, { history: 1 })).rejects.toBeInstanceOf(UnrecordedRead);
+  });
+
+  it('filters only a recorded full list and keeps the original intact', async () => {
+    const t = new MockTransport('rework');
+    const all = await t.get<{ items: RunItem[] }>('/runs');
+    const items = all.items.filter((item) => item.kind === 'project');
+    expect(items).toHaveLength(1);
+    await expect.soft(t.get('/runs', { kind: 'project' })).resolves.toEqual({ items });
+    await expect(t.get('/runs')).resolves.toEqual(all);
+    await expect(t.get('/runs', { kind: 'project', offset: 1 })).rejects.toBeInstanceOf(UnrecordedRead);
+  });
+});
+
+it.skipIf(!scenarios().includes('dual-partial')).each([[51, 1], [55, 2]])('uses the recorded review at step %d for history and detail', async (at, attempt) => {
+  const t = new MockTransport('dual-partial', at);
+  const path = '/resources/review/' + ROUND;
+  const data = { seats: [{ current_attempt: attempt }, { current_attempt: 1 }] };
+  await expect(t.get(path, { history: 1 })).resolves.toMatchObject({ data: { ...data, history: expect.any(Array) } });
+  await expect(t.get(path, { session_logs: 1 })).resolves.toMatchObject({ data });
+  await expect(t.get(path, { history: 2 })).rejects.toBeInstanceOf(UnrecordedRead);
+});
+
+it.skipIf(!have)('recognizes the recorded HEAD but never borrows its rules for another baseline', async () => {
+  const t = new MockTransport('accept');
+  const path = '/workspace/onboarding';
+  const check = await t.get<Onboarding>(path);
+  expect(check).toMatchObject({ baseline: check.head, rules: { status: 'ready' } });
+  for (const baseline of ['HEAD', check.head, 'main']) await expect(t.get(path, { baseline })).resolves.toEqual(check);
+  await expect.soft(t.get(path, { baseline: '200000b000000000000000000000000000000000' })).rejects.toBeInstanceOf(UnrecordedRead);
+  await expect.soft(t.get(path, { baseline: 'HEAD', other: 1 })).rejects.toBeInstanceOf(UnrecordedRead);
+});
+
 type Findings = { groups: { members: { seat: string; anchor: unknown; activity: { kind: string; decision?: string; reason?: string }[] }[] }[] };
 const seat1 = (f: Findings) => f.groups.flatMap((g) => g.members).find((m) => m.seat === 'seat-1')!;
 
@@ -106,3 +190,50 @@ describe.skipIf(!scenarios().includes('rework'))('mock mode: writes move the rep
   });
 });
 
+
+const STAGE = '/resources/stage/stage-100001b0000000000000000000000000';
+
+for (const scenario of ['accept', 'rework', 'dual-partial']) {
+  it.skipIf(!scenarios().includes(scenario))('retires only the pre-integration stage once the job finishes in ' + scenario, async () => {
+    const before = await new MockTransport(scenario, 42).get(STAGE);
+    expect(before).toMatchObject({ data: { can_integrate: true, integration: null } });
+    await expect(new MockTransport(scenario, 43).get(STAGE)).resolves.toEqual(before);
+    const done = new MockTransport(scenario, 44);
+    await expect(done.get('/resources/stage/stage-100000e0000000000000000000000000')).resolves.toMatchObject({ data: { mode: 'direct' } });
+    await expect(done.get(STAGE)).rejects.toBeInstanceOf(UnrecordedRead);
+    const later = new MockTransport(scenario, scenario === 'accept' ? 61 : undefined);
+    await expect(later.get(STAGE)).rejects.toBeInstanceOf(UnrecordedRead);
+  });
+}
+
+it.skipIf(!have)('resumes at the next recorded stage read after integration', async () => {
+  await expect(new MockTransport('accept', 62).get(STAGE)).resolves.toMatchObject({ data: { integration: { integration_id: PARENT } } });
+});
+
+it.skipIf(!scenarios().includes('dual-partial')).each([53, 54])('withholds the old review until the new details are recorded, step %d', async (at) => {
+  const path = '/resources/review/' + ROUND;
+  const before = await new MockTransport('dual-partial', 52).get(path);
+  expect(before).toMatchObject({ data: { seats: [{ current_attempt: 1 }, { current_attempt: 1 }] } });
+  const replay = new MockTransport('dual-partial', at);
+  for (const query of [undefined, { history: 1 }, { session_logs: 1 }, { history: 1, session_logs: 1 }]) {
+    await expect(replay.get(path, query)).rejects.toBeInstanceOf(UnrecordedRead);
+  }
+  expect(replay.demoPosition).toBe(at);
+});
+
+it.skipIf(!scenarios().includes('cancel'))('keeps the recorded lock answer across legal page sizes at the same offset', async () => {
+  const before = new MockTransport('cancel', 45);
+  const record = await before.get<Resource<unknown>>('/resources/task-test/' + TASK, { implementation_attempt: 1, test_attempt: 1 });
+  const path = '/artifacts/' + record.artifacts.find((a) => a.stream === 'stdout')!.artifact_id;
+  await expect(before.get(path, { offset: 0, limit: 8192 })).resolves.toMatchObject({ byte_count: 33, text: 'Offline build wrote artifact.bin\n' });
+  await expect(before.get(path, { offset: 0, limit: 32 })).rejects.toBeInstanceOf(UnrecordedRead);
+  const held = new MockTransport('cancel', 46);
+  await expect(held.get(STAGE)).resolves.toMatchObject({ lock_busy: true, data: null });
+  const busy = await held.get(path, { offset: 0, limit: 4096 });
+  expect(busy).toMatchObject({ lock_busy: true, offset: 0, text: null, byte_count: null });
+  for (const query of [{ offset: 1 }, { limit: 0 }, { limit: 65537 }, { limit: 1.5 }, { other: 1 }]) {
+    await expect(held.get(path, query)).rejects.toBeInstanceOf(UnrecordedRead);
+  }
+  for (const limit of [1, 8192, 65536, undefined]) await expect(held.get(path, { limit })).resolves.toEqual(busy);
+  await expect(held.get(path, { offset: 0, limit: 8192 })).resolves.toEqual(busy);
+});

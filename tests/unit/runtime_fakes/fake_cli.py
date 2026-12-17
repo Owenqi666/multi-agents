@@ -560,6 +560,14 @@ for line in sys.stdin:
             ],
             "nextCursor": None if "cursor" in params else "page-2",
         }
+        if "cursor" not in params:
+            result["data"].append(
+                {
+                    "id": "gpt-6.3-astra",
+                    "hidden": False,
+                    "supportedReasoningEfforts": [{"reasoningEffort": "ultra"}],
+                }
+            )
     elif method == "thread/start":
         assert config_audited and requirements_audited
         assert "sandbox" not in params and "sandboxPolicy" not in params
@@ -568,12 +576,16 @@ for line in sys.stdin:
         assert params["cwd"] == os.getcwd()
         result = {
             "thread": {"id": thread_id},
-            "model": "echo-not-evidence",
+            "model": params["model"]
+            if params.get("model") == "gpt-6.3-astra"
+            else "echo-not-evidence",
             "reasoningEffort": "ultra",
             "approvalPolicy": "never",
             "cwd": os.getcwd(),
             "instructionSources": [],
         }
+        if mode == "wrong-thread-model":
+            result["model"] = "gpt-6.2-sol"
         if mode == "thread-instructions":
             result["instructionSources"] = ["/synthetic/foreign/AGENTS.md"]
         elif mode == "mcp-before-turn":
@@ -584,7 +596,10 @@ for line in sys.stdin:
                 }
             )
     elif method == "turn/start":
-        assert params["effort"] == "high"
+        if params["model"] == "gpt-6.3-astra":
+            assert params["effort"] == "ultra"
+        else:
+            assert params["effort"] == "high"
         assert "sandbox" not in params and "sandboxPolicy" not in params
         assert params["approvalPolicy"] == "never"
         assert params["threadId"] == thread_id
@@ -602,18 +617,19 @@ for line in sys.stdin:
             }
         )
         emit({"method": "future/unknown", "params": {"value": 42}})
-        emit(
-            {
-                "method": "model/rerouted",
-                "params": {
-                    "threadId": thread_id,
-                    "turnId": turn_id,
-                    "fromModel": "first",
-                    "toModel": "second",
-                    "reason": "highRiskCyberActivity",
-                },
-            }
-        )
+        if params["model"] != "gpt-6.3-astra" or mode == "rerouted":
+            emit(
+                {
+                    "method": "model/rerouted",
+                    "params": {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "fromModel": "first",
+                        "toModel": "second",
+                        "reason": "highRiskCyberActivity",
+                    },
+                }
+            )
         os.write(2, b"fake stderr\n")
         if mode in ("wait", "ignore-cancel"):
             emit(
@@ -692,6 +708,19 @@ for line in sys.stdin:
             )
         if implementation and mode == "implementation-signal-exit":
             os.kill(os.getpid(), signal.SIGTERM)
+        if mode == "late-reroute":
+            emit(
+                {
+                    "method": "model/rerouted",
+                    "params": {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "fromModel": params["model"],
+                        "toModel": "other",
+                        "reason": "synthetic",
+                    },
+                }
+            )
         if mode == "mcp-after-terminal":
             emit(
                 {

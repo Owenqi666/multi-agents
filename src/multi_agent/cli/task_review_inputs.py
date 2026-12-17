@@ -144,6 +144,9 @@ def prepare_task_review_input(
         )
     value = ExecutedReviewInput(
         source=source,
+        user_declarations=store.review_declarations(
+            ((task_run_id, None, guard.value),)
+        ),
         executed_suite=ExecutedSuite(
             task_input=guard.value,
             prepared=prepared,
@@ -183,6 +186,12 @@ def inspect_task_review_source(
     test_input = suite.prepared.checkout.input
     run_id, implementation = test_input.task_run_id, test_input.implementation_attempt
     guard = _capture(store, run_id, implementation, lease, bound=True)
+    if value.user_declarations != store.review_declarations(
+        ((run_id, None, guard.value),)
+    ):
+        raise ValueError(
+            "start a fresh task review to include the frozen user declarations"
+        )
     state, selected, history = _selection(
         store, run_id, implementation, suite.test_attempt
     )

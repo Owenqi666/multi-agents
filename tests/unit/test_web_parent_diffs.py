@@ -234,6 +234,9 @@ def test_integration_parent_diff_checks_lineage_child_and_prefers_rebase(workflo
             rebased["candidate"]["commit"],
         )
         assert ".multi-agent/rules.yaml" in delta and "frontend/status.js" not in delta
+        rebased_path = f"resources/integration/{rebased['integration_id']}"
+        rebuilt = _get(api, rebased_path)["data"]
+        repaired = _get(api, f"resources/integration/{child_id}")["data"]
 
         helpers.git(
             workflow.repository, "update-ref", "-d", rebased["candidate"]["ref"]
@@ -245,3 +248,11 @@ def test_integration_parent_diff_checks_lineage_child_and_prefers_rebase(workflo
         )
         assert unavailable["diff"] is None and unavailable["parent_candidate"] is None
         assert _get(api, rebased_url)["unavailable_code"] == "not_verified"
+
+        # The rebuilt integration shares the reservation but has only a rebase
+        # parent. Only the original repair child has an incoming repair edge.
+        assert rebuilt["rebased_from"] == child_id
+        assert rebuilt["rework"]["rework_id"] == repaired["rework"]["rework_id"]
+        assert rebuilt["rework_parent_id"] is None
+        assert repaired["rebased_from"] is None
+        assert repaired["rework_parent_id"] == source_id

@@ -1,20 +1,24 @@
 """Read only the observations and persisted seats belonging to a known web job."""
 
-import fcntl
 import json
 import os
 import re
-import stat
 from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
 from multi_agent.cli.errors import CLIRefusal
+from multi_agent.cli.integration_verification import _check_target
 from multi_agent.cli.project_consult import _consultation_lock
+from multi_agent.cli.runner import metadata_for
 from multi_agent.core.events import thaw_json
 from multi_agent.core.review_input import ExecutedReviewInput, IntegrationReviewInput
+from multi_agent.core.state import RoundStatus, round_status
+from multi_agent.core.task_execution import task_execution_json, task_execution_value
+from multi_agent.store.task_review_store import TaskReviewExecutionError
 
+from .gate import journal_owned, open_journal
 from .jobs import EnvironmentJobs
 from .resources import (
     _owned,
@@ -34,27 +38,12 @@ def _journal(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool | None, bool]:
     recent: deque[dict[str, Any]] = deque(maxlen=50)
     actors: dict[tuple[str, str, str, int], dict[str, Any]] = {}
-    if not path.exists():
+    journal = open_journal(path)
+    if journal is None:
         return [], [], None, False
-    if path.resolve() != path:
-        raise ValueError("invalid activity journal path")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(fd)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_nlink != 1
-            or info.st_uid != os.getuid()
-            or info.st_mode & 0o077
-        ):
-            raise ValueError("invalid private activity journal")
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            owned = True
-        else:
-            owned = False
-            fcntl.flock(fd, fcntl.LOCK_UN)
+    with journal as stream:
+        info = os.fstat(stream.fileno())
+        owned = journal_owned(stream)
         offset = max(0, info.st_size - _MAX_BYTES)
         if offset:
             stream.seek(offset)
@@ -127,6 +116,40 @@ def _receipt_rounds(action: str, result: dict[str, Any]) -> dict[str, dict[str, 
     }
 
 
+def _task_retry_evidence(store: _ResourceStore, identifier: str) -> bool:
+    # A retry must be able to keep the original review and all successful seats.
+    metadata = metadata_for(store, identifier)
+    parent = (
+        metadata["parent_round_id"]
+        if metadata["kind"] == "confirmation"
+        else identifier
+    )
+    try:
+        store.require_task_review_executions(parent, allow_incomplete=True)
+    except TaskReviewExecutionError:
+        return False
+    return True
+
+
+def _integration_plan_current(
+    store: _ResourceStore, source: IntegrationReviewInput
+) -> bool:
+    # A new plan can retire a retry even when the test number has not changed.
+    # The branch is checked separately, only for otherwise retryable seats.
+    identifier = source.integration_id
+    gate = task_execution_value(source.acceptance_evidence)
+    current = store.acceptance_plan(identifier)
+    if current is not None:
+        return gate is not None and task_execution_json(
+            gate["plan"]
+        ) == task_execution_json(current["plan"])
+    if not store.acceptance_required(identifier):
+        return gate is None
+    return gate is not None and gate["plan"].get(
+        "required_probes", []
+    ) == store.inherited_acceptance_probes(identifier)
+
+
 def _review(
     workspace: Workspace,
     identifier: str,
@@ -155,6 +178,7 @@ def _review(
         else (workspace.database, None)
     )
     frozen = None
+    integration = None
     with _ResourceStore.open_readonly(database) as store:
         current = store.load_round(identifier)
         executions = (
@@ -166,19 +190,33 @@ def _review(
             frozen = _read_snapshot(store, current.snapshot_id)
             if _snapshot_repository(frozen) != common:
                 raise KeyError(identifier)
-            if allow_actions and isinstance(frozen, IntegrationReviewInput):
+            if allow_actions and isinstance(frozen, ExecutedReviewInput):
+                allow_actions = (
+                    round_status(current) != RoundStatus.READY_FOR_ASSESSMENT
+                    and store.task_review_attempts_current(frozen)
+                    and _task_retry_evidence(store, identifier)
+                )
+            elif allow_actions and isinstance(frozen, IntegrationReviewInput):
                 links = store.integration_reviews(frozen.integration_id)
                 latest = links[-1] if links else None
                 test = store.current_integration_test(frozen.integration_id)
                 allow_actions = bool(
                     latest
                     and test
+                    and round_status(current) != RoundStatus.READY_FOR_ASSESSMENT
                     and latest.test_attempt == test.number
+                    and _integration_plan_current(store, frozen)
                     and (
                         identifier == latest.round_id
                         or identifier == store.confirmation_for(latest.round_id)
                     )
                 )
+                if allow_actions:
+                    integration = store.load_integration(frozen.integration_id)
+                    allow_actions = (
+                        integration.repository == common
+                        and store.superseding_integration(frozen.integration_id) is None
+                    )
     retry: dict[str, Any] | None = None
     action_args: dict[str, Any] = {"round_id": identifier}
     if isinstance(frozen, ExecutedReviewInput):
@@ -241,6 +279,15 @@ def _review(
             }
         )
     missing = [seat for seat in seats if seat["retryable"]]
+    if missing and integration is not None:
+        # A moved target may still allow a historical confirmation via the CLI.
+        # This action offers only an ordinary retry against the current target.
+        try:
+            _check_target(integration)
+        except (OSError, ValueError):
+            for item in missing:
+                item["retryable"] = False
+            missing = []
     if missing:
         action_args["seat_keys"] = [seat["seat"] for seat in missing]
         action_args["expected_attempts"] = {

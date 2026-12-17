@@ -1,6 +1,7 @@
 """Execute the project suite on one fixed integration candidate."""
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -324,11 +325,13 @@ async def execute_integration_tests(
     rules: FrozenProjectRules,
     policy: TaskTestPolicy,
     stop: asyncio.Event,
+    before_first_command: Callable[[], None] | None = None,
 ) -> IntegrationTestResult:
     """Run the frozen suite in order with one physical checkout and scratch."""
     start_actor("integration", integration_id, "tests", None, attempt)
     prepared = None
     results: list[IntegrationTestCommand] = []
+    stopped: bool | None = True
     status: IntegrationTestStatus = "succeeded"
     reason = None
     try:
@@ -355,9 +358,14 @@ async def execute_integration_tests(
                     policy=policy,
                     log_dir=prepared.root / "logs" / f"command-{sequence}",
                 )
+                if sequence == 1 and before_first_command is not None:
+                    before_first_command()
                 error = None
                 try:
                     observe("test_command_started")
+                    # A lost runtime snapshot must not inherit a stop from an
+                    # earlier command, or from an empty list of results.
+                    stopped = None
                     runtime = await _run_adapter(adapter, command, sequence, stop)
                 except _COMMAND_FAILURES as failure:
                     error = str(failure)
@@ -374,6 +382,7 @@ async def execute_integration_tests(
                     error,
                 )
                 results.append(saved)
+                stopped = saved.process_stopped
                 if runtime.cancel_accepted:
                     status, reason = "cancelled", f"Stopped during {command.name}"
                     break
@@ -386,7 +395,7 @@ async def execute_integration_tests(
     observe("suite_settled", state=status)
     return IntegrationTestResult(
         status=status,
-        process_stopped=results[-1].process_stopped if results else True,
+        process_stopped=stopped,
         commands=tuple(results),
         reason=reason,
         preparation_path=str(prepared.path) if prepared else None,

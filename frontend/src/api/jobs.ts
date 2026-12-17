@@ -43,6 +43,10 @@ export class JobCenter {
   private waiters = new Map<string, ((job: Job) => void)[]>();
   private pollListeners = new Set<(job: Job) => void>();
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private polling = false;
+  private listVersion = 0;
+  private lastListHead: Job | undefined;
+  private historicalChecks = new Set<string>();
 
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -64,6 +68,9 @@ export class JobCenter {
     if (this.retryTimer) clearTimeout(this.retryTimer);
     if (this.settleTimer) clearTimeout(this.settleTimer);
     this.timer = this.retryTimer = this.settleTimer = null;
+    this.listVersion++;
+    this.lastListHead = undefined;
+    this.historicalChecks.clear();
     this.finished.clear();
     this.watched.clear();
     this.waiters.clear();
@@ -87,8 +94,7 @@ export class JobCenter {
   private async restoreJobs(): Promise<void> {
     try {
       const { items } = await api.jobs();
-      this.set({ recent: items });
-      for (const job of items) if (isUnfinished(job)) this.watch(job);
+      this.adoptList(items);
       this.set({ ready: true });
     } catch {
       // Leave repository reads held until the bridge can tell us about its active jobs.
@@ -101,12 +107,39 @@ export class JobCenter {
 
   async refreshRecent(): Promise<void> {
     if (!this.state.ready) return this.init();
+    const version = ++this.listVersion;
     try {
       const { items } = await api.jobs();
-      this.set({ recent: items.map((job) => this.finished.get(job.job_id) ?? job) });
+      if (version === this.listVersion) this.adoptList(items);
     } catch {
       /* the list is a convenience; the watched jobs carry the state */
     }
+  }
+
+  private adoptList(items: Job[]): void {
+    // A check can finish before its 202 arrives (or the receipt can be lost).
+    // The bridge lists newest first. Use its previous head and creation order
+    // to keep startup and backfilled history quiet even if the window rolled.
+    const previous = this.lastListHead;
+    const older = (job: Job) => !!(previous?.created_at && job.created_at && job.created_at < previous.created_at);
+    let newEntry = this.state.ready;
+    let checks = 0;
+    for (const job of items) {
+      const id = job.job_id;
+      if (id === previous?.job_id || older(job)) newEntry = false;
+      if (this.finished.has(id)) continue;
+      if (isUnfinished(job) || this.watched.has(id) || this.waiters.has(id)) {
+        this.watch(job);
+        continue;
+      }
+      this.finished.set(id, job);
+      if (isCli(job)) continue;
+      if (newEntry) checks++;
+      else this.historicalChecks.add(id);
+    }
+    if (items[0] && !older(items[0])) this.lastListHead = items[0];
+    const recent = items.map((job) => this.finished.get(job.job_id) ?? this.watched.get(job.job_id) ?? job);
+    this.set({ recent, ...(checks ? this.completion(checks) : {}) });
   }
 
   /** True once the initial job list is known and no CLI job can be taking the lock. */
@@ -117,14 +150,18 @@ export class JobCenter {
   /** Submit an action. While a CLI job is unfinished or a click is still on its way, nothing
    *  is sent: the page points at the running job instead. A 409 busy from the bridge says
    *  the same with the id of the job that holds it. */
-  async submit(action: string, args: Record<string, unknown>): Promise<SubmitResult> {
+  async submit(action: string, args: Record<string, unknown>, repository?: string): Promise<SubmitResult> {
     const cli = action !== ENVIRONMENT_ACTION;
     if (cli && (this.state.active || this.state.submitting)) return { busy: this.state.active?.job_id ?? null };
     if (cli) this.set({ submitting: action });
     try {
-      const receipt = await api.submit(action, args);
+      const receipt = await api.submit(action, args, repository);
+      this.listVersion++;
       const job: Job = { job_id: receipt.job_id, action, state: receipt.state as Job['state'], exit_code: null, result: null, error: null, args };
-      this.watch(job);
+      // An explicit retry after reload can confirm an initially historical
+      // check. Refresh the reads once, without moving the old job to the front.
+      if (!cli && this.historicalChecks.delete(job.job_id)) this.set(this.completion());
+      else this.watch(job);
       return { job };
     } catch (e) {
       if (e instanceof ApiError && e.code === 'busy') {
@@ -168,9 +205,15 @@ export class JobCenter {
     this.schedule();
   }
 
+  private completion(count = 1): Pick<JobCenterState, 'generation' | 'settling'> {
+    if (this.settleTimer) clearTimeout(this.settleTimer);
+    this.settleTimer = setTimeout(() => { this.settleTimer = null; this.set({ settling: false }); }, 400);
+    return { generation: this.state.generation + count, settling: true };
+  }
+
   private publish(job: Job): void {
     const unfinished = isUnfinished(job);
-    const patch: Partial<JobCenterState> = {};
+    const patch: Partial<JobCenterState> = unfinished ? {} : this.completion();
     if (isCli(job)) {
       if (unfinished) patch.active = job;
       else if (this.state.active?.job_id === job.job_id) patch.active = null;
@@ -178,16 +221,12 @@ export class JobCenter {
       const provider = String((job.args as { provider?: string } | null | undefined)?.provider ?? job.job_id);
       const environment = { ...this.state.environment };
       if (unfinished) environment[provider] = job;
-      else delete environment[provider];
+      else if (environment[provider]?.job_id === job.job_id) delete environment[provider];
       patch.environment = environment;
     }
     const recent = [job, ...this.state.recent.filter((j) => j.job_id !== job.job_id)];
     patch.recent = recent;
     if (!unfinished) {
-      patch.generation = this.state.generation + 1;
-      patch.settling = true;
-      if (this.settleTimer) clearTimeout(this.settleTimer);
-      this.settleTimer = setTimeout(() => { this.settleTimer = null; this.set({ settling: false }); }, 400);
       this.watched.delete(job.job_id);
       this.finished.set(job.job_id, job);
       for (const resolve of this.waiters.get(job.job_id) ?? []) resolve(job);
@@ -197,10 +236,14 @@ export class JobCenter {
   }
 
   private schedule(): void {
-    if (this.timer || !this.watched.size) return;
+    if (this.polling || this.timer || !this.watched.size) return;
     this.timer = setTimeout(() => {
       this.timer = null;
-      void Promise.all([...this.watched.keys()].map((id) => this.pollOnce(id))).finally(() => this.schedule());
+      this.polling = true;
+      void Promise.all([...this.watched.keys()].map((id) => this.pollOnce(id))).finally(() => {
+        this.polling = false;
+        this.schedule();
+      });
     }, POLL_MS);
   }
 
@@ -208,6 +251,7 @@ export class JobCenter {
     try {
       const job = await api.job(jobId);
       const before = this.watched.get(jobId);
+      if (job.job_id !== jobId || this.finished.has(jobId) || (before && jobProgress[job.state] < jobProgress[before.state])) return;
       if (!before || before.state !== job.state) this.watch(job);
       else this.watched.set(jobId, job);
       for (const listener of this.pollListeners) listener(job);

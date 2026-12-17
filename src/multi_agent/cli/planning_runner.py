@@ -37,6 +37,7 @@ from multi_agent.core.events import (
     FailureCategory,
     ProcessExited,
 )
+from multi_agent.core.model_policy import require_flagship
 from multi_agent.core.planning import (
     PlanningAttempt,
     PlanningPhase,
@@ -726,6 +727,9 @@ async def _execute(
             _root_in_parent(state, database, directory)
             _ensure_no_unknown(store)
             _review_prerequisite(store, run_id, stage)
+            # A retry must not spend a frozen attempt on an unavailable workflow role.
+            request = state.planning_input.request_for(stage)
+            require_flagship(request.provider, request.model, request.effort)
             lease.check()
             prepared = prepare_planning_attempt(
                 store,

@@ -176,3 +176,123 @@ def test_leaf_revision_is_independently_reviewed_once(workflow, outcome, monkeyp
             helpers.git(workflow.repository, "show", f"{candidate}:frontend/banner.js")
             == "ready"
         )
+
+
+@pytest.mark.parametrize("template", ["v1", "v2"])
+def test_bound_revised_leaf_resumes_once_and_rechecks_the_rejection(
+    workflow, template, monkeypatch
+):
+    from dataclasses import replace
+
+    from multi_agent.cli.planning_evidence import bind_planning_task
+    from multi_agent.cli.task_context import (
+        _check_projected_handoff,
+        inspect_task_context,
+    )
+    from multi_agent.cli.workspaces import executor_lock
+    from multi_agent.core.planning import planning_json
+    from multi_agent.core.task_execution import prepared_for_task
+
+    path = "frontend/status.js"
+    card = {"id": "T-0293", "goal": "Update status", "write_scope": [path]}
+    prefix, stage, actor = _start_stage(workflow, [card])
+    leaf = (*prefix, "leaf", stage["stage_run_id"], card["id"])
+    helpers.configure(actor, decision="needs_revision")
+    rejected = helpers.successful(
+        *leaf,
+        "--implementation",
+        "claude-code",
+        "claude-sonnet-5-5",
+        "high",
+        "--review-only",
+        code=1,
+    )
+    card["goal"] = "Render the ready value"
+    helpers.configure(
+        workflow.base / "bin/codex-workflow-stage-delegate", split_cards=[card]
+    )
+    helpers.configure(actor, decision="ready")
+    revised = helpers.successful(*leaf, "--revise", "--review-only")
+    identifier = revised["planning_run_id"]
+    # Simulate a stop after binding, before a first implementation is reserved.
+    with ProjectStore(workflow.database) as store:
+        bind_planning_task(store, identifier, "bound", "before-dispatch")
+        assert not store.load_task("bound").attempts
+    helpers.configure(
+        actor,
+        role="implementation",
+        mode="bad-result",
+        task_hash=revised["planning"]["draft_projection"]["card_hash"],
+        writes={path: helpers.FIXED_BYTES.hex()},
+    )
+    first = helpers.successful(*leaf, "--implementation-template", template, code=1)
+    assert first["task_run_id"] == "bound" and first["implementation_attempt"] == 1
+    helpers.configure(actor, mode="success")
+    retry = helpers.successful(
+        *helpers.run_arguments(
+            workflow, identifier, actor, retry=True, directory="retry"
+        )
+    )
+    assert retry["task_run_id"] == "bound" and retry["verification"] == "verified"
+    assert helpers.successful(*leaf)["candidate"] == retry["candidate"]
+    with ProjectStore.open_readonly(workflow.database) as store:
+        first_attempt, last = store.load_task("bound").attempts
+        for attempt in (first_attempt, last):
+            assert attempt.request.prompt_template_version == (
+                "implementation-handoff-v2"
+                if template == "v2"
+                else "implementation-managed-v1"
+            )
+            prepared = prepared_for_task(attempt)
+            assert prepared.policy.timeout == 20
+            assert "Clarify the status" in prepared.prompt
+            assert card["goal"] in prepared.prompt
+            assert rejected["planning_run_id"] in prepared.prompt
+        provenance = store.load_task_provenance("bound")
+        _check_projected_handoff(store, provenance)
+        instruction, _, raw = provenance.planning_input.requirements.partition("\n")
+        for field, value in (
+            ("review_manifest_sha256", "a" * 64),
+            ("rejected_planning_run_id", identifier),
+            ("review_attempt", True),
+            ("review", {"decision": "ready"}),
+            ("unexpected", "extra"),
+            (None, None),
+        ):
+            wrapper = json.loads(raw)
+            if field:
+                wrapper["previous_review"][field] = value
+            else:
+                del wrapper["previous_review"]
+            changed = replace(
+                provenance.planning_input,
+                requirements=instruction + "\n" + planning_json(wrapper),
+            )
+            with pytest.raises(ValueError):
+                _check_projected_handoff(
+                    store, replace(provenance, planning_input=changed)
+                )
+        original = store.load_planning(rejected["planning_run_id"])
+        origin = store.leaf_revision_origin(
+            stage["stage_run_id"], card["id"], rejected["planning_run_id"]
+        )
+        for wrong_origin in (
+            (revised["leaf_revision"]["split_run_id"], origin[1], origin[2]),
+            (origin[0], "f" * 40, origin[2]),
+            (origin[0], origin[1], rejected["planning_run_id"]),
+        ):
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    store,
+                    "leaf_revision_origin",
+                    lambda *_, result=wrong_origin: result,
+                )
+                with pytest.raises(ValueError):
+                    _check_projected_handoff(store, provenance)
+        receipt = Path(original.current("review").reconciliation.log_path)
+        receipt.chmod(0o600)
+        receipt.write_bytes(b"changed rejection")
+        with pytest.raises(ValueError):
+            _check_projected_handoff(store, provenance)
+        with executor_lock(workflow.repository) as lease, pytest.raises(ValueError):
+            inspect_task_context(store, "bound", last.number, lease)

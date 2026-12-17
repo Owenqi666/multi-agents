@@ -1,5 +1,7 @@
 """Apply verified candidate trees through isolated Git plumbing."""
 
+from __future__ import annotations
+
 import os
 import socket
 import subprocess
@@ -134,7 +136,7 @@ def _prepare_ref_verification(channel: socket.socket, commands: bytes) -> None:
             break
         reply.extend(part)
     if reply != expected:
-        raise ValueError("Git did not confirm both reference locks")
+        raise ValueError("Git did not confirm the reference locks")
 
 
 def _close_ref_verification(
@@ -169,7 +171,16 @@ def verify_integration_refs(
             "acceptance requires a local target and a private candidate ref"
         )
     refs = ((target_ref, target_baseline), (candidate_ref, candidate_commit))
+    with _verify_refs(repository, refs):
+        yield
+
+
+@contextmanager
+def _verify_refs(repository: Path, refs: tuple[tuple[str, str], ...]) -> Iterator[None]:
+    """Keep the exact local targets and private pins locked without publishing changes."""
     for ref, commit in refs:
+        if not ref.startswith(("refs/heads/", "refs/multi-agent/")):
+            raise ValueError("expected a local target or private candidate reference")
         _full_ref(repository, ref)
         _oid(commit)
     commands = (
@@ -209,14 +220,14 @@ def verify_integration_refs(
                     f"Git reference verification failed: {detail or error}"
                 ) from error
             # Git's no-deref verify may accept a symbolic ref with a matching
-            # resolved OID. Check the exact direct refs while both are locked.
+            # resolved OID. Check the exact direct refs while they are locked.
             for ref, expected in refs:
                 if read_ref(repository, ref) != expected:
                     raise ValueError(
                         f"Git reference changed during verification: {ref}"
                     )
             if process.poll() is not None:
-                raise ValueError("Git reference locks were lost before acceptance")
+                raise ValueError("Git reference locks were lost before verification")
             yield
         finally:
             _close_ref_verification(process, channel)
@@ -233,22 +244,20 @@ class IntegrationGit:
     def __enter__(self) -> Self:
         if self._temporary is not None:
             raise ValueError("Git integration context is already active")
-        object_format = (
-            _git(self.repository, "rev-parse", "--show-object-format")
-            .stdout.decode("ascii")
-            .removesuffix("\n")
-        )
-        objects = (
-            _git(
-                self.repository,
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-path",
-                "objects",
-            )
-            .stdout.decode("utf-8")
-            .removesuffix("\n")
-        )
+        metadata = _git(
+            self.repository,
+            "rev-parse",
+            "--show-object-format",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ).stdout
+        # Only the first LF separates fields. The object path can contain newlines.
+        raw_format, _, raw_path = metadata.partition(b"\n")
+        object_format = raw_format.decode("ascii")
+        objects = Path(raw_path.decode("utf-8").removesuffix("\n"))
+        if not (object_format and raw_path.endswith(b"\n") and objects.is_absolute()):
+            raise ValueError("Git returned invalid integration metadata")
         temporary = TemporaryDirectory(prefix="multi-agent-integration-")
         try:
             _git(
@@ -263,7 +272,7 @@ class IntegrationGit:
             temporary.cleanup()
             raise
         self._temporary = temporary
-        self._objects = Path(objects)
+        self._objects = objects
         return self
 
     def __exit__(self, *_: object) -> None:

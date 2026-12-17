@@ -86,6 +86,8 @@ def owned_workspace(tmp_path):
 
 @pytest.fixture(autouse=True)
 def synthetic_environment(tmp_path, monkeypatch):
+    # Exercise the original synthetic Codex and Claude writer contracts.
+    monkeypatch.setenv("MULTI_AGENT_PROFILE", "legacy-v1")
     auth_home = tmp_path / "synthetic-auth"
     auth_home.mkdir(mode=0o700)
     auth = auth_home / "auth.json"
@@ -449,7 +451,7 @@ def test_implementation_runtime_environment_check_keeps_review_policy(
     adapter, _, capture = _runtime(tmp_path, monkeypatch, owned_workspace, "codex")
     environment = asyncio.run(adapter.check_environment())
     assert environment.logged_in is True
-    assert environment.models == ("model-1", "model-2")
+    assert environment.models == ("model-1", "gpt-6.3-astra", "model-2")
     records = _records(capture)
     policy = next(
         row["config"] for row in records if row["kind"] == "implementation-config"

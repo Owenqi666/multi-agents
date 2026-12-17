@@ -38,6 +38,8 @@ FIXTURES = Path(__file__).parents[1] / "fixtures" / "runtime"
 
 @pytest.fixture(autouse=True)
 def synthetic_codex_auth_and_fake_environment(tmp_path, monkeypatch):
+    # These fixtures reproduce the original multi-provider wire contracts.
+    monkeypatch.setenv("MULTI_AGENT_PROFILE", "legacy-v1")
     auth_home = tmp_path / "synthetic-codex-auth"
     auth_home.mkdir(mode=0o700)
     auth = auth_home / "auth.json"
@@ -197,10 +199,11 @@ def test_environment_is_explicit_and_preserves_catalog(tmp_path, monkeypatch, pr
         "codex-cli 0.169.0" if provider == "codex" else "fake-claude 1.0"
     )
     if provider == "codex":
-        assert first.models == ("model-1", "model-2")
+        assert first.models == ("model-1", "gpt-6.3-astra", "model-2")
         assert first.model_efforts == {
             "model-1": ("high", "low"),
             "model-2": ("high", "low"),
+            "gpt-6.3-astra": ("ultra",),
         }
         assert '"method": "turn/start"' not in capture.read_text()
     else:

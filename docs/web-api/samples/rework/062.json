@@ -673,6 +673,7 @@
     ],
     "acceptance": null,
     "rework": null,
+    "rework_parent_id": null,
     "superseded_by": null
   },
   "artifacts": [

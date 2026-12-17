@@ -7,12 +7,13 @@ import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { useJobs } from '../api/jobs';
 import { useRead } from '../api/reads';
-import { ApiError, errorText } from '../api/transport';
+import { ApiError, errorText, UnrecordedRead } from '../api/transport';
 import type { Onboarding, OnboardingProvider } from '../api/types';
 import { shortId, timeText } from '../app/labels';
 import { Link, to } from '../app/router';
 import { ActionButton } from '../components/Action';
 import { Badge, type BadgeTone } from '../components/Badge';
+import { recordingGap } from '../components/ReadNote';
 import { tx } from '../i18n';
 import { Facts, Section } from './common';
 
@@ -21,12 +22,6 @@ const SETTLE_MS = 400;
 /** The service could not resolve the baseline to a commit (a typo, an unknown branch). */
 export const unresolved = (error: unknown): error is ApiError => error instanceof ApiError && error.code === 'invalid_request';
 
-interface Checked {
-  /** The baseline the check was asked for; null means HEAD. */
-  query: string | null;
-  value: Onboarding | null;
-}
-
 export interface OnboardingRead {
   /** The check for the baseline now in the form; null while it is being read. */
   check: Onboarding | null;
@@ -34,6 +29,7 @@ export interface OnboardingRead {
   error: unknown;
   /** The service has no setup check (an older service, or the recorded demo). */
   unavailable: boolean;
+  unrecorded?: UnrecordedRead;
   reload: () => void;
 }
 
@@ -61,26 +57,26 @@ export function useOnboarding(baseline: string, head: string | null): Onboarding
     return () => clearTimeout(timer);
   }, [wanted, settled]);
   const query = settled && settled !== head ? settled : null;
-  // An error belongs to the baseline it was asked for; it is never shown for the next one.
-  const [failure, setFailure] = useState<{ query: string | null; error: unknown } | null>(null);
-  const read = useRead<Checked>(`onboarding/${query ?? ''}`, async () => {
-    try {
-      const value = normalize(await api.onboarding(query));
-      setFailure((f) => (f?.query === query ? null : f));
-      return { query, value };
-    } catch (error) {
-      setFailure({ query, error });
-      throw error;
+  // Keep the selected SHA in the cache key even when the initial request uses HEAD.
+  const key = `onboarding/${query === null ? 'head' : 'ref'}/${settled}`;
+  const read = useRead(key, async () => {
+    let value = normalize(await api.onboarding(query));
+    // A commit made while the form is open can move HEAD without changing the form.
+    if (query === null && settled && value && value.baseline !== settled) {
+      value = normalize(await api.onboarding(settled));
     }
+    return { value };
   }, { locking: false });
-  const current = wanted === settled && read.data?.query === query;
-  const failed = wanted === settled && failure?.query === query ? failure.error : null;
+  // useRead discards superseded replies, including failures of a previous recheck.
+  const current = wanted === settled;
+  const failed = current ? read.error : null;
   const missing = failed instanceof ApiError && failed.status === 404;
   return {
-    check: current ? read.data!.value : null,
+    check: current ? read.data?.value ?? null : null,
     loading: !current || read.loading,
     error: missing ? null : failed,
-    unavailable: missing || (current && read.data!.value === null),
+    unavailable: missing || (current && read.data?.value === null),
+    unrecorded: failed instanceof UnrecordedRead ? failed : undefined,
     reload: read.reload,
   };
 }
@@ -112,13 +108,13 @@ function stepText(step: { kind: string; provider?: string }, check: Onboarding):
   }
   switch (step.kind) {
     case 'commit_baseline': return tx('仓库还没有提交。先在仓库里提交一次，作为基线。');
-    case 'add_rules': return tx('这个基线里没有 {0}。复制下面的模板，在你的仓库里审阅并提交，再回来重新检查这个基线。', path);
-    case 'fix_rules': return tx('这个基线里的 {0} 无效。按上面的错误修正并提交，再重新检查。', path);
+    case 'add_rules': return tx('这个基线里没有 {0}。可以用下面的模板在目标仓库中添加规则。', path);
+    case 'fix_rules': return tx('这个基线里的 {0} 无效。请按上面的错误修正并提交，再选择新提交。', path);
     case 'register_commands': return tx('规则里还没有登记测试命令。登记并提交后，任务才能引用它们。');
     case 'install_cli': return tx('找不到 {0} 的命令行程序。要用它的模型，先安装。', name);
     case 'check_provider': return tx('还没有确认 {0} 的登录。要用它的模型，先检查一次。', name);
     case 'sign_in': return tx('{0} 还没有登录。要用它的模型，先在终端登录，再重新检查。', name);
-    case 'create_goal': return tx('现在就可以写下目标并直接确认原文；规则和登录可以之后再补。');
+    case 'create_goal': return tx('无需登录或添加规则即可直接确认原文。确认后，目标的基线提交就固定了。');
     default: return step.kind;
   }
 }
@@ -157,7 +153,7 @@ function Template({ text, path, open, onRecheck }: { text: string; path: string;
   return (
     <details className="raw" open={open ? true : undefined}>
       <summary>{tx('规则文件模板')}</summary>
-      <p className="section-note wide">{tx('模板是 Python unittest 的例子，命令和模型换成适合你仓库的。工作台不会替你写文件：复制后在自己的仓库里审阅、保存为 {0} 并提交，再回来重新检查对应的基线。', path)}</p>
+      <p className="section-note wide">{tx('模板使用 Python unittest。按项目需要调整测试命令，保存为 {0} 并提交。要检查新规则，请将新提交的 SHA 填入「基线提交」。', path)}</p>
       <pre role="region" aria-label={tx('规则文件模板')} tabIndex={0}>{text}</pre>
       <div className="form-actions">
         <button type="button" className="btn small" onClick={() => void copy()}>{tx('复制模板')}</button>
@@ -172,7 +168,10 @@ function Template({ text, path, open, onRecheck }: { text: string; path: string;
 
 export function OnboardingPanel({ read }: { read: OnboardingRead }) {
   const { check, loading, error, reload } = read;
-  if (read.unavailable) return null;
+  if (read.unavailable) {
+    const gap = recordingGap(read.unrecorded, tx('检查接入'));
+    return gap && <Section title={tx('检查接入')}>{gap}</Section>;
+  }
   return (
     <Section title={tx('检查接入')} note={tx('按上面选中的基线检查：规则文件和测试命令从那个提交里读。只读，不写文件，也不启动模型。')}>
       {error ? <p className="stale-note problem">{tx('这个基线检查不了：{0}', errorText(error))}{unresolved(error) ? ` ${error.message}` : ''}</p> : null}

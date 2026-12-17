@@ -23,18 +23,6 @@ def fixture(root, scenario):
     # Keep real registration and capture. Give the log a known second page.
     amount_test = "assert Path('backend/amount.py').read_text() == 'AMOUNT = 1\\n'\n"
     if scenario == "claim":
-        rules_path = repo / ".multi-agent" / "rules.yaml"
-        rules = json.loads(rules_path.read_text())
-        frontend = next(
-            rule for rule in rules["implementation"] if "frontend/**" in rule["paths"]
-        )
-        frontend["paths"] = [runtime.BANNER]
-        frontend["allowed_models"] = [frontend["default_model"], "claude-opus-5-5"]
-        codex = next(
-            rule for rule in rules["implementation"] if rule["provider"] == "codex"
-        )
-        codex["paths"].append(runtime.STATUS)
-        rules_path.write_text(json.dumps(rules, indent=2) + "\n")
         amount_test = "assert Path('artifact.bin').read_text().startswith('export const status')\n"
     (repo / "checks" / "test.py").write_text(
         "from pathlib import Path\n"
@@ -127,7 +115,7 @@ def offline_response(root, scenario, provider, prompt):
     if (targets := Path("confirmation-targets.json")).is_file():
         frozen = Path("review-input.json").read_bytes()
         marker = root / "runtime" / f"confirm-{sha256(frozen).hexdigest()}"
-        if provider == "claude":
+        if runtime.review_seat(prompt, provider) == 2:
             try:
                 marker.touch(exist_ok=False)
             except FileExistsError:

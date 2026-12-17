@@ -1,7 +1,6 @@
 """Launch a disposable workbench backed by real Git and synthetic model CLIs."""
 
 import argparse
-import os
 import select
 import signal
 import subprocess
@@ -13,36 +12,7 @@ from urllib.parse import urlsplit
 
 from fake_runtime import install_transports
 from offline_fixture import SCENARIOS, create_fixture
-
-
-def _signal(pid, number):
-    try:
-        os.kill(pid, number)
-    except ProcessLookupError:
-        pass
-
-
-def _hard_stop(process):
-    # Product jobs and model runtimes start new process groups. Freezing the
-    # service first also prevents an exiting job from recording a terminal state.
-    descendants = {process.pid}
-    _signal(process.pid, signal.SIGSTOP)
-    while True:
-        rows = subprocess.check_output(
-            ["/bin/ps", "-axo", "pid=,ppid="], text=True, stdin=subprocess.DEVNULL
-        )
-        parents = [tuple(map(int, row.split())) for row in rows.splitlines()]
-        children = {pid for pid, parent in parents if parent in descendants}
-        new = children - descendants
-        if not new:
-            break
-        for pid in new:
-            _signal(pid, signal.SIGSTOP)
-        descendants.update(new)
-    for pid in descendants - {process.pid}:
-        _signal(pid, signal.SIGKILL)
-    _signal(process.pid, signal.SIGKILL)
-    process.wait(timeout=10)
+from offline_processes import hard_stop as _hard_stop
 
 
 def _stop(process, *, hard):

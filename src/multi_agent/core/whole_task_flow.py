@@ -58,30 +58,140 @@ def specialist_failure(
 
 
 def selected_verification_passed(review: View) -> bool:
-    selected = review.get("selected_public_tests") or {}
+    selected = review.get("selected_public_tests")
+    if selected is None:
+        return True
+    if not isinstance(selected, dict):
+        return False
+    statuses = selected.get("plan_statuses")
     # An unregistered proposal adds no required execution. The reviewer still judges its coverage.
+    if statuses == {}:
+        return selected.get("status") == "unverified"
     return (
-        selected.get("plan_statuses") == {}
-        or selected.get("status", "passed") == "passed"
+        selected.get("status") == "passed"
+        and isinstance(statuses, dict)
+        and all(status == "passed" for status in statuses.values())
     )
 
 
+type Registration = tuple[int, View]
+
+
+def selection_history(
+    attempts: list[View],
+    measured_after: dict[int, list[tuple[str, str]]],
+    *,
+    measurement_details: dict[tuple[int, str], View] | None = None,
+) -> tuple[list[Registration], list[Registration], list[View]]:
+    """Keep one active registration per input, and retire only the referenced generation."""
+    failed: set[str] = set()
+    latest: dict[str, str] = {}
+    evidence: dict[str, View | None] = {}
+
+    def record_measurements(delivery: int) -> None:
+        for plan, status in measured_after.get(delivery, ()):
+            latest[plan] = status
+            if measurement_details is not None:
+                evidence[plan] = measurement_details.get((delivery, plan))
+            if status == "failed":
+                failed.add(plan)
+
+    record_measurements(0)  # Older reviews did not record the delivery attempt.
+    active: dict[str, Registration] = {}
+    ids: dict[tuple[int, str], Registration] = {}
+    superseded = []
+    decisions = []
+    for turn in attempts:
+        attempt = turn["attempt"]
+        for ref in turn.get("selected_requests", ()):
+            key = (attempt, ref["request_id"])
+            if ref.get("kind") == "rejected_public_selection":
+                ids[key] = (attempt, ref)
+                continue
+            replacement = ref["plan"]
+            if ref["observed_status"] == "failed":
+                failed.add(replacement)
+            # A registration after retirement starts a new obligation. A correction
+            # naming the old request must never retire the new one.
+            registration = active.setdefault(replacement, (attempt, ref))
+            correction = ref.get("replaces_unverified")
+            if correction:
+                old = ids.get((correction["attempt"], correction["request_id"]))
+                target = old[1]["plan"] if old else None
+                rejected_target = bool(
+                    old and old[1].get("kind") == "rejected_public_selection"
+                )
+                applies = rejected_target
+                prior = None
+                if (
+                    old
+                    and isinstance(target, str)
+                    and not rejected_target
+                    and active.get(target) is old
+                    and target not in failed
+                    and replacement != target
+                    and latest.get(target, old[1]["observed_status"]) == "unverified"
+                ):
+                    applies = True
+                    superseded.append(active.pop(target))
+                    latest.pop(target, None)
+                    # The same plan may be registered again after retirement.
+                    # Preserve only the measurement used for this decision.
+                    prior = evidence.pop(target, None)
+                decisions.append(
+                    {
+                        "requested_by_attempt": attempt,
+                        "requested_by": ref["request_id"],
+                        "target": correction,
+                        "target_plan": target,
+                        "replacement_plan": replacement,
+                        "applied": applies,
+                        "target_kind": "rejected_public_selection"
+                        if rejected_target
+                        else "registered_selection"
+                        if old
+                        else "unknown",
+                        **(
+                            {
+                                "effect": "Documents the rejected request; no registered check was removed."
+                            }
+                            if rejected_target
+                            else {}
+                        ),
+                    }
+                )
+                if prior is not None:
+                    decisions[-1]["prior_measurement"] = prior
+            ids[key] = registration
+        record_measurements(attempt)
+    return list(active.values()), superseded, decisions
+
+
 def selected_evidence_key(attempts: list[View]) -> list[str]:
-    """Identify new selections and explicit corrections independently of incidental timestamps."""
+    """Ignore retries and timestamps, but notice checks reselected after retirement."""
     keys = set()
-    original: dict[tuple[int, str], str] = {}
     for attempt in attempts:
         for ref in attempt.get("selected_requests", ()):
-            plan = ref["plan"]
-            keys.add(plan)
+            keys.add(ref["plan"])
             if ref["observed_status"] == "failed":
-                keys.add("observed-failure:" + plan)
-            if change := ref.get("replaces_unverified"):
-                target = original.get((change["attempt"], change["request_id"]))
-                if target and target != plan:
-                    keys.add(f"replace:{target}:{plan}")
-            original[(attempt["attempt"], ref["request_id"])] = plan
+                keys.add("observed-failure:" + ref["plan"])
+    active, retired, corrections = selection_history(attempts, {})
+    for change in corrections:
+        target = change["target_plan"]
+        plan = change["replacement_plan"]
+        if target and target != plan:
+            keys.add(f"replace:{target}:{plan}")
+    earlier = {ref["plan"] for _, ref in retired}
+    for _, ref in active:
+        if ref["plan"] in earlier:
+            keys.add("reselected:" + ref["plan"])
     return sorted(keys)
+
+
+def support_questions(attempt: View) -> list[str]:
+    """Use the same ordered questions when resuming an interrupted handoff."""
+    questions = dict.fromkeys(q.strip() for q in attempt.get("support_requests", []))
+    return [q for q in questions if q]
 
 
 def run_owner_flow(
@@ -94,6 +204,7 @@ def run_owner_flow(
     tree_of: Callable[[str], str],
     validate_progress: Callable[[str, str], None],
     start: str | None = None,
+    selection_key: Callable[[list[View]], list[str]] = selected_evidence_key,
 ) -> str:
     """Keep one accountable owner and publish only its explicit, whole-problem deliveries."""
     current = start or baseline
@@ -132,7 +243,7 @@ def run_owner_flow(
                 raise ValueError("Whole-task delivery contains no implementation")
             review_input = (
                 tree_of(current),
-                frozenset(selected_evidence_key(view["attempts"])),
+                frozenset(selection_key(view["attempts"])),
             )
             if review_input in reviewed_inputs:
                 break
@@ -141,10 +252,7 @@ def run_owner_flow(
             reviewed_inputs.add(review_input)
 
         # A request is meaningful only on its own candidate. Never feed an old answer as fresh evidence.
-        questions = dict.fromkeys(
-            q.strip() for q in attempt.get("support_requests", [])
-        )
-        fresh = [q for q in questions if q and (current, q) not in requested]
+        fresh = [q for q in support_questions(attempt) if (current, q) not in requested]
         answer = None
         if (
             fresh

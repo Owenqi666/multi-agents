@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -13,12 +14,17 @@ from multi_agent.core.integration import IntegrationCandidate, IntegrationRecord
 from multi_agent.core.integration_rework import IntegrationReworkRequest
 from multi_agent.core.integration_rework_execution import IntegrationReworkOutcome
 from multi_agent.core.integration_verification import IntegrationReviewLink
+from multi_agent.core.model_policy import require_flagship
 from multi_agent.core.review_input import measured_repair_checks
 from multi_agent.core.state import Disposition
 from multi_agent.core.task_execution import task_execution_hash, task_execution_value
-from multi_agent.store.integration_store import IntegrationStore
+from multi_agent.store.integration_store import (
+    IntegrationStore,
+    integration_review_directory,
+)
 
 from . import runner
+from .acceptance_evidence import current_command_witnesses
 from .integration_cli import _candidate_ref, _view, inspect_integration_candidate
 from .integration_git import IntegrationGit, verify_integration_refs
 from .integration_review import (
@@ -34,7 +40,6 @@ from .integration_verification import (
     _check_target,
     _current_review,
     _current_test,
-    _review_directory,
     _review_input,
     run_integration_review_cycle,
     run_integration_test_cycle,
@@ -45,22 +50,31 @@ from .task_test_context import check_task_test_launch_owners
 from .workspaces import ExecutorLease
 
 _REFUSALS = (ValueError, TypeError, OSError, KeyError, sqlite3.Error)
-_UNRESOLVED = {
-    "confirmation_round_incomplete",
-    "confirmation_targets_unanswered",
-    "blocking_confirmation_unresolved",
-}
 
 
 def check_confirmation_decisions(
     store: IntegrationStore, record: IntegrationRecord
 ) -> None:
-    for round_id in store.candidate_confirmed_reviews(record):
-        review = runner.view_round(store, round_id)
-        if _UNRESOLVED.intersection(review["assessment"]["reasons"]):
-            raise ValueError(
-                f"integration confirmation for {round_id} still requires resolution"
-            )
+    store.require_confirmation_decisions(record)
+
+
+def rework_checks(
+    packet: dict[str, Any] | None,
+    findings: tuple[dict[str, Any], ...],
+    *,
+    required: bool,
+) -> list[Mapping[str, Any]] | None:
+    """Apply the same finding and control requirements before offering or reserving repair."""
+    if packet is None and not required:
+        return None
+    checks = measured_repair_checks(
+        packet or {}, (item["finding"] for item in findings)
+    )
+    if not checks:
+        raise ValueError(
+            "rework needs a finding-bound measured public counterexample and passing controls"
+        )
+    return checks
 
 
 def _stop_result(status: str, detail: str) -> tuple[dict[str, Any], int]:
@@ -71,7 +85,7 @@ def rework_directories(
     link: IntegrationReviewLink, database: _Database, lease: ExecutorLease
 ) -> tuple[Path, Path, Path, Path]:
     """Check the original review directory and the three fresh execution paths."""
-    directory = _review_directory(link)
+    directory = integration_review_directory(link)
     runtime, test, review = (
         _new_root(directory.with_name(directory.name + suffix), database, lease)
         for suffix in ("-rework", "-retest", "-rereview")
@@ -133,18 +147,16 @@ def _run_integration_rework(
 
                 runner.ensure_external(behavior_evidence, source)
                 packet = read_behavior_evidence(behavior_evidence, parent.commit)
-            if (
-                packet is not None
-                or continue_current
-                or source.acceptance_evidence is not None
-            ):
-                checks = measured_repair_checks(
-                    packet or {}, (item["finding"] for item in findings)
+            if not current_command_witnesses(packet, source):
+                raise ValueError(
+                    "behavior observations differ from the current test commands"
                 )
-                if not checks:
-                    raise ValueError(
-                        "rework needs a finding-bound measured public counterexample and passing controls"
-                    )
+            checks = rework_checks(
+                packet,
+                findings,
+                required=continue_current or source.acceptance_evidence is not None,
+            )
+            if checks is not None:
                 dispatch_findings = (
                     *findings,
                     {
@@ -163,6 +175,12 @@ def _run_integration_rework(
             actor = prepare_integration_rework_actor(store, member)
             review_settings = runner.metadata_for(store, link.round_id)
             seats = tuple(seat.config for seat in store.load_round(link.round_id).seats)
+            # The one repair slot belongs to the whole lineage, including a retry.
+            choice = actor.decision.choice
+            require_flagship(choice.provider, choice.model, choice.effort)
+            if not defer_review:
+                for seat in seats:
+                    require_flagship(seat.provider, seat.model, seat.effort)
             check_task_launch_owners(store, lease)
             check_task_test_launch_owners(store, lease)
             request = IntegrationReworkRequest(
@@ -284,6 +302,8 @@ def _run_integration_rework(
             new_attempt,
             new_source,
             review_dir,
+            lease=lease,
+            database=database,
             seats=seats,
             timeout=review_settings["timeout"],
             grace=review_settings["grace"],
@@ -306,7 +326,13 @@ def maybe_rework_integration(
     code: int,
 ) -> tuple[dict[str, Any], int]:
     assessment = result["review"]["assessment"]
-    if code == 130 or not link.auto_rework or assessment["status"] != "needs_rework":
+    if (
+        code == 130
+        or not link.auto_rework
+        or not result["review"]["source_current"]
+        or result["review"]["verification"] != "verified"
+        or assessment["status"] != "needs_rework"
+    ):
         return result, code
     reworked, code = _run_integration_rework(
         store, lease, record, database, link.round_id

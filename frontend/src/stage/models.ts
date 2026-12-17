@@ -54,7 +54,7 @@ export function reportedFull(reported: string | null): string {
 export function toneFor(reported: string | null, requested: string | null, provider: string | null): Tone {
   const parsed = parseModel(reported) ?? parseModel(requested);
   if (parsed) return parsed.tone;
-  if (provider === 'codex') return 'sol';
+  if (provider === 'codex') return 'astra';
   if (provider === 'claude' || provider === 'claude-code') return 'opus';
   return 'unknown';
 }

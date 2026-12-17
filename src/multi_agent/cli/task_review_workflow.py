@@ -185,6 +185,14 @@ def continue_task_review(
             return _finish(
                 result, workflow, "not_needed", "The current candidate is ready.", 0
             )
+        if unresolved := result.get("unresolved_confirmation_review_id"):
+            return _finish(
+                result,
+                workflow,
+                "refused",
+                f"Review {unresolved} still has an unresolved cross-confirmation on this candidate.",
+                1,
+            )
         if (
             not result["source_current"]
             or result["verification"] != "verified"

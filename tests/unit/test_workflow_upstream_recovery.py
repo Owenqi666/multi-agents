@@ -9,6 +9,9 @@ from types import SimpleNamespace
 import pytest
 import test_project_cli as project_cli
 
+synthetic_codex_auth_and_fake_environment = (
+    project_cli.synthetic_codex_auth_and_fake_environment
+)
 document = project_cli.document
 project = project_cli.project
 
@@ -217,6 +220,7 @@ def test_real_project_revise_preserves_failed_parent_and_rebinds_downstream(
 ):
     from workbench import Workbench
 
+    monkeypatch.delenv("MULTI_AGENT_PROFILE", raising=False)
     repo, initial, data, _, _ = project
     document["stages"] = document["stages"][:2]
     goal = project_cli._confirm(capsys, project)
@@ -227,11 +231,11 @@ def test_real_project_revise_preserves_failed_parent_and_rebinds_downstream(
         "plan",
         goal["goal_id"],
         "--planner",
-        "claude",
-        "requested-claude",
-        "high",
-        "--claude-bin",
-        project_cli._planner(tmp_path, "claude"),
+        "codex",
+        "gpt-6.3-astra",
+        "ultra",
+        "--codex-bin",
+        project_cli._planner(tmp_path, "codex"),
     )
 
     def commit(path, content):
@@ -259,7 +263,11 @@ def test_real_project_revise_preserves_failed_parent_and_rebinds_downstream(
         "stage_id": "ingest",
         "baseline": initial,
         "integration_id": "accepted-parent",
-        "acceptance": {"candidate": {"commit": accepted}, "target_baseline": initial},
+        "acceptance": {
+            "candidate": {"commit": accepted},
+            "target_baseline": initial,
+            "review_round_id": "upstream-round",
+        },
     }
     downstream = {
         "stage_id": "classify",
@@ -291,6 +299,7 @@ def test_real_project_revise_preserves_failed_parent_and_rebinds_downstream(
                 "integration_id": value,
                 "verification": "verified",
                 "acceptance": upstream["acceptance"],
+                "reviews": [{"round_id": "upstream-round", "verification": "verified"}],
                 "candidate": {"commit": accepted},
                 "members": [member("first-parser", ["core/**"])],
             }
@@ -335,11 +344,18 @@ def test_real_project_revise_preserves_failed_parent_and_rebinds_downstream(
             acceptance={
                 "candidate": {"commit": result},
                 "target_baseline": entry["baseline"],
+                "review_round_id": f"review-{len(stage_calls)}",
             },
         )
         accepted_records[entry["integration_id"]] = {
             "verification": "verified",
             "acceptance": entry["acceptance"],
+            "reviews": [
+                {
+                    "round_id": entry["acceptance"]["review_round_id"],
+                    "verification": "verified",
+                }
+            ],
         }
         stage_calls.append((entry["stage_id"], result))
         return result

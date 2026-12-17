@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
 import { setTransport } from '../api/client';
 import { jobs } from '../api/jobs';
@@ -7,13 +7,11 @@ import type { WholeTaskOwner } from '../api/types';
 import { GoalPage } from '../pages/ProjectPages';
 import { WholeTaskOwnerPanel } from '../pages/WholeTaskOwnerPanel';
 import { fakeTransport } from './fake';
+import { renderWithReadyWorkspace } from './ready-workspace';
 
-const author = { provider: 'codex', model: 'gpt-6.2-sol', effort: 'high' };
-const independent = { provider: 'claude', model: 'claude-opus-5-5', effort: 'max' };
-const models = [
-  { family: 'Sol', model: author.model, provider: 'codex', efforts: ['high', 'ultra'] },
-  { family: 'Opus', model: independent.model, provider: 'claude', efforts: ['high', 'max'] },
-];
+const author = { provider: 'codex', model: 'gpt-6.3-astra', effort: 'ultra' };
+const independent = { ...author };
+const models = [{ family: 'Astra', model: author.model, provider: 'codex', efforts: ['ultra'] }];
 const goalId = 'goal-owner';
 const candidate = 'b'.repeat(40);
 const old = 'a'.repeat(40);
@@ -26,14 +24,14 @@ async function show(owner: WholeTaskOwner) {
   setTransport(fakeTransport({
     '/jobs': { items: [] },
     '/jobs/owner-job': { job_id: 'owner-job', state: 'finished', exit_code: 0, result: {} },
-    '/workspace': { read_only: false, presets: { roles: ['implementation', 'review'].map((id) => ({ id, candidates: models })) } },
+    '/workspace': { read_only: false, presets: { roles: ['implementation', 'review', 'advisor'].map((id) => ({ id, candidates: models })) } },
     [`/resources/goal/${goalId}`]: (query: Query | undefined) => ({
       data: { goal_id: goalId, project_id: 'project-1', confirmed_goal: 'Implement the original goal', owner: query?.owner === '1' ? owner : null },
       artifacts: [],
     }),
   }, { '/jobs': post }));
   await jobs.init();
-  render(<GoalPage id={goalId} />);
+  await renderWithReadyWorkspace(<GoalPage id={goalId} />);
   await screen.findByRole('heading', { name: '整题工作区' });
   return post;
 }
@@ -49,6 +47,16 @@ it('starts from a confirmed goal before a plan exists', async () => {
   await jobs.waitFor('owner-job');
 });
 
+it('uses separate owner, advisor and independent review roles on the same model', async () => {
+  const post = await show({ ...record, candidate: null, implementation: null, status: 'not_started' });
+  fireEvent.click(screen.getByLabelText('负责人请求协助时调用顾问'));
+  fireEvent.click(screen.getByRole('button', { name: '运行整题工作流' }));
+  await waitFor(() => expect(post).toHaveBeenCalledWith({
+    action: 'project.owner.work', args: { goal_id: goalId, implementation: author, seat: independent, advisor: author, timeout: 3600 },
+  }));
+  await jobs.waitFor('owner-job');
+});
+
 it('shows an unsigned candidate, drops stale evidence and routes revision back to the owner', async () => {
   const post = await show({ ...record, review: { candidate: old, seat: independent, outcome: 'approved', summary: 'old decision', findings: [] },
     public_evidence: { candidate: old, text: 'old tests' } });
@@ -56,8 +64,7 @@ it('shows an unsigned candidate, drops stale evidence and routes revision back t
   expect(screen.getByText('尚未独审')).toBeTruthy();
   expect(screen.queryByText('old tests')).toBeNull();
   expect(screen.queryByText('old decision')).toBeNull();
-  const picker = screen.getByRole('combobox', { name: '独立审核：模型' });
-  expect(within(picker).queryByRole('option', { name: /Sol/ })).toBeNull();
+  expect(screen.getByRole('group', { name: '独立审核' }).textContent).toContain('gpt-6.3-astra · ultra');
   fireEvent.change(screen.getByLabelText('给负责人的补充说明'), { target: { value: 'Cover the boundary case' } });
   const revise = screen.getByRole('button', { name: '继续整题实施' }) as HTMLButtonElement;
   await waitFor(() => expect(revise.disabled).toBe(false));
@@ -76,7 +83,7 @@ it('submits the whole workflow with the selected reviewer, live checkpoint and w
   fireEvent.click(run);
   await waitFor(() => expect(post).toHaveBeenCalledWith({
     action: 'project.owner.work', args: { goal_id: goalId, candidate: old,
-      seat: { ...independent, effort: 'high' }, timeout: 3600 },
+      seat: independent, timeout: 3600 },
   }));
   await jobs.waitFor('owner-job');
 });
@@ -97,4 +104,13 @@ it('keeps typed feedback tied to the exact implementation checkpoint or review c
   page.rerender(panel({ ...record, candidate: old, checkpoint_candidate: old }));
   expect(reviewInput.value).toBe('');
   expect(budget.value).toBe('25');
+});
+
+it('preserves an old owner and only enables fresh Astra review of its candidate', async () => {
+  await show({ ...record, implementation: { ...author, effort: 'high' } });
+  expect(screen.getByText('gpt-6.3-astra · high')).toBeTruthy();
+  const button = (name: string) => screen.getByRole('button', { name }) as HTMLButtonElement;
+  await waitFor(() => expect(button('审核当前整题候选').disabled).toBe(false));
+  expect(button('继续整题实施').disabled).toBe(true);
+  expect(button('运行整题工作流').disabled).toBe(true);
 });

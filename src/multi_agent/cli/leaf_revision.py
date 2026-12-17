@@ -5,19 +5,26 @@ import json
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
-from multi_agent.core.planning import PlanningPhase, planning_json
+from multi_agent.core.planning import (
+    PlanningAttempt,
+    PlanningInput,
+    PlanningPhase,
+    ProjectedPlanningProvenance,
+    planning_json,
+)
 from multi_agent.core.planning_execution import prepared_for
 from multi_agent.core.project_plan import StageRun
+from multi_agent.store.planning_store import PlanningStore
 from multi_agent.store.project_store import ProjectStore
 
 from .planning_evidence import (
-    inspect_planning_execution,
     inspect_project_split,
-    inspect_projected_draft,
+    split_entry_hash,
 )
-from .planning_inputs import parse_planning_review, validate_planning_input
+from .planning_inputs import validate_planning_input
 from .planning_runner import execute_planning_attempt
 
 
@@ -25,47 +32,54 @@ class LeafRevisionRejected(ValueError):
     """The replacement split did not produce a usable change to the selected leaf."""
 
 
-async def revise_leaf_split(
-    store: ProjectStore,
-    database: Path,
-    stage: StageRun,
-    repo: Path,
+def _revision_input(
+    store: PlanningStore,
+    stage_run_id: str,
+    parent_id: str,
+    stage_baseline: str,
     card_id: str,
     rejected_id: str,
-    stop: asyncio.Event,
-) -> str | None:
+    *,
+    current: bool,
+) -> tuple[PlanningAttempt, PlanningInput, dict[str, Any]]:
+    """Rebuild the split request from the original stage and the sealed rejection."""
+    from .continued_member import (
+        handoff_evidence,
+        rejected_leaf_feedback,
+        repair_contract,
+    )
+
     rejected = store.load_planning(rejected_id)
-    card = rejected.card
-    review = rejected.current("review")
+    card, prior = rejected.card, rejected.projection
+    continued = store.continued_member(stage_run_id)
+    split_id = continued["split_run_id"] if continued else parent_id
     if (
         rejected.phase != PlanningPhase.REVISION_REQUIRED
         or card is None
-        or review is None
-        or not review.usable
-        or rejected.bound_task_run_id is not None
+        or card.id != card_id
+        or prior is None
+        or prior.stage_run_id != stage_run_id
+        or prior.split_run_id != split_id
     ):
-        raise ValueError(
-            "only a verified needs_revision review on an unbound leaf can be revised"
-        )
-    inspect_projected_draft(store, rejected_id, rejected)
-    manifest = inspect_planning_execution(store, rejected_id, "review", review.number)
-    decision = parse_planning_review(planning_json(review.runtime.result), card)
-    if decision != rejected.review_artifact or decision.decision != "needs_revision":
-        raise ValueError(
-            "the rejected leaf review differs from its verified native evidence"
-        )
-    from .continued_member import handoff_evidence, launch_policy, repair_contract
-
-    continued = store.continued_member(stage.stage_run_id)
-    original, cards, _ = inspect_project_split(
-        store, continued["split_run_id"] if continued else stage.planning_run_id
-    )
+        raise ValueError("the registered rejection is not from this stage and leaf")
+    feedback = rejected_leaf_feedback(store, rejected_id, validate_current=current)
+    original, cards, manifest = inspect_project_split(store, split_id)
+    index = prior.entry_index
+    frozen = rejected.planning_input.frozen_rules
+    if (
+        prior.split_attempt != original.number
+        or prior.split_manifest_sha256 != manifest.sha256
+        or not 0 <= index < len(cards)
+        or prior.entry_hash != split_entry_hash(original, index)
+        or prior.card_hash != card.task_hash
+        or replace(cards[index], baseline_commit=frozen.baseline_commit) != card
+    ):
+        raise ValueError("rejected leaf differs from its original verified split")
     if continued:
         cards = (card,)
-    parent = store.load_planning_input(stage.planning_run_id)
+    parent = store.load_planning_input(parent_id)
     context = json.loads(parent.requirements.partition("\n")[2])
-    frozen = rejected.planning_input.frozen_rules
-    context["original_stage_execution_baseline"] = stage.execution_baseline
+    context["original_stage_execution_baseline"] = stage_baseline
     context["execution_baseline"] = frozen.baseline_commit
     context["leaf_revision"] = {
         "card_id": card_id,
@@ -74,10 +88,7 @@ async def revise_leaf_split(
             for entry in cards
         ],
         "rejected_card": card.to_dict(),
-        "review": decision,
-        "rejected_planning_run_id": rejected_id,
-        "review_attempt": review.number,
-        "review_manifest_sha256": manifest.sha256,
+        **feedback,
     }
     direction = (
         "Address only the latest independent rejection with a bounded clarification on the original reviewed card. "
@@ -99,6 +110,86 @@ async def revise_leaf_split(
         requirements=direction + "\n" + planning_json(context),
     )
     validate_planning_input(value, configured_roles=True)
+    return original, value, feedback
+
+
+def verified_leaf_revision(
+    store: PlanningStore,
+    provenance: ProjectedPlanningProvenance,
+    revision: dict[str, str],
+) -> tuple[PlanningInput, dict[str, Any]]:
+    """Verify the historical source independently of the current projected draft."""
+    projection, card = provenance.projection, provenance.card
+    rejected_id = revision["rejected_planning_run_id"]
+    if (
+        "blocked_reason" in revision
+        or revision["split_run_id"] != projection.split_run_id
+    ):
+        raise ValueError("the revised leaf has no authorized replacement split")
+    parent_id, baseline, first_id = store.leaf_revision_origin(
+        projection.stage_run_id, card.id, rejected_id
+    )
+    _, expected, feedback = _revision_input(
+        store,
+        projection.stage_run_id,
+        parent_id,
+        baseline,
+        card.id,
+        rejected_id,
+        current=False,
+    )
+    rejected = store.load_planning(rejected_id)
+    first = store.load_planning(first_id)
+    prior, replacement = rejected.projection, first.projection
+    assert prior is not None and rejected.card is not None
+    if (
+        planning_json(store.load_planning_input(projection.split_run_id))
+        != planning_json(expected)
+        or replacement is None
+        or first.card is None
+        or replacement.stage_run_id != projection.stage_run_id
+        or replacement.split_run_id != projection.split_run_id
+        or first.card == rejected.card
+        or first.card.write_scope != rejected.card.write_scope
+        or first.card.depends_on != rejected.card.depends_on
+        or first.card.baseline_commit != rejected.card.baseline_commit
+        or first.planning_input.frozen_rules != expected.frozen_rules
+        or replacement.dependencies != prior.dependencies
+        or replacement.scratch_dependencies != prior.scratch_dependencies
+        or replace(card, baseline_commit=first.card.baseline_commit) != first.card
+        or prior.executor != replacement.executor
+        or prior.executor != projection.executor
+        or rejected.planning_input.review_request != first.planning_input.review_request
+        or rejected.planning_input.review_request
+        != provenance.planning_input.review_request
+    ):
+        raise ValueError(
+            "revised leaf differs from its original rejection or frozen split"
+        )
+    return store.load_planning_input(parent_id), feedback
+
+
+async def revise_leaf_split(
+    store: ProjectStore,
+    database: Path,
+    stage: StageRun,
+    repo: Path,
+    card_id: str,
+    rejected_id: str,
+    stop: asyncio.Event,
+) -> str | None:
+    from .continued_member import launch_policy
+
+    continued = store.continued_member(stage.stage_run_id)
+    original, value, _ = _revision_input(
+        store,
+        stage.stage_run_id,
+        stage.planning_run_id,
+        stage.execution_baseline,
+        card_id,
+        rejected_id,
+        current=True,
+    )
     split_id = store.reserve_leaf_revision(
         stage, card_id, rejected_id, uuid4().hex, value, datetime.now(UTC).isoformat()
     )

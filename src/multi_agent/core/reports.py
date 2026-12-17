@@ -11,7 +11,7 @@ original opinions and cross-confirmation reasons remain available.
 from copy import deepcopy
 from typing import Any, cast
 
-from .events import thaw_json
+from .events import Completed, Envelope, JSONValue, thaw_json
 from .review_input import (
     ExecutedReviewInput,
     IntegrationReviewInput,
@@ -19,9 +19,49 @@ from .review_input import (
     review_source,
 )
 from .snapshot import FrozenSnapshot
+from .state import AttemptStatus, Disposition, RoundState, RoundStatus, round_status
 
 _LOCATION_FIELDS = ("side", "path", "line_start", "line_end", "category")
-_BLOCKING = frozenset(("P0", "P1"))
+BLOCKING_SEVERITIES = frozenset(("P0", "P1"))
+
+
+def require_executed_seats(
+    state: RoundState,
+    history: tuple[tuple[Envelope, Disposition], ...],
+    executions: JSONValue,
+    *,
+    kind: str,
+    successful_only: bool = False,
+) -> None:
+    """Match every selected result to an applied event and a clean workspace receipt."""
+    if not successful_only and round_status(state) != RoundStatus.READY_FOR_ASSESSMENT:
+        raise ValueError(f"integration requires a complete executed {kind}")
+    completed = {
+        (envelope.seat, envelope.attempt): envelope.event.result
+        for envelope, disposition in history
+        if disposition == Disposition.APPLIED and isinstance(envelope.event, Completed)
+    }
+    receipts = cast(dict[str, Any], thaw_json(executions))
+    for seat in state.seats:
+        # A partial retry retains successful results and reruns missing seats.
+        if successful_only and (
+            not seat.attempts or seat.attempts[-1].status != AttemptStatus.SUCCEEDED
+        ):
+            continue
+        current = seat.attempts[-1]
+        attempts = receipts.get(seat.config.key)
+        receipt = (
+            attempts.get(str(current.number)) if isinstance(attempts, dict) else None
+        )
+        if (
+            not isinstance(receipt, dict)
+            or completed.get((seat.config.key, current.number)) != current.result
+            or receipt.get("workspace_unchanged") is not True
+            or "completion_unconfirmed" in receipt
+        ):
+            raise ValueError(
+                f"integration {kind} seat {seat.config.key} has no qualified current execution"
+            )
 
 
 def _lines(text: str) -> list[str]:
@@ -244,7 +284,7 @@ def _groups(
                 },
             )
             group["members"].append({"seat": seat, "finding": finding})
-            group["blocking"] |= finding["severity"] in _BLOCKING
+            group["blocking"] |= finding["severity"] in BLOCKING_SEVERITIES
             group["confirmations"].extend(
                 deepcopy(confirmation)
                 for confirmation in confirmations
@@ -305,7 +345,7 @@ def assess(
         member["finding"]
         for group in groups
         for member in group["members"]
-        if member["finding"]["severity"] in _BLOCKING
+        if member["finding"]["severity"] in BLOCKING_SEVERITIES
     ]
     uncertain = any(finding["reference_status"] != "verified" for finding in blockers)
     disputed = any(

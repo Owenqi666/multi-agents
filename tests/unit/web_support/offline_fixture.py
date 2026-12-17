@@ -6,8 +6,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+from multi_agent.core.model_policy import EFFORT, MODEL, PROVIDER, legacy_profile
+
 STANDALONE_PLAN = "standalone-plan"
 STANDALONE_REVIEW = "standalone-review"
+UNAVAILABLE_RETRY = "unavailable-retry"
 SCENARIOS = (
     "accept",
     "rework",
@@ -15,6 +18,7 @@ SCENARIOS = (
     "cancel",
     STANDALONE_PLAN,
     STANDALONE_REVIEW,
+    UNAVAILABLE_RETRY,
 )
 AMOUNT = "backend/amount.py"
 STATUS = "frontend/status.js"
@@ -36,6 +40,7 @@ _CODEX_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
 _CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 # Luna and Haiku remain narrow synthetic entries for the family filter.
 CODEX_MODEL_EFFORTS = {
+    MODEL: (EFFORT,),
     "gpt-6.2-astra": _CODEX_EFFORTS,
     "gpt-6.2-sol": _CODEX_EFFORTS,
     "gpt-6.1-terra": _CODEX_EFFORTS,
@@ -78,7 +83,7 @@ def project_document():
 
 def _rules(scenario):
     python = str(Path(sys.executable).resolve())
-    return {
+    rules = {
         "version": 1,
         "commands": {
             "build": {"executable": python, "args": ["checks/build.py"]},
@@ -110,6 +115,18 @@ def _rules(scenario):
             },
         ],
     }
+    if not legacy_profile():
+        rules["implementation"] = [
+            {
+                "paths": [path],
+                "provider": PROVIDER,
+                "default_model": MODEL,
+                "default_effort": EFFORT,
+                "allowed_models": [MODEL],
+            }
+            for path in ("frontend/**", AMOUNT)
+        ]
+    return rules
 
 
 def create_fixture(root: Path, scenario: str) -> dict[str, str]:
@@ -144,6 +161,8 @@ def create_fixture(root: Path, scenario: str) -> dict[str, str]:
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_ATTR_NOSYSTEM": "1",
     }
+    if legacy_profile():
+        env["MULTI_AGENT_PROFILE"] = "legacy-v1"
 
     repository = root / "repository"
     for folder in ("backend", "frontend", "checks", ".multi-agent"):

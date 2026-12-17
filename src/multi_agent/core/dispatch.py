@@ -6,7 +6,11 @@ or effort evidence. Review seats do not pass through this implementation policy.
 
 from dataclasses import dataclass
 
-from multi_agent.core.path_patterns import patterns_cover, patterns_intersect
+from multi_agent.core.path_patterns import (
+    path_matches,
+    patterns_cover,
+    patterns_intersect,
+)
 from multi_agent.core.tasks import FrozenProjectRules, ImplementationConfig, TaskCard
 
 
@@ -15,6 +19,39 @@ class ImplementationChoice:
     provider: str
     model: str
     effort: str
+
+
+@dataclass(frozen=True, slots=True)
+class OwnerScope:
+    """Policy for concrete cumulative edits. Whole-task owners have no declared card."""
+
+    frozen: FrozenProjectRules | None
+    choice: ImplementationChoice | None
+
+    @property
+    def protected_paths(self) -> tuple[str, ...]:
+        protected = self.frozen.rules.protected_paths if self.frozen else ()
+        return tuple(dict.fromkeys((".multi-agent/**", *protected)))
+
+    def permits_implementation(self, path: str) -> bool:
+        if self.frozen is None:
+            return True
+        rules = self.frozen.rules
+        configs = [
+            rule.config
+            for rule in rules.implementation
+            if any(path_matches(path, pattern) for pattern in rule.paths)
+        ]
+        # An explicit default covers only unmatched files. A project without a
+        # mapping for this file imposes no additional whole-task restriction.
+        if not configs and rules.default_implementation is not None:
+            configs.append(rules.default_implementation)
+        return all(
+            self.choice is not None
+            and self.choice.provider == config.provider
+            and self.choice.model in config.allowed_models
+            for config in configs
+        )
 
 
 @dataclass(frozen=True, slots=True)

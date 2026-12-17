@@ -71,6 +71,7 @@ def selection(path):
 )
 def test_private_attribute_rejected_at_stage_and_target_registration(path, monkeypatch):
     monkeypatch.syspath_prepend(str(SCRIPTS))
+    monkeypatch.delenv("MULTI_AGENT_PROFILE", raising=False)
     from workbench_acceptance_author import (
         FixtureSelectionRejected,
         _repair_selection,
@@ -96,7 +97,7 @@ def test_private_attribute_rejected_at_stage_and_target_registration(path, monke
 
 
 def offline_selector(base, revise):
-    provider = base / "bin/claude-projection-fixture"
+    provider = base / "bin/codex-projection-fixture"
     capture = base / "selector-inputs.jsonl"
     provider.with_suffix(".json").write_text(
         json.dumps(
@@ -105,7 +106,7 @@ def offline_selector(base, revise):
                     selection(PRIVATE),
                     selection(PUBLIC if revise else PRIVATE),
                 ],
-                "transport": str(base / "bin/claude-transport.py"),
+                "transport": str(base / "bin/codex-transport.py"),
                 "capture": str(capture),
             }
         )
@@ -115,7 +116,7 @@ def offline_selector(base, revise):
         + """import json, os, runpy, sys
 from pathlib import Path
 config = json.loads(Path(sys.argv[0]).with_suffix('.json').read_text())
-if sys.argv[1:2] == ['-p']:
+if sys.argv[1:2] == ['app-server'] and Path('planning-input.json').is_file():
     inputs = json.loads(Path('planning-input.json').read_text())
     log = Path(config['capture'])
     index = len(log.read_text().splitlines()) if log.exists() else 0
@@ -139,6 +140,7 @@ def test_targeted_projection_revision_is_bounded_and_cached(
     workflow, monkeypatch, revise
 ):
     monkeypatch.syspath_prepend(str(SCRIPTS))
+    monkeypatch.delenv("MULTI_AGENT_PROFILE", raising=False)
     from public_runtime import clean_python
     from workbench import Workbench
     from workbench_acceptance_author import (
@@ -164,8 +166,7 @@ def test_targeted_projection_revision_is_bounded_and_cached(
             "visible_command": [str(runtime), "-ISB"],
             "runtime_read_paths": [str(runtime.parent.parent)],
             "forbidden_runtime_paths": [],
-            "claude_bin": str(executable),
-            "codex_bin": "unused",
+            "codex_bin": str(executable),
         }
     )
     bench.data.mkdir()

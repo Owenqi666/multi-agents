@@ -67,6 +67,21 @@ if role == "acceptance-control":
     # are scripted; the registered test transport launches the real command.
     if source.is_file() and "frozen_rules" in json.loads(source.read_text()):
         role = settings["role"] = "stage-delegate"
+    elif source.is_file() and settings.get("selector_replies"):
+        inputs = json.loads(source.read_text())
+        stage = (
+            "repair"
+            if "current_findings" in inputs
+            else "supplement"
+            if "supplement" in inputs
+            else "first"
+        )
+        if arguments[:1] == ["app-server"]:
+            with Path(settings["selector_capture"]).open("a") as stream:
+                stream.write(json.dumps(inputs) + "\n")
+        os.environ["FAKE_RUNTIME_REPORT"] = json.dumps(
+            settings["selector_replies"][stage]
+        )
     elif Path("review-input.json").is_file():
         role = "review"
         gate = json.loads(Path("review-input.json").read_text())["acceptance_evidence"]
@@ -112,16 +127,14 @@ if role == "acceptance-control":
             == "multi-agent-independent-tests"
         ):
             raise SystemExit(runpy.run_path(settings["test_transport"])["main"]())
-        role = "review"
+        role = "implementation" if Path(".git").is_file() else "review"
     else:
         role = "implementation"
-        if arguments[:1] == ["-p"]:
-            records = map(
-                json.loads, Path(settings["capture"]).read_text().splitlines()
-            )
-            settings["task_hash"] = [
-                r["report"]["task_hash"] for r in records if r["kind"] == "leaf-review"
-            ][-1]
+    if role == "implementation" and arguments[:1] in (["-p"], ["app-server"]):
+        records = map(json.loads, Path(settings["capture"]).read_text().splitlines())
+        settings["task_hash"] = [
+            r["report"]["task_hash"] for r in records if r["kind"] == "leaf-review"
+        ][-1]
 if role == "stage-direct":
     if source.is_file():
         role = "planning"
@@ -170,7 +183,13 @@ if role in ("planning", "stage-delegate") and source.is_file():
             if settings.get("decision") == "needs_revision"
             else [],
         }
-    if arguments[:1] == ["-p"] and arguments[1].startswith(
+    if (
+        provider == "codex"
+        and Path.cwd().name == "implementation-context"
+        and "scratch_response" in settings
+    ):
+        report = settings["scratch_response"]
+    elif arguments[:1] == ["-p"] and arguments[1].startswith(
         "Implement the reviewed external-artifact card"
     ):
         report = settings["scratch_response"]

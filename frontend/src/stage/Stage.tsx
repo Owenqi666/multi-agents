@@ -29,7 +29,7 @@ export function HolderLine({ holder }: { holder: Holder }) {
       <span className="actor">
         <Glyph holder={holder} />
         <span className="a-name">{holder.name}</span>
-        <span className="a-role">{holder.key === 'you' ? tx('确认、领取与接受') : tx('测试、合并与快照，不用模型')}</span>
+        <span className="a-role">{holder.role}</span>
       </span>
     );
   }

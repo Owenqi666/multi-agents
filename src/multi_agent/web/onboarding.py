@@ -10,10 +10,17 @@ from multi_agent.cli.task_inputs import (
     MissingProjectRules,
     freeze_project_rules,
 )
+from multi_agent.core.model_policy import EFFORT, MODEL, PROVIDER, legacy_profile
 
-from .workspace import Workspace, _branches
+from .workspace import Workspace, _branches, flagship_available
 
-_TEMPLATE = """# Python unittest example. Replace the command and model for your project.
+
+def _rules_template() -> str:
+    if legacy_profile():
+        fields, model, effort = "command and model", "gpt-6.2-sol", "medium"
+    else:
+        fields, model, effort = "command", MODEL, EFFORT
+    return f"""# Python unittest example. Replace the {fields} for your project.
 version: 1
 commands:
   unit:
@@ -22,9 +29,9 @@ commands:
 protected_paths: [".multi-agent/**", "tests/**"]
 implementation: []
 default_implementation:
-  provider: codex
-  default_model: gpt-6.2-sol
-  default_effort: medium
+  provider: {PROVIDER}
+  default_model: {model}
+  default_effort: {effort}
 """
 
 
@@ -50,6 +57,7 @@ def _rules_check(repository: Path, baseline: str | None) -> dict[str, Any]:
 
 def _provider_check(executable: str, check: dict[str, Any] | None) -> dict[str, Any]:
     check = check or {}
+    error = check.get("error")
     available = shutil.which(executable) is not None
     if not available:
         status = "missing_cli"
@@ -58,7 +66,14 @@ def _provider_check(executable: str, check: dict[str, Any] | None) -> dict[str, 
     elif check.get("error") or check.get("state") == "interrupted":
         status = "check_failed"
     elif check.get("logged_in") is True:
-        status = "ready"
+        if legacy_profile() or flagship_available(check):
+            status = "ready"
+        else:
+            status = "check_failed"
+            error = {
+                "code": "model_unavailable",
+                "message": f"Codex is signed in but the CLI catalog does not list {MODEL} with {EFFORT} effort. Check the CLI version and account access.",
+            }
     elif check.get("logged_in") is False:
         status = "login_required"
     else:
@@ -68,7 +83,7 @@ def _provider_check(executable: str, check: dict[str, Any] | None) -> dict[str, 
         "cli_version": check.get("cli_version"),
         "observed_at": check.get("observed_at"),
         "check_job_id": check.get("job_id"),
-        "error": check.get("error"),
+        "error": error,
     }
 
 
@@ -113,6 +128,7 @@ def onboarding(
     providers = {
         provider: _provider_check(executable, checks.get(provider))
         for provider, executable in executables.items()
+        if provider == PROVIDER or legacy_profile()
     }
     return {
         "repository": str(workspace.repository),
@@ -122,7 +138,7 @@ def onboarding(
         "branches": _branches(workspace.repository),
         "baseline": selected,
         "rules": rules,
-        "rules_template": _TEMPLATE,
+        "rules_template": _rules_template(),
         "providers": providers,
         "next_steps": []
         if workspace.archive

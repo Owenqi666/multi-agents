@@ -5,6 +5,7 @@ from typing import Any
 
 from multi_agent.cli.integration_autorework import (
     check_confirmation_decisions,
+    rework_checks,
     rework_directories,
 )
 from multi_agent.cli.integration_cli import _view as integration_view
@@ -172,10 +173,15 @@ def rework_eligibility(workspace: Workspace, integration_id: str) -> dict[str, A
             attempt = store.current_integration_test(integration_id)
             if attempt is None:
                 return result | {"reason": "The candidate has no current test."}
-            member, _ = select_rework_member(
+            member, selected = select_rework_member(
                 record,
                 review,
                 target_protected=attempt.request.rules.rules.protected_paths,
+            )
+            rework_checks(
+                review.get("behavior_evidence"),
+                selected,
+                required=review.get("acceptance_evidence") is not None,
             )
             prepare_integration_rework_actor(store, member)
             link = _current_review(store, record, review["round_id"])

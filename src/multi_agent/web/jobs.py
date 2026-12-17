@@ -57,6 +57,11 @@ class BusyEnvironment(BusyJob):
     pass
 
 
+class IdempotencyConflict(BusyJob):
+    def __init__(self) -> None:
+        super().__init__("This submission key already belongs to a different request.")
+
+
 class BusyCLI(BusyJob):
     def __init__(self, active_job_id: str) -> None:
         super().__init__("A CLI job is already active.")
@@ -69,6 +74,24 @@ def _private_file(path: str, flags: int) -> int:
 
 def _private_append(path: str, flags: int) -> int:
     return _private_file(path, flags | os.O_APPEND)
+
+
+def _intent(
+    key: str | None, action: str, args: dict[str, Any] | None
+) -> tuple[str, str] | None:
+    if key is None:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", key):
+        raise ValueError("Invalid Idempotency-Key.")
+    raw = key.encode("ascii")
+    # Hash before redaction. Equal-length goals are distinct and the random
+    # client key prevents the saved digest from acting as a plain goal hash.
+    body = json.dumps(
+        [action, args], sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode()
+    return hashlib.sha256(raw).hexdigest(), hashlib.sha256(
+        raw + b"\0" + body
+    ).hexdigest()
 
 
 def _record_args(args: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -106,6 +129,26 @@ def _public_job(job: dict[str, Any]) -> dict[str, Any]:
     return public
 
 
+def _executable_identity(executable: str | None) -> str | None:
+    """Identify the local program for catalog freshness without reading its contents."""
+    try:
+        if not executable or not (binary := shutil.which(executable)):
+            return None
+        path = Path(binary).resolve(strict=True)
+        info = path.stat()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    stamp = (
+        str(path),
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+    return hashlib.sha256(json.dumps(stamp).encode()).hexdigest()
+
+
 def _job_error_kind(code: str) -> str:
     if code in {
         "cli_refused",
@@ -120,11 +163,13 @@ def _job_error_kind(code: str) -> str:
         return "interrupted"
     if code in {"cli_cancelled", "cancelled"}:
         return "cancelled"
+    if code == "cli_timeout":
+        return "timeout"
     return "failed"
 
 
 def _cli_result(
-    path: Path, exit_code: int
+    path: Path, exit_code: int, action: str | None = None
 ) -> tuple[dict[str, Any] | None, dict[str, str] | None]:
     raw = path.read_bytes()
     if not raw.strip() and exit_code:
@@ -157,6 +202,29 @@ def _cli_result(
             "code": "invalid_cli_output",
             "message": "The CLI did not return a valid JSON object.",
         }
+    # A stopped whole-task operation may still have a useful candidate. Retain
+    # that result, but require agreement between the process and this invocation.
+    if (
+        action in {"project.owner.run", "project.owner.review", "project.owner.work"}
+        and value.get("kind") == "project_owner"
+        and value.get("scope") == "whole_task"
+    ):
+        match exit_code, value.get("failure_category"):
+            case 130, "cancelled":
+                return value, {
+                    "code": "cli_cancelled",
+                    "message": "The whole-task operation was cancelled.",
+                }
+            case 1, "timeout":
+                return value, {
+                    "code": "cli_timeout",
+                    "message": "The whole-task operation timed out.",
+                }
+            case 1, "cleanup_incomplete":
+                return value, {
+                    "code": "cli_cleanup_incomplete",
+                    "message": "The whole-task operation could not confirm cleanup. Check the retained workspace before retrying.",
+                }
     return value, None
 
 
@@ -237,14 +305,17 @@ class EnvironmentJobs:
         self.active: set[str] = set()
         self.controllers: dict[str, subprocess.Popen[bytes]] = {}
         self.jobs: dict[str, dict[str, Any]] = {}
+        self.receipts: dict[str, dict[str, str]] = {}
         self.navigation: dict[tuple[str, str], dict[str, Any]] = {}
         self.environments: dict[str, Any] = dict.fromkeys(PROVIDERS)
+        self.environment_sources: dict[str, dict[str, str]] = {}
         owner = self._lock_directory()
         self.owner: int | None = owner
         try:
             self._restore()
             self.pool = ThreadPoolExecutor(max_workers=len(PROVIDERS))
         except BaseException:
+            self.read_gate.stop_reads()
             os.close(owner)
             raise
 
@@ -283,7 +354,20 @@ class EnvironmentJobs:
                     "environment data belongs to a different repository or format"
                 )
             self.jobs = state["jobs"]
+            self.receipts = state.get("receipts", {})
+            if not isinstance(self.receipts, dict) or any(
+                not re.fullmatch(r"[a-f0-9]{64}", key)
+                or not isinstance(entry, dict)
+                or entry.keys() != {"job_id", "request_sha256"}
+                or not re.fullmatch(r"[a-f0-9]{64}", entry["request_sha256"])
+                or self.jobs[entry["job_id"]]["job_id"] != entry["job_id"]
+                for key, entry in self.receipts.items()
+            ):
+                raise ValueError("Invalid job submission receipts.")
             self.environments = state["environments"]
+            self.environment_sources = state.get("environment_sources", {})
+            if not isinstance(self.environment_sources, dict):
+                raise TypeError("Invalid environment check sources.")
             self.navigation = {
                 (item["kind"], item["id"]): item for item in state.get("runs", [])
             }
@@ -293,7 +377,7 @@ class EnvironmentJobs:
         except (KeyError, TypeError, UnicodeError, json.JSONDecodeError):
             raise ValueError("environment state is unreadable") from None
         interrupted = False
-        for job in self.jobs.values():
+        for identifier, job in self.jobs.items():
             if job["state"] in _ACTIVE_STATES:
                 interrupted = True
                 job.update(
@@ -302,6 +386,14 @@ class EnvironmentJobs:
                         "code": "service_interrupted",
                         "message": "The previous service stopped before observing a result.",
                     },
+                )
+            if (
+                job["state"] == "interrupted"
+                and job["action"] != ACTION
+                and re.fullmatch(r"[a-f0-9]{32}", identifier)
+            ):
+                self.read_gate.recover(
+                    identifier, self.job_root / identifier / "activity.jsonl"
                 )
         if interrupted or upgrade_runs:
             self._save()
@@ -341,6 +433,10 @@ class EnvironmentJobs:
             "runs": list(self.navigation.values()),
             "runs_version": _RUNS_VERSION,
         }
+        if self.receipts:
+            state["receipts"] = self.receipts
+        if self.environment_sources:
+            state["environment_sources"] = self.environment_sources
         with NamedTemporaryFile(
             mode="w", encoding="utf-8", dir=self.directory, delete=False
         ) as output:
@@ -380,8 +476,14 @@ class EnvironmentJobs:
 
     def environment_checks(self) -> dict[str, Any]:
         """Latest check per provider, including unsuccessful or unfinished checks."""
+        return self.workspace_environments()[1]
+
+    def workspace_environments(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Read the last successes and the latest checks from one job snapshot."""
         with self.lock:
-            checks = self.environments.copy()
+            environments = self.environments.copy()
+            checks = environments.copy()
+            sources = self.environment_sources.copy()
             pending = set(PROVIDERS)
             for job in reversed(self.jobs.values()):
                 if job["action"] != ACTION or not job.get("args"):
@@ -389,6 +491,8 @@ class EnvironmentJobs:
                 provider = job["args"]["provider"]
                 if provider not in pending:
                     continue
+                if job.get("result") != environments.get(provider):
+                    sources.pop(provider, None)
                 checks[provider] = {
                     **(job.get("result") or {}),
                     "job_id": job["job_id"],
@@ -398,7 +502,21 @@ class EnvironmentJobs:
                 pending.remove(provider)
                 if not pending:
                     break
-            return checks
+        # Keep old successes visible as history. Resolve paths outside the job
+        # lock. A check without a matching program cannot supply current options.
+        for provider, check in checks.items():
+            if (
+                check
+                and check.get("state", "finished") == "finished"
+                and not check.get("error")
+            ):
+                identity = _executable_identity(self.executables.get(provider))
+                if identity is None or sources.get(provider) != {
+                    "job_id": check.get("job_id"),
+                    "identity": identity,
+                }:
+                    checks[provider] = {"state": "unknown"}
+        return environments, checks
 
     def get(self, identifier: str) -> dict[str, Any] | None:
         with self.lock:
@@ -451,8 +569,21 @@ class EnvironmentJobs:
         if scope:
             self.navigation[key]["scope"] = scope
 
+    def _replay(self, intent: tuple[str, str] | None) -> dict[str, str] | None:
+        # Called under the service lock. A 202 is the original submission
+        # receipt. GET /api/jobs/{id} always supplies its current state.
+        if intent is None or (entry := self.receipts.get(intent[0])) is None:
+            return None
+        if entry["request_sha256"] != intent[1]:
+            raise IdempotencyConflict
+        return {"job_id": entry["job_id"], "state": "queued"}
+
     def _accept(
-        self, identifier: str, action: str, args: dict[str, Any] | None
+        self,
+        identifier: str,
+        action: str,
+        args: dict[str, Any] | None,
+        intent: tuple[str, str] | None = None,
     ) -> None:
         job: dict[str, Any] = {
             **dict.fromkeys(_RECORD_FIELDS),
@@ -468,23 +599,55 @@ class EnvironmentJobs:
         }
         if action == "project.consult":
             job["recovery_consultation_id"] = f"consultation-{identifier}"
+        if intent is not None:
+            # A provider check may have claimed the same key during CLI preparation.
+            key, digest = intent
+            if key in self.receipts:
+                raise IdempotencyConflict
+            self.receipts[key] = {"job_id": identifier, "request_sha256": digest}
         self.jobs[identifier] = job
         try:
             self._save()
-        except OSError:
+        except BaseException:
             del self.jobs[identifier]
+            if intent is not None:
+                del self.receipts[intent[0]]
             raise
 
-    def start(self, provider: str) -> dict[str, str]:
+    def _schedule(
+        self, identifier: str, worker: Callable[..., None], *args: Any
+    ) -> None:
+        # The service lock covers submission. A queued callback cannot start until
+        # we know whether submit returned or raised after enqueueing it.
+        try:
+            self.pool.submit(worker, *args)
+        except BaseException as exc:
+            job = self.jobs[identifier]
+            if job["action"] == ACTION:
+                self.active.discard(job["args"]["provider"])
+            else:
+                self.read_gate.finish_job(identifier)
+            message = "The job could not be scheduled. No controller was launched."
+            self._interrupt(identifier, "job_interrupted", message)
+            self._save()
+            if isinstance(exc, RuntimeError):
+                raise BusyJob(message) from exc
+            raise
+
+    def start(self, provider: str, *, key: str | None = None) -> dict[str, str]:
+        args = {"provider": provider}
+        intent = _intent(key, ACTION, args)
         with self.lock:
+            if replay := self._replay(intent):
+                return replay
             if self.closed or provider in self.active:
                 raise BusyEnvironment(
                     "An environment check cannot start for this provider now."
                 )
             identifier = uuid4().hex
-            self._accept(identifier, ACTION, {"provider": provider})
+            self._accept(identifier, ACTION, args, intent)
             self.active.add(provider)
-            self.pool.submit(self._run, provider, identifier)
+            self._schedule(identifier, self._run, provider, identifier)
         return {"job_id": identifier, "state": "queued"}
 
     def start_cli(
@@ -493,14 +656,18 @@ class EnvironmentJobs:
         prepare: Callable[[Path], list[str]],
         *,
         args: dict[str, Any] | None = None,
+        key: str | None = None,
     ) -> dict[str, str]:
+        intent = _intent(key, action, args)
         with self._submission:
+            with self.lock:
+                if replay := self._replay(intent):
+                    return replay
+                if self.closed:
+                    raise BusyJob("The service is closing.")
             active = self.read_gate.active_job_id
             if active is not None:
                 raise BusyCLI(active)
-            with self.lock:
-                if self.closed:
-                    raise BusyJob("The service is closing.")
             private_directory(self.job_root)
             identifier = uuid4().hex
             directory = self.job_root / identifier
@@ -517,9 +684,11 @@ class EnvironmentJobs:
                 with self.lock:
                     if self.closed:
                         raise BusyJob("The service is closing.")
-                    self._accept(identifier, action, args)
+                    self._accept(identifier, action, args, intent)
                     self.read_gate.begin_job(identifier)
-                    self.pool.submit(self._run_cli, identifier, argv, directory)
+                    self._schedule(
+                        identifier, self._run_cli, identifier, argv, directory
+                    )
             except BaseException:
                 shutil.rmtree(directory)
                 raise
@@ -555,6 +724,7 @@ class EnvironmentJobs:
         return {"job_id": identifier, "state": "cancelling"}
 
     def _run_cli(self, identifier: str, argv: list[str], directory: Path) -> None:
+        claimed = False
         controller = None
         exit_code = None
         result = None
@@ -564,6 +734,10 @@ class EnvironmentJobs:
         try:
             self.read_gate.wait_for_read()
             with self.lock:
+                if self.jobs[identifier]["state"] != "queued":
+                    return
+                claimed = True
+                action = self.jobs[identifier]["action"]
                 if self.closed:
                     self._interrupt(
                         identifier,
@@ -598,12 +772,12 @@ class EnvironmentJobs:
                 self.controllers[identifier] = controller
             exit_code = controller.wait()
             stderr_tail = _stderr_tail(directory / "stderr")
-            result, error = _cli_result(directory / "stdout", exit_code)
+            result, error = _cli_result(directory / "stdout", exit_code, action)
             artifacts = [
                 _seal_artifact(directory / stream, f"{identifier}.{stream}", stream)
                 for stream in ("stdout", "stderr")
             ]
-        except OSError:
+        except (OSError, ValueError, subprocess.SubprocessError):
             error = (
                 {"code": "cli_launch_failed", "message": "The CLI did not start."}
                 if controller is None
@@ -615,13 +789,21 @@ class EnvironmentJobs:
         finally:
             if controller is not None and exit_code is None:
                 exit_code = controller.wait()
-            with self.lock:
-                self.controllers.pop(identifier, None)
-                if self.jobs[identifier]["state"] != "interrupted":
-                    self._finish_cli(
-                        identifier, exit_code, result, error, artifacts, stderr_tail
-                    )
-                self.read_gate.finish_job()
+            if claimed:
+                with self.lock:
+                    self.controllers.pop(identifier, None)
+                    try:
+                        if self.jobs[identifier]["state"] != "interrupted":
+                            self._finish_cli(
+                                identifier,
+                                exit_code,
+                                result,
+                                error,
+                                artifacts,
+                                stderr_tail,
+                            )
+                    finally:
+                        self.read_gate.finish_job(identifier)
 
     def _finish_cli(
         self,
@@ -633,21 +815,37 @@ class EnvironmentJobs:
         stderr_tail: str | None,
     ) -> None:
         job = self.jobs[identifier]
-        records = references(job["action"], result) if result is not None else []
         now = datetime.now(UTC).isoformat()
         job.update(
-            state="finished",
             finished_at=now,
             exit_code=exit_code,
-            result=result,
-            error=error,
-            resources=[{"kind": item["kind"], "id": item["id"]} for item in records],
             artifacts=artifacts,
             stderr_tail=stderr_tail,
         )
         before = self.navigation.copy()
-        for item in records:
-            self._register_run(item, now)
+        try:
+            records = references(job["action"], result) if result is not None else []
+            resources = [{"kind": item["kind"], "id": item["id"]} for item in records]
+            for item in records:
+                self._register_run(item, now)
+        except (
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            IndexError,
+            RuntimeError,
+        ):
+            self.navigation = before
+            self._interrupt(
+                identifier,
+                "job_interrupted",
+                "The CLI returned an inconsistent resource receipt.",
+            )
+        else:
+            job.update(
+                state="finished", result=result, error=error, resources=resources
+            )
         try:
             self._save()
         except OSError:
@@ -697,14 +895,20 @@ class EnvironmentJobs:
         )
 
     def _run(self, provider: str, identifier: str) -> None:
+        with self.lock:
+            if self.jobs[identifier]["state"] != "queued":
+                return
+            self.jobs[identifier].update(
+                state="running", started_at=datetime.now(UTC).isoformat()
+            )
         result = None
         try:
             with self.lock:
-                self.jobs[identifier].update(
-                    state="running", started_at=datetime.now(UTC).isoformat()
-                )
                 self._save()
+            identity = _executable_identity(self.executables.get(provider))
             fields, error = self._observe(provider, identifier)
+            if identity != _executable_identity(self.executables.get(provider)):
+                identity = None
             result = {
                 "provider": provider,
                 "observed_at": datetime.now(UTC).isoformat(),
@@ -715,6 +919,7 @@ class EnvironmentJobs:
         finally:
             with self.lock:
                 previous = self.environments[provider]
+                sources = self.environment_sources.copy()
                 try:
                     if result is None:
                         self._interrupt(
@@ -730,10 +935,18 @@ class EnvironmentJobs:
                             error=error,
                         )
                         if error is None:
+                            if identity is None:
+                                self.environment_sources.pop(provider, None)
+                            else:
+                                self.environment_sources[provider] = {
+                                    "job_id": identifier,
+                                    "identity": identity,
+                                }
                             self.environments[provider] = result
                     self._save()
                 except OSError:
                     self.environments[provider] = previous
+                    self.environment_sources = sources
                     self._interrupt(
                         identifier,
                         "state_write_failed",

@@ -118,6 +118,8 @@ def executable(workflow, provider, role, **settings):
 
 @pytest.fixture
 def workflow(tmp_path, monkeypatch):
+    # These fixtures reproduce the original multi-provider wire contracts.
+    monkeypatch.setenv("MULTI_AGENT_PROFILE", "legacy-v1")
     """Start from Git and user files, never from synthetic successful DB records."""
     base = tmp_path.resolve()
     repository = base / "repository"

@@ -43,7 +43,7 @@ def harness(tmp_path, monkeypatch, outcomes, *, repair=False):
     now = [100.0]
     calls = []
     bench = SimpleNamespace(
-        repo=tmp_path, job={"claude_bin": "offline"}, remaining=lambda: 2300.0 - now[0]
+        repo=tmp_path, job={"codex_bin": "offline"}, remaining=lambda: 2300.0 - now[0]
     )
     monkeypatch.setattr(author, "time", SimpleNamespace(time=lambda: now[0]))
     monkeypatch.setattr(

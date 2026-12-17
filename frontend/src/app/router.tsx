@@ -2,6 +2,7 @@
 // use real paths and survive a refresh.
 
 import { useSyncExternalStore, type AnchorHTMLAttributes, type MouseEvent, type ReactNode } from 'react';
+import { demoScenario } from '../api/client';
 
 const listeners = new Set<() => void>();
 const notify = (): void => listeners.forEach((l) => l());
@@ -20,7 +21,35 @@ export function useLocation(): { path: string; query: URLSearchParams } {
   return { path: path || '/', query: new URLSearchParams(search) };
 }
 
-export function navigate(to: string, replace = false): void {
+/** An absent or non-positive step means the entire recording. */
+export function replayPosition(): number {
+  const at = Number(new URLSearchParams(window.location.search).get('at'));
+  return at > 0 ? at : Infinity;
+}
+
+/** A reload or copied link must reopen the same recording at its current step.
+ *  Only the active replay carries this context. Other query values belong to the target. */
+function destination(href: string, position?: number): string {
+  const scenario = demoScenario();
+  if (!scenario) return href;
+  const target = new URL(href, window.location.href);
+  if (target.origin !== window.location.origin) return href;
+  target.searchParams.set('mock', scenario);
+  const at = position ?? replayPosition();
+  if (Number.isFinite(at)) target.searchParams.set('at', String(at));
+  else target.searchParams.delete('at');
+  return target.pathname + target.search + target.hash;
+}
+
+/** A successful judgement advances this view without adding a page or scrolling it. */
+export function replaceReplayPosition(position: number): void {
+  if (!demoScenario()) return;
+  window.history.replaceState(window.history.state, '', destination(window.location.href, position));
+  notify();
+}
+
+export function navigate(href: string, replace = false): void {
+  const to = destination(href);
   if (to === snapshot()) return;
   if (replace) window.history.replaceState(null, '', to);
   else window.history.pushState(null, '', to);
@@ -53,5 +82,5 @@ export function Link({ href, children, ...rest }: { href: string; children: Reac
     ev.preventDefault();
     navigate(href);
   };
-  return <a href={href} onClick={onClick} {...rest}>{children}</a>;
+  return <a href={destination(href)} onClick={onClick} {...rest}>{children}</a>;
 }

@@ -4,6 +4,49 @@ from collections.abc import Iterable
 from copy import deepcopy
 from typing import Any
 
+from .task_execution import task_execution_json
+
+
+def permits_extension(prior: dict[str, Any], current: dict[str, Any]) -> bool:
+    """A new registration may add obligations without replacing evidence requirements."""
+    prev = {s["id"]: s for s in current["scenarios"]}
+    if not set(prior.get("required_probes", [])) <= set(
+        current.get("required_probes", [])
+    ):
+        return False
+    if any(
+        task_execution_json(prev.get(s["id"])) != task_execution_json(s)
+        for s in prior["scenarios"]
+    ):
+        return False
+    rows = {(r["task_run_id"], r["ordinal"]): r for r in current["rows"]}
+    for old in prior["rows"]:
+        new = rows.get((old["task_run_id"], old["ordinal"]))
+        if not new or (old["coverage"] == "complete" and new["coverage"] != "complete"):
+            return False
+        now = {o["id"]: o for o in new["obligations"]}
+        added = len(now) > len(old["obligations"])
+        for original in old["obligations"]:
+            item = now.get(original["id"])
+            if (
+                not item
+                or item["text"] != original["text"]
+                or item.get("kind") != original.get("kind")
+                or item.get("command") != original.get("command")
+                or not set(original["scenarios"]) <= set(item["scenarios"])
+            ):
+                return False
+            added |= len(item["scenarios"]) > len(original["scenarios"])
+        if old["coverage"] == "joint" and new["coverage"] == "partial":
+            return False
+        if (
+            old["coverage"] == "partial"
+            and new["coverage"] in ("joint", "complete")
+            and not added
+        ):
+            return False
+    return True
+
 
 def adjudicate(
     gate: dict[str, Any],
@@ -23,7 +66,8 @@ def adjudicate(
                 a
                 for a in reports.get(seat, {}).get("criterion_assessments", [])
                 if all(
-                    a.get(k) == row[k] for k in ("task_run_id", "task_hash", "ordinal")
+                    task_execution_json(a.get(k)) == task_execution_json(row[k])
+                    for k in ("task_run_id", "task_hash", "ordinal")
                 )
             ]
             signed = matches[0] if len(matches) == 1 else None

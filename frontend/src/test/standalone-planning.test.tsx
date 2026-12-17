@@ -12,7 +12,7 @@ afterEach(() => {
   window.history.replaceState(null, '', '/');
 });
 
-it('copies frozen inputs and available requests when a blocking question is answered in a new plan', async () => {
+it('copies frozen declarations but drops historical model overrides when a blocking question is answered in a new plan', async () => {
   const baseline = 'a'.repeat(40);
   const requirements = 'Add the export.';
   const draft = { provider: 'claude', model: 'claude-opus-5-5', effort: 'low' };
@@ -48,10 +48,9 @@ it('copies frozen inputs and available requests when a blocking question is answ
   fireEvent.click(await screen.findByRole('link', { name: '回答后新建规划' }));
   expect((await screen.findByLabelText<HTMLInputElement>('基线提交')).value).toBe(baseline);
   expect(screen.getByLabelText<HTMLTextAreaElement>('单卡需求').value).toBe(requirements);
-  expect(screen.getByLabelText<HTMLSelectElement>('草拟模型：模型').value).toBe(draft.model);
-  expect(screen.getByLabelText<HTMLSelectElement>('草拟模型：档位').value).toBe(draft.effort);
-  expect(screen.getByLabelText<HTMLSelectElement>('规划复核：模型').value).toBe(review.model);
-  expect(screen.getByLabelText<HTMLSelectElement>('规划复核：档位').value).toBe(review.effort);
+  expect(screen.queryByText(draft.model)).toBeNull();
+  expect(screen.queryByText(review.model)).toBeNull();
+  expect(screen.queryByLabelText('指定草拟模型')).toBeNull();
   expect(screen.getByLabelText<HTMLInputElement>('问题 2').value).toBe(question);
   fireEvent.change(screen.getByLabelText('回答 2'), { target: { value: 'UTC' } });
   fireEvent.change(screen.getByLabelText('决定说明 2'), { target: { value: 'Required for imports.' } });
@@ -61,8 +60,6 @@ it('copies frozen inputs and available requests when a blocking question is answ
   await waitFor(() => expect(post).toHaveBeenCalledWith({
     action: 'plan.create', args: {
       baseline, requirements,
-      draft: { model: draft.model, effort: draft.effort },
-      plan_review: { model: review.model, effort: review.effort },
       declarations: {
         dependencies: [dependency],
         decisions: [decision, { question, resolution: 'UTC', detail: 'Required for imports.', source: 'user_declared' }],

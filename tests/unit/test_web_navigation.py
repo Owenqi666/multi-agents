@@ -3,7 +3,7 @@
 import json
 import sys
 
-from test_web_project_flow import FABLE, OPUS, SOL, _get, _job
+from test_web_project_flow import _get, _job
 from test_web_workspace import _commit_all, _git, _serve, _workspace
 
 from multi_agent.web import server
@@ -29,31 +29,14 @@ def test_web_navigation_workspace_branches_and_defaults(tmp_path):
             {"name": "main", "head": new_head},
             {"name": "release/candidate", "head": baseline},
         ]
+        role = {"provider": "codex", "model": "gpt-6.3-astra", "effort": "ultra"}
         assert value["defaults"] == {
             "source": "cli_default",
             "stage_mode": "direct",
-            "task_plan": {
-                "draft": {
-                    "provider": "claude",
-                    "model": "claude-opus-5-5",
-                    "effort": "high",
-                },
-                "plan_review": {
-                    "provider": "codex",
-                    "model": "gpt-6.1-sol",
-                    "effort": "high",
-                },
-            },
-            "sol": {"model": "gpt-6.2-sol", "effort": "high"},
-            "card_review": {
-                "provider": "claude",
-                "model": "claude-opus-5-5",
-                "effort": "high",
-            },
-            "delegation": {
-                "three-tier": {"splitter": SOL, "card_review": OPUS},
-                "two-tier": {"splitter": FABLE, "card_review": SOL},
-            },
+            "task_plan": {"draft": role, "plan_review": role},
+            "sol": {"model": role["model"], "effort": role["effort"]},
+            "card_review": role,
+            "delegation": {"two-tier": {"splitter": role, "card_review": role}},
         }
 
 

@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-from dataclasses import asdict
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -14,6 +16,12 @@ from uuid import uuid4
 from multi_agent.core.dispatch import ImplementationChoice
 from multi_agent.core.handoff_routing import TEMPLATE_CHOICES, normalize_template
 from multi_agent.core.integration import IntegrationCandidate
+from multi_agent.core.model_policy import (
+    FLAGSHIP,
+    model_timeout,
+    planning_providers,
+    require_flagship,
+)
 from multi_agent.core.planning import PlanningInput, PlanningPhase, PlanningRequest
 from multi_agent.core.planning_execution import (
     PlanningExecutionPolicy,
@@ -35,8 +43,8 @@ from multi_agent.store.integration_store import IntegrationStore
 from multi_agent.store.project_store import ProjectStore
 
 from .integration_cli import inspect_integration_candidate
-from .integration_git import read_ref
-from .integration_verification import verification_view
+from .integration_git import _verify_refs, read_ref
+from .integration_verification import stage_review_satisfied, verification_view
 from .planning_context import capture_planning_policy
 from .planning_evidence import frozen_implementation_planner
 from .planning_inputs import validate_planning_input
@@ -45,6 +53,7 @@ from .snapshot import _git, _resolve_commit
 from .stage_scratch import allocate_stage_scratch, verified_stage_scratch
 from .task_cli import _PLAN_INPUTS, _interruptible, _plan, _program, _run, view_task
 from .task_inputs import RULES_PATH, freeze_project_rules
+from .workspaces import existing_executor_lease
 
 
 def add_stage_parser(
@@ -81,7 +90,7 @@ def add_stage_parser(
     start.add_argument(
         "--topology",
         choices=("three-tier", "two-tier"),
-        help="delegation topology (default: three-tier)",
+        help="delegation topology (default: two-tier)",
     )
     leads = start.add_mutually_exclusive_group()
     leads.add_argument("--sol", nargs=2, metavar=("MODEL", "EFFORT"))
@@ -103,7 +112,7 @@ def add_stage_parser(
     )
     start.add_argument("--codex-bin")
     start.add_argument("--claude-bin")
-    start.add_argument("--timeout", type=float, default=300)
+    start.add_argument("--timeout", type=float, default=model_timeout(300))
     start.add_argument("--grace", type=float, default=2)
     resume = operations.add_parser("resume", help="explicitly continue a claimed stage")
     resume.add_argument("stage_run_id")
@@ -167,7 +176,7 @@ def add_stage_parser(
     )
     review_scratch.add_argument("stage_run_id")
     review_scratch.add_argument(
-        "--seat", nargs=3, required=True, metavar=("PROVIDER", "MODEL", "EFFORT")
+        "--seat", nargs=3, default=FLAGSHIP, metavar=("PROVIDER", "MODEL", "EFFORT")
     )
     accept = operations.add_parser(
         "accept-scratch",
@@ -300,7 +309,11 @@ def _prerequisite_run(
         if item["stage_id"] in needed:
             needed.update(item["depends_on"])
             definitions[item["stage_id"]] = item
+    seen = {plan_id}
     while source_id := plan.get("source_plan_id"):
+        if source_id in seen:
+            raise ValueError("cyclic source plan history")
+        seen.add(source_id)
         if any(
             store.find_stage(plan["plan_id"], predecessor) is not None
             for predecessor in needed - {stage_id}
@@ -340,6 +353,77 @@ def _prerequisite_run(
     return None
 
 
+def _recorded_dependency(
+    store: ProjectStore, plan_id: str, run: StageRun
+) -> StageDependency | None:
+    """Read a self-contained delivery without reopening the old checkout."""
+    if run.scratch_identity is None:
+        from .project_continuation import inherited_dependency
+
+        return inherited_dependency(store, plan_id, run)
+    from multi_agent.core.planning import planning_hash
+
+    from .scratch_prerequisite import accepted_stage
+
+    proof = accepted_stage(store, run.stage_run_id)
+    if proof is None:
+        raise ValueError(f"stage {run.stage_id} requires an accepted scratch delivery")
+    return StageDependency(
+        stage_id=run.stage_id,
+        stage_run_id=run.stage_run_id,
+        plan_id=run.plan_id,
+        scratch=planning_hash(proof),
+        scratch_baseline=run.execution_baseline,
+    )
+
+
+@dataclass(frozen=True)
+class ContinuedStage:
+    run: StageRun
+    local_goal_id: str | None = None
+    receipt: StageDependency | None = None
+
+
+def continued_prerequisites(
+    store: ProjectStore, plan_id: str, claimed: set[str]
+) -> dict[str, ContinuedStage]:
+    """A missing cross-checkout proof must not fall back to the old live stage."""
+    from multi_agent.store.database import selected_archive
+
+    if selected_archive.get() is not None:
+        return {}
+    candidates = store.continued_stage_ids(plan_id) - claimed
+    if not candidates:
+        return {}
+    plan = store.show_plan(plan_id)
+    document = plan["document"]
+    if not document or not plan.get("source_plan_id"):
+        return {}
+    result: dict[str, ContinuedStage] = {}
+    for stage in document["stages"]:
+        key = stage["stage_id"]
+        if key not in candidates:
+            continue
+        run = _prerequisite_run(store, plan_id, key)
+        if run is None:
+            continue
+        origin = store.show_plan(run.plan_id)["goal"]
+        if origin["goal_id"] == plan["goal"]["goal_id"]:
+            continue
+        if origin["git_common_dir"] == plan["goal"]["git_common_dir"]:
+            # The user returned to the original checkout. Its delivery is
+            # still live and must be re-read under the regular stage gate.
+            result[key] = ContinuedStage(run, local_goal_id=origin["goal_id"])
+            continue
+        try:
+            result[key] = ContinuedStage(
+                run, receipt=_recorded_dependency(store, plan_id, run)
+            )
+        except (ValueError, OSError):
+            result[key] = ContinuedStage(run)
+    return result
+
+
 def _prerequisites(
     store: ProjectStore, database: Path, plan_id: str, stage: StagePlan
 ) -> tuple[StageDependency, ...]:
@@ -350,29 +434,7 @@ def _prerequisites(
             raise ValueError(
                 f"stage {identifier} has no verified delivery for plan {plan_id}"
             )
-        if run.scratch_identity is not None:
-            from multi_agent.core.planning import planning_hash
-
-            from .scratch_prerequisite import accepted_stage
-
-            proof = accepted_stage(store, run.stage_run_id)
-            if proof is None:
-                raise ValueError(
-                    f"stage {identifier} requires an accepted scratch delivery"
-                )
-            dependencies.append(
-                StageDependency(
-                    stage_id=identifier,
-                    stage_run_id=run.stage_run_id,
-                    plan_id=run.plan_id,
-                    scratch=planning_hash(proof),
-                    scratch_baseline=run.execution_baseline,
-                )
-            )
-            continue
-        from .project_continuation import inherited_dependency
-
-        carried = inherited_dependency(store, plan_id, run)
+        carried = _recorded_dependency(store, plan_id, run)
         if carried is not None:
             dependencies.append(carried)
             continue
@@ -466,13 +528,7 @@ def _integrated_prerequisites(
                 == record.target_baseline,
             )
             reviews = evidence["reviews"]
-            if (
-                evidence["superseded_by"] is None
-                and evidence["test_evidence_verification"] == "verified"
-                and reviews
-                and reviews[-1]["verification"] == "verified"
-                and reviews[-1]["assessment"]["status"] == "ready"
-            ):
+            if stage_review_satisfied(evidence):
                 suite = evidence["test"]
                 review = reviews[-1]
                 proof = StageIntegrationProof(
@@ -532,6 +588,51 @@ def _execution_baseline(
         "the stage baseline must contain the plan and every verified prerequisite candidate "
         "by ancestry or verified integration"
     )
+
+
+def _prerequisite_refs(
+    store: ProjectStore, database: Path, common: Path, stage: StageRun
+) -> tuple[tuple[str, str], ...]:
+    from .project_continuation import inherited_dependency
+
+    refs: dict[str, str] = {}
+
+    def expect(ref: str, commit: str) -> None:
+        if refs.setdefault(ref, commit) != commit:
+            raise ValueError(f"stage prerequisites disagree about reference {ref}")
+
+    with IntegrationStore.open_readonly(database) as integrations:
+        for item in stage.dependencies:
+            if "task_run_id" in item:
+                candidate = store.load_task(item["task_run_id"]).current_candidate
+                if not candidate or candidate.delivery.candidate != item["candidate"]:
+                    raise ValueError("stage prerequisite task candidate changed")
+                expect(candidate.delivery.ref, item["candidate"])
+            proof = item.get("integration")
+            if not proof:
+                continue
+            if "plan_id" in item:
+                source = store.load_stage(item["stage_run_id"])
+                if inherited_dependency(store, stage.plan_id, source) is not None:
+                    # A carried receipt pins the commit in the new clone.
+                    # The original repository and its private refs may be absent.
+                    continue
+            record = integrations.load_integration(proof["integration_id"])
+            result = record.result
+            if (
+                not isinstance(result, IntegrationCandidate)
+                or result.commit != proof["candidate"]
+                or record.repository != str(common)
+            ):
+                raise ValueError("stage prerequisite integration changed")
+            expect(result.ref, result.commit)
+            if integrations.load_integration_acceptance(record.integration_id) is None:
+                expect(record.target_ref, record.target_baseline)
+            if "task_run_id" not in item:
+                # A delegated stage depends on all its verified leaf candidates.
+                for member in record.members:
+                    expect(member.delivery.ref, member.delivery.candidate)
+    return tuple(sorted(refs.items()))
 
 
 def _handoff(
@@ -599,6 +700,7 @@ def resolve_stage_claim(
     reviewer: PlanningRequest | None,
     implementation_template: str | None = None,
     stage_scratch: bool = False,
+    baseline: str | None = None,
 ) -> tuple[StageRun | None, PlanningRequest, PlanningRequest]:
     """Resolve both first starts and repeated starts against the exact frozen roles."""
     if stage_scratch and mode != "delegate":
@@ -613,6 +715,12 @@ def resolve_stage_claim(
             raise StageClaimConflict(
                 f"stage has already been claimed in {existing.mode} mode"
             )
+        if baseline is not None:
+            repository = Path(store.show_plan(plan_id)["goal"]["repository"])
+            if _resolve_commit(repository, baseline) != existing.execution_baseline:
+                raise StageClaimConflict(
+                    "an existing stage retains its frozen execution baseline"
+                )
         frozen = store.load_planning_input(existing.planning_run_id)
         if stage_scratch and existing.scratch_identity is None:
             raise StageClaimConflict(
@@ -675,6 +783,7 @@ def _start(
         reviewer=PlanningRequest(*args.card_review) if args.card_review else None,
         implementation_template=args.implementation_template,
         stage_scratch=args.stage_scratch,
+        baseline=args.baseline,
     )
     from .continued_member import freeze_member, source_request
 
@@ -693,14 +802,20 @@ def _start(
         if existing.scratch_identity is not None:
             verified_stage_scratch(store, existing.stage_run_id)
         return stage_view(store, database, existing)
+    for request_role in (lead, reviewer):
+        require_flagship(request_role.provider, request_role.model, request_role.effort)
     goal = plan["goal"]
     repo, common = _repository(Path(goal["repository"]), database.parent)
     if str(common) != goal["git_common_dir"]:
         raise ValueError("repository Git metadata differs from the confirmed goal")
-    dependencies = _prerequisites(store, database, args.plan_id, selected)
-    baseline, dependencies = _execution_baseline(
-        repo, common, database, goal["baseline_commit"], dependencies, args.baseline
-    )
+
+    def resolve_prerequisites() -> tuple[str, tuple[StageDependency, ...]]:
+        required = _prerequisites(store, database, args.plan_id, selected)
+        return _execution_baseline(
+            repo, common, database, goal["baseline_commit"], required, args.baseline
+        )
+
+    baseline, dependencies = resolve_prerequisites()
     rules = freeze_project_rules(repo, baseline)
     stage_run_id = f"stage-{uuid4().hex}"
     value = PlanningInput(
@@ -753,8 +868,27 @@ def _start(
         else None,
         scratch_identity=scratch[1] if scratch else None,
     )
+
+    @contextmanager
+    def guard() -> Iterator[None]:
+        # Rebuild the full proof, including any integrated direct prerequisites.
+        # A new valid review cannot authorize the previously prepared handoff.
+        if resolve_prerequisites() != (baseline, dependencies):
+            raise ValueError("stage prerequisites changed before reservation")
+        refs = _prerequisite_refs(store, database, common, record)
+        if not refs:
+            yield
+            return
+        with existing_executor_lease(common, source=repo), _verify_refs(common, refs):
+            yield
+
     try:
-        store.reserve_stage(record, value, continued_member=continued)
+        store.reserve_stage(
+            record,
+            value,
+            continued_member=continued,
+            _guard=guard if dependencies else None,
+        )
     except Exception:
         if scratch is not None:
             scratch[0].rmdir()
@@ -767,9 +901,9 @@ def _start(
 
 def _capture_policy(args: argparse.Namespace) -> PlanningExecutionPolicy:
     return capture_planning_policy(
-        {p: _program(getattr(args, p + "_bin"), p) for p in ("codex", "claude")},
-        {"codex": 2, "claude": 2},
-        args.timeout if args.timeout is not None else 300,
+        {p: _program(getattr(args, p + "_bin"), p) for p in planning_providers()},
+        dict.fromkeys(planning_providers(), 2),
+        args.timeout if args.timeout is not None else model_timeout(300),
         args.grace if args.grace is not None else 2,
     )
 
@@ -849,7 +983,7 @@ def _implement(
             grace=policy.grace,
             max_attempts=None,
             codex_bin=policy.for_provider("codex").executable,
-            claude_bin=policy.for_provider("claude").executable,
+            claude_bin=policy.executables().get("claude"),
         )
     )
     result = stage_view(store, database, record)
@@ -916,7 +1050,26 @@ def list_stage_views(store: ProjectStore, plan_id: str) -> dict[str, Any]:
             frozen = store.load_planning_input(record.planning_run_id)
             item["topology"] = split_topology(frozen.draft_request)
         stages.append(item)
-    return {"kind": "project_stages", "plan_id": plan_id, "stages": stages}
+    result: dict[str, Any] = {
+        "kind": "project_stages",
+        "plan_id": plan_id,
+        "stages": stages,
+    }
+    carried = continued_prerequisites(
+        store, plan_id, {item["stage_id"] for item in stages}
+    )
+    if carried:
+        result["continued_prerequisites"] = [
+            source.receipt for source in carried.values() if source.receipt is not None
+        ]
+        local = [
+            {**source.run.to_dict(), "goal_id": source.local_goal_id}
+            for source in carried.values()
+            if source.local_goal_id is not None
+        ]
+        if local:
+            result["local_stage_sources"] = local
+    return result
 
 
 def dispatch_stage(

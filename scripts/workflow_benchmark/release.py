@@ -10,7 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from cohort import CASES, digest, git, read, save, utc
+from cohort import CASES, active_protocol, digest, git, read, save, utc
 
 
 def file_hash(path):
@@ -25,6 +25,8 @@ def runtime_imports(checkout, python, whole_task):
     if whole_task:
         expected.update(
             {
+                "multi_agent.core.model_policy": src
+                / "multi_agent/core/model_policy.py",
                 "multi_agent.core.whole_task_flow": src
                 / "multi_agent/core/whole_task_flow.py",
                 "workbench": scripts / "workbench.py",
@@ -51,14 +53,12 @@ def runtime_imports(checkout, python, whole_task):
 def seal(root):
     if (root / "release.json").exists():
         raise FileExistsError("Formal release already sealed")
-    registered = read(root / "registration.json")
+    registered = active_protocol(root)
     assert (
         digest((root / "registration.json").read_bytes())
         == read(root / "registration-seal.json")["sha256"]
     )
-    assert [r["instance_id"] for r in registered["protocol"]["case_order"]] == list(
-        CASES
-    )
+    assert [r["instance_id"] for r in registered["case_order"]] == list(CASES)
     software = root / "software"
     checkout = software / "checkout"
     manifest = software / "manifest.json"
@@ -138,19 +138,25 @@ def seal(root):
             }
         )
     preflight = read(root / "service-preflight.json")
-    assert all(p["reported_login"] for p in preflight["checks"].values())
+    codex = preflight["checks"]["codex"]
+    if (
+        not codex["reported_login"]
+        or not codex["available"]
+        or codex["model"] != registered["S"]["model"]
+        or codex["effort"] != registered["S"]["effort"]
+        or codex["sha256"] != file_hash(Path(codex["binary"]))
+    ):
+        raise ValueError(
+            "Preflight did not confirm this Codex binary, model and effort"
+        )
+    assert preflight["registration_sha256"] == file_hash(root / "registration.json")
     assert read(root / "trusted/self-check/no-answer-F01-1/result.json")["completed"]
     assert read(root / "rehearsal/recovery-1/result.json")["paid_model_calls"] == 0
     assert (
         read(root / "rehearsal/grading-recovery/latest.json")["paid_model_calls"] == 0
     )
     python = str(Path(sys.executable).absolute())
-    whole_task = (
-        read(root / "registration.json")["protocol"].get("W", {}).get("workflow_mode")
-        == "whole_task_owner"
-    )
-    loaded = runtime_imports(checkout, python, whole_task)
-    providers = read(root / "cli-environment.json")["providers"]
+    loaded = runtime_imports(checkout, python, whole_task=True)
     data = {
         "time_utc": utc(),
         "python": python,
@@ -160,13 +166,9 @@ def seal(root):
         "software_sha256": file_hash(manifest),
         "data_sha256": file_hash(root / "trusted/data/fast.parquet"),
         "manifests_sha256": file_hash(root / "baselines-seal.json"),
-        "codex_bin": providers["codex"]["binary"],
-        "claude_bin": providers["claude"]["binary"],
+        "codex_bin": codex["binary"],
         "cases": checks,
-        "providers": {
-            k: {**v, "sha256": file_hash(Path(v["binary"]))}
-            for k, v in providers.items()
-        },
+        "providers": {"codex": codex},
         "workbench_import": loaded["multi_agent"],
         "runtime_imports": loaded,
         "dependencies": {

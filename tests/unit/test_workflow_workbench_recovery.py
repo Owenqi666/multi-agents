@@ -188,7 +188,7 @@ def split(*card_ids):
             "attempts": {
                 "draft": [{"runtime": {"status": "succeeded", "result": {"cards": []}}}]
             },
-            "budget": {"codex": {"remaining": 1}},
+            "budget": {"draft": {"remaining": 1}},
         },
     }
 
@@ -213,7 +213,7 @@ def rejection():
                     }
                 ]
             },
-            "budget": {"codex": {"remaining": 2}, "claude": {"remaining": 1}},
+            "budget": {"draft": {"remaining": 2}, "review": {"remaining": 1}},
         },
     }
 
@@ -231,9 +231,9 @@ def delivered(card):
                     {
                         "request": {
                             "request": {
-                                "provider": "claude",
-                                "model": "claude-opus-5-5",
-                                "effort": "high",
+                                "provider": "codex",
+                                "model": "gpt-6.3-astra",
+                                "effort": "ultra",
                             }
                         }
                     }
@@ -246,15 +246,15 @@ def delivered(card):
                     "request": {
                         "decision": {
                             "choice": {
-                                "provider": "claude-code",
-                                "model": "claude-sonnet-5-5",
-                                "effort": "high",
+                                "provider": "codex",
+                                "model": "gpt-6.3-astra",
+                                "effort": "ultra",
                             }
                         },
                         "template_selection": {
                             "request": "auto",
                             "source_kind": "delegated",
-                            "planner_model": "gpt-6.2-sol",
+                            "planner_model": "gpt-6.3-astra",
                         },
                         "prompt_template_version": "implementation-v1",
                     }
@@ -318,8 +318,8 @@ def finish_stage(bench, *cards):
                     "seats": [
                         {
                             "provider": "codex",
-                            "requested_model": "gpt-6.1-terra",
-                            "requested_effort": "high",
+                            "requested_model": "gpt-6.3-astra",
+                            "requested_effort": "ultra",
                         }
                     ],
                 }
@@ -406,7 +406,7 @@ def test_split_failures_are_bounded_to_the_exact_empty_result(arm, failure):
     if failure == "protocol":
         planning["details"]["validation_error"] = "invalid card id"
     if failure == "budget":
-        planning["budget"]["codex"]["remaining"] = 0
+        planning["budget"]["draft"]["remaining"] = 0
     if failure == "provider":
         draft.update(status="failed", result=None, failure_category="rate_limited")
     if failure == "singleton":
@@ -432,7 +432,7 @@ def test_rejected_card_is_never_retried_blindly(arm, monkeypatch, failure):
             "split_run_id": "split",
         }
     if failure == "budget":
-        rejected["planning"]["budget"]["claude"]["remaining"] = 0
+        rejected["planning"]["budget"]["review"]["remaining"] = 0
     if failure == "wrong_phase":
         rejected["planning"]["phase"] = "failed"
     replies.extend(

@@ -8,8 +8,8 @@ import sys
 import time
 from pathlib import Path
 
-from batch import connection, path_for, update
-from cohort import read, register, save, utc
+from batch import connection, job_protocol, path_for, update
+from cohort import active_protocol, read, register, save, utc
 from ownership import identity
 
 STUB = r"""
@@ -28,7 +28,7 @@ if j.get("ignore_term_child"):
     time.sleep(40)
 else:
     time.sleep(0.5)
-Path(j["receipt"]).write_text(json.dumps({"status":"no_delivery","reason":"rehearsal","finished_epoch":time.time()}))
+Path(j["receipt"]).write_text(json.dumps({"arm":j["arm"],"status":"no_delivery","reason":"rehearsal","finished_epoch":time.time()}))
 """
 
 
@@ -72,7 +72,7 @@ def main(root):
             "baseline": "0" * 40,
             "problem_statement": "local rehearsal",
             "protected_paths": [],
-            "arm": row["arm"],
+            **job_protocol(active_protocol(root), row["arm"]),
             "started_epoch": start,
             "deadline_epoch": start + (3 if scenario == "early_parent_exit" else 60),
             "workbench_src": str(source.parents[1] / "src"),

@@ -46,6 +46,7 @@ from multi_agent.core.events import (
     SessionStarted,
     thaw_json,
 )
+from multi_agent.core.model_policy import MODEL, MODEL_TIMEOUT, require_flagship
 from multi_agent.job_activity import observe
 
 from .base import (
@@ -57,7 +58,14 @@ from .base import (
     TurnHandle,
     TurnResult,
 )
-from .codex_isolation import VERSION, CodexIsolation, isolated_environment
+from .codex_isolation import (
+    DESKTOP_VERSION,
+    SUPPORTED_VERSIONS,
+    VERSION,
+    CodexIsolation,
+    default_codex,
+    isolated_environment,
+)
 from .ownership import (
     Acquisition,
     OwnedTemporaryDirectory,
@@ -238,6 +246,31 @@ async def _read(process: Process) -> dict[str, Any] | str | None:
     return value
 
 
+def normalized_config(value: Any, version: str, profile: str) -> Any:
+    """Validate exactly the desktop serializer delta before applying the shared audit."""
+    if version != DESKTOP_VERSION or not isinstance(value, dict):
+        return value
+    config = copy.deepcopy(value)
+    try:
+        if "client_search_provider" in config:
+            raise ValueError("unexpected legacy field")
+        for key in ("code_mode", "rollout_trace", "responses"):
+            if config.pop(key) is not None:
+                raise ValueError("unexpected desktop configuration")
+        config["client_search_provider"] = None
+        permission = config["permissions"][profile]
+        if (
+            permission.pop("credentials") is not None
+            or permission["network"].pop("transparent_tcp") is not None
+            or config["features"].pop("mcp_shared_repl_cwd") is not True
+            or config["features"].pop("realtime_frames_local") is not False
+        ):
+            raise ValueError("desktop CLI defaults differ from the verified profile")
+    except (KeyError, TypeError, AttributeError) as error:
+        raise ValueError("desktop CLI configuration is incomplete") from error
+    return config
+
+
 class _ExecutionDeadlineExpired(TimeoutError):
     """The host rejected new I/O before attempting any process creation."""
 
@@ -382,7 +415,7 @@ class RuntimeAdapter(Adapter):
         provider: str,
         *,
         executable: str | None = None,
-        timeout: float = 180,
+        timeout: float = MODEL_TIMEOUT,
         deadline_at: float | None = None,
         grace: float = 2,
         log_dir: Path,
@@ -411,7 +444,9 @@ class RuntimeAdapter(Adapter):
         ):
             raise ValueError("timeout and grace must be finite positive durations")
         self.provider = provider
-        self.executable = executable or provider
+        self.executable = executable or (
+            default_codex() if provider == "codex" else provider
+        )
         self.timeout = timeout
         self.deadline_at = deadline_at
         self.grace = grace
@@ -496,6 +531,7 @@ class RuntimeAdapter(Adapter):
             raise ValueError("raw logs must be outside the review working directory")
         string_value(config.model, "requested model")
         string_value(config.effort, "requested effort")
+        require_flagship(self.provider, config.model, config.effort)
         session = SessionHandle(uuid4().hex)
         self._sessions[session] = config
         return session
@@ -869,10 +905,10 @@ class RuntimeAdapter(Adapter):
             isolation=isolation,
             cleanup_timer=state.deadline,
         )
-        if code != 0 or version.strip() != VERSION:
+        if code != 0 or version.strip() not in SUPPORTED_VERSIONS:
             raise RuntimeFailure(
                 Error(
-                    "Codex isolation requires the recorded 0.169.0 runtime",
+                    "Codex isolation requires CLI 0.169.0 or 0.177.3",
                     raw_type="adapter.isolation_failed",
                 )
             )
@@ -901,7 +937,7 @@ class RuntimeAdapter(Adapter):
         if state.cancelled:
             await self._send_cancel(state)
         await rpc.initialize()
-        await self._audit_codex(rpc, isolation)
+        await self._audit_codex(rpc, isolation, version.strip())
         auth = await rpc.request("account/read", {"refreshToken": False})
         if auth.get("account") is None:
             raise RuntimeFailure(
@@ -936,20 +972,42 @@ class RuntimeAdapter(Adapter):
                 "ephemeral": True,
             },
         )
+        # Older receipts omit thread metadata. When present it must describe
+        # the same fresh session, before any task text is sent to the runtime.
+        thread = object_value(response.get("thread"), "thread")
+        providers = {
+            string_value(source["modelProvider"], "modelProvider")
+            for source in (response, thread)
+            if "modelProvider" in source
+        }
         if (
             response.get("instructionSources") != []
             or response.get("approvalPolicy") != "never"
             or response.get("cwd") != str(state.config.cwd)
+            or ("cwd" in thread and thread["cwd"] != response["cwd"])
+            or thread.get("ephemeral", True) is not True
+            or thread.get("forkedFromId") is not None
+            or thread.get("turns", []) != []
+            or len(providers) > 1
         ):
             raise RuntimeFailure(
                 Error(
-                    "isolated thread returned unexpected instruction sources or policy",
+                    "isolated thread returned inconsistent session metadata or policy",
                     raw_type="adapter.isolation_failed",
                 )
             )
-        state.thread_id = string_value(
-            object_value(response.get("thread"), "thread").get("id"), "thread.id"
-        )
+        if (state.config.model == MODEL and response.get("model") != MODEL) or (
+            thread.get("model") is not None
+            and thread["model"] != response.get("model", state.config.model)
+        ):
+            raise RuntimeFailure(
+                Error(
+                    "Codex returned inconsistent thread model selection",
+                    FailureCategory.MODEL_UNAVAILABLE,
+                    raw_type="thread/start",
+                )
+            )
+        state.thread_id = string_value(thread.get("id"), "thread.id")
         self._observe(state, SessionStarted(state.thread_id, raw_type="thread/start"))
         if state.cancelled:
             raise RuntimeFailure(
@@ -992,7 +1050,10 @@ class RuntimeAdapter(Adapter):
             object_value(response.get("turn"), "turn").get("id"), "turn.id"
         )
         decoder = CodexDecoder(
-            state.thread_id, state.turn_id, structured=self.output_schema is not None
+            state.thread_id,
+            state.turn_id,
+            structured=self.output_schema is not None,
+            pinned_model=MODEL if state.config.model == MODEL else None,
         )
         if state.cancelled:
             await self._send_cancel(state)
@@ -1266,7 +1327,9 @@ class RuntimeAdapter(Adapter):
                     )
                 ) from error
 
-    async def _audit_codex(self, rpc: _Rpc, isolation: CodexIsolation) -> None:
+    async def _audit_codex(
+        self, rpc: _Rpc, isolation: CodexIsolation, version: str = VERSION
+    ) -> None:
         """Check the runtime's merged values and the sources before any turn.
 
         ConfigReadResponse serializes optional fields as null. Non-null defaults
@@ -1312,7 +1375,9 @@ class RuntimeAdapter(Adapter):
                     return False
             return True
 
-        config = response.get("config")
+        config = normalized_config(
+            response.get("config"), version, isolation.config["default_permissions"]
+        )
         layers = response.get("layers")
         origins = response.get("origins")
         if (
@@ -1420,10 +1485,10 @@ class RuntimeAdapter(Adapter):
                             isolation=isolation,
                             cleanup_timer=deadline,
                         )
-                        if code != 0 or version.strip() != VERSION:
+                        if code != 0 or version.strip() not in SUPPORTED_VERSIONS:
                             raise RuntimeFailure(
                                 Error(
-                                    "Codex isolation requires the recorded 0.169.0 runtime",
+                                    "Codex isolation requires CLI 0.169.0 or 0.177.3",
                                     raw_type="adapter.isolation_failed",
                                 )
                             )
@@ -1437,7 +1502,7 @@ class RuntimeAdapter(Adapter):
                         )
                         rpc = _Rpc(process)
                         await rpc.initialize()
-                        await self._audit_codex(rpc, isolation)
+                        await self._audit_codex(rpc, isolation, version.strip())
                         auth = await rpc.request(
                             "account/read", {"refreshToken": False}
                         )
@@ -1458,7 +1523,10 @@ class RuntimeAdapter(Adapter):
                             )
                         models, efforts = await self._codex_catalog(rpc)
                         return EnvironmentInfo(
-                            VERSION, auth["account"] is not None, models, efforts
+                            version.strip(),
+                            auth["account"] is not None,
+                            models,
+                            efforts,
                         )
                 finally:
                     try:
@@ -1493,7 +1561,7 @@ class RuntimeAdapter(Adapter):
     async def _codex_catalog(
         self, rpc: _Rpc
     ) -> tuple[tuple[str, ...], dict[str, tuple[str, ...]]]:
-        models: list[str] = []
+        excluded: set[str] = set()
         efforts: dict[str, tuple[str, ...]] = {}
         params: dict[str, Any] = {"includeHidden": False}
         cursors: set[str] = set()
@@ -1505,17 +1573,25 @@ class RuntimeAdapter(Adapter):
                 model = object_value(value, "model entry")
                 name = string_value(model.get("id"), "model.id")
                 levels = model.get("supportedReasoningEfforts")
-                if not isinstance(levels, list):
-                    raise TypeError("supportedReasoningEfforts must be an array")
-                if model.get("hidden") is not True:
-                    models.append(name)
-                    efforts[name] = tuple(
+                if model.get("hidden") is not False or not isinstance(levels, list):
+                    excluded.add(name)
+                    continue
+                try:
+                    advertised = tuple(
                         string_value(
                             object_value(level, "effort").get("reasoningEffort"),
                             "reasoningEffort",
                         )
                         for level in levels
                     )
+                except ValueError:
+                    excluded.add(name)
+                    continue
+                # An id excluded on any page cannot be reinstated by a later
+                # entry. Equal capabilities preserve the first display order.
+                if name in efforts and set(efforts[name]) != set(advertised):
+                    excluded.add(name)
+                efforts.setdefault(name, advertised)
             cursor = page.get("nextCursor")
             if cursor is None:
                 break
@@ -1524,7 +1600,9 @@ class RuntimeAdapter(Adapter):
                 raise ValueError("model/list pagination did not terminate")
             cursors.add(cursor)
             params["cursor"] = cursor
-        return tuple(models), efforts
+        for name in excluded:
+            efforts.pop(name, None)
+        return tuple(efforts), efforts
 
     async def check_environment(self) -> EnvironmentInfo:
         """Record version/login/catalog separately; never starts a model turn."""

@@ -380,11 +380,10 @@ def test_registration_routes_only_new_workflow_jobs_to_owner(arm, monkeypatch):
     protocol = arm.cohort.read(arm.root / "registration.json")["protocol"]
     arm.cohort.register(arm.root)
     roles = protocol["W"]["whole_task_roles"]
-    assert [roles[k][1] for k in ("owner", "support", "reviewer")] == [
-        "gpt-6.2-sol",
-        "claude-fable-5-2",
-        "gpt-6.1-terra",
-    ]
+    expected = ["codex", "gpt-6.3-astra", "ultra"]
+    assert roles == {role: expected for role in ("owner", "support", "reviewer")}
+    assert protocol["model_protocol"] == "whole-task-matched-direct-v2"
+    assert [protocol[k]["direct_replicate"] for k in ("S", "O")] == [1, 2]
     path = arm.root / "trusted/cases/F01/arenas.json"
     arenas = arm.cohort.read(path)
     arenas.update(
@@ -395,20 +394,22 @@ def test_registration_routes_only_new_workflow_jobs_to_owner(arm, monkeypatch):
         forbidden_runtime_paths=[],
         problem_sha256=arm.cohort.digest(b"Change a public value"),
     )
-    arenas["arms"]["S"] = str(arm.repo)
+    arenas["arms"].update(S=str(arm.repo), O=str(arm.repo))
     arm.cohort.save(path, arenas)
     (arm.repo.parent / "problem.txt").write_text("Change a public value")
     arm.cohort.save(
         arm.root / "release.json",
-        {"codex_bin": "unused", "claude_bin": "unused", "python": sys.executable},
+        {"codex_bin": "unused", "python": sys.executable},
     )
     monkeypatch.setattr(
         importlib.import_module("isolation"), "provider_bins", lambda job: {}
     )
-    for side in ("W", "S"):
-        job = arm.batch.create_job(
-            arm.root, {"arm": side, "case_id": "F01"}, arm.root / ("job-" + side)
-        )
+    for side in ("W", "S", "O"):
+        folder = arm.root / ("job-" + side)
+        row = {"arm": side, "case_id": "F01"}
+        job = arm.batch.create_job(arm.root, row, folder)
+        assert arm.batch.create_job(arm.root, row, folder) == job
+        assert "claude_bin" not in job
         if side == "W":
             assert (
                 job["workflow_mode"] == "whole_task_owner"
@@ -416,34 +417,52 @@ def test_registration_routes_only_new_workflow_jobs_to_owner(arm, monkeypatch):
             )
         else:
             assert "workflow_mode" not in job and "whole_task_roles" not in job
+            from direct import direct_role
+
+            assert direct_role(job) == tuple(expected)
+            with pytest.raises(ValueError, match="unregistered direct"):
+                direct_role(
+                    {**job, "direct_role": {**job["direct_role"], "effort": "high"}}
+                )
+        if side == "W":
+            job.pop("workflow_mode")
+        else:
+            job["direct_role"]["effort"] = "high"
+        arm.cohort.save(folder / "job.json", job)
+        with pytest.raises(ValueError, match="saved job differs"):
+            arm.batch.create_job(arm.root, row, folder)
+    assert "两次独立重复" in arm.report.markdown(arm.report.build(arm.root))
 
 
-def test_review_rejection_still_reaches_a_separate_score(arm, monkeypatch):
-    sha = commit(arm.cohort, arm.repo, "source", "test-only changed value\n")
-    offer = owner(arm, 1, sha)
-    raw = arm.cohort.read(offer["owner_receipt"])
-    checks = arm.private / "whole-task/checks" / sha
-    public, review = checks / "public.json", checks / "review.json"
+def test_archived_model_registration_is_readable_but_cannot_launch(arm):
+    path = arm.root / "registration.json"
+    data = arm.cohort.read(path)
+    data["protocol"].pop("model_protocol")
+    data["protocol"]["S"] = {
+        "provider": "codex",
+        "model": "gpt-6.2-sol",
+        "effort": "high",
+        "sessions": 1,
+    }
+    arm.cohort.save(path, data)
+    raw = path.read_bytes()
     arm.cohort.save(
-        public, {**raw, "status": "unverified", "started_epoch": 1, "finished_epoch": 3}
+        arm.root / "registration-seal.json", {"sha256": arm.cohort.digest(raw)}
     )
-    arm.cohort.save(review, {**raw, "status": "rejected"})
-    arm.delivery.publish_whole_task(
-        arm.job,
-        **offer,
-        verification="unverified",
-        verification_receipt=public,
-        review="rejected",
-        review_receipt=review,
-        pending=["unverified boundary"],
-    )
-    arm.batch.finalize(arm.root, arm.row(), arm.db)
-    # Feed the existing score reader a synthetic raw verdict for this exact patch.
-    # This tests score identity independently of the assessor's product verdict.
+    result = arm.report.build(arm.root)
+    assert "两次独立重复" not in arm.report.markdown(result)
+    assert result["registered_arms"]["S"]["model"] == "gpt-6.2-sol"
+    for action in (arm.cohort.register, arm.cohort.driver_directory):
+        with pytest.raises(ValueError, match="incompatible model protocol"):
+            action(arm.root)
+    assert path.read_bytes() == raw
+
+
+def write_score(arm, number=1):
     candidate = arm.folder / "predictions.jsonl"
     prediction = json.loads(candidate.read_bytes())
     code = arm.row()["case_id"]
-    grade = arm.root / "trusted/grading" / f"formal-{code}-W-1"
+    grade = arm.root / "trusted/grading" / f"formal-{code}-{arm.row()['arm']}-{number}"
     raw_report = grade / "eval_outputs" / arm.ident / "attempt-1/report.json"
     official = {
         "n_attempt": 1,
@@ -487,6 +506,32 @@ def test_review_rejection_still_reaches_a_separate_score(arm, monkeypatch):
             "grader_seconds": 1,
         },
     )
+    return grade
+
+
+def test_review_rejection_still_reaches_a_separate_score(arm, monkeypatch):
+    sha = commit(arm.cohort, arm.repo, "source", "test-only changed value\n")
+    offer = owner(arm, 1, sha)
+    raw = arm.cohort.read(offer["owner_receipt"])
+    checks = arm.private / "whole-task/checks" / sha
+    public, review = checks / "public.json", checks / "review.json"
+    arm.cohort.save(
+        public, {**raw, "status": "unverified", "started_epoch": 1, "finished_epoch": 3}
+    )
+    arm.cohort.save(review, {**raw, "status": "rejected"})
+    arm.delivery.publish_whole_task(
+        arm.job,
+        **offer,
+        verification="unverified",
+        verification_receipt=public,
+        review="rejected",
+        review_receipt=review,
+        pending=["unverified boundary"],
+    )
+    arm.batch.finalize(arm.root, arm.row(), arm.db)
+    # Feed the existing score reader a synthetic raw verdict for this exact patch.
+    # This tests score identity independently of the assessor's product verdict.
+    write_score(arm)
     monkeypatch.setattr(
         arm.batch,
         "official",

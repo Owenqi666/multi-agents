@@ -14,7 +14,7 @@ from multi_agent.store.project_store import ProjectStore
 
 from .integration_cli import _view, create_integration, inspect_integration_candidate
 from .integration_git import read_ref
-from .integration_verification import verification_view
+from .integration_verification import stage_review_satisfied, verification_view
 
 
 def integrate_stage(
@@ -138,11 +138,5 @@ def view_delegated_integration(
             latest = reviews[-1]
             result["review_round_id"] = latest["round_id"]
             result["review_snapshot_id"] = latest["snapshot_id"]
-            # Acceptance closes the target's accept action. The stage still
-            # needs a verified review bound to this exact candidate and suite.
-            result["review_satisfied"] = (
-                tests_passed
-                and latest["verification"] == "verified"
-                and latest["assessment"]["status"] == "ready"
-            )
+            result["review_satisfied"] = stage_review_satisfied(evidence)
         return result

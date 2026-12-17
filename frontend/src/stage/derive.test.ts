@@ -52,8 +52,8 @@ describe('deriveStory', () => {
     const two = deriveStory({ stage: { ...delegateStage, topology: 'two-tier' } });
     // The fixture includes Terra and Sonnet evidence. A two-tier chart must keep any observed additional seats.
     expect(tiersFor(two).at(-1)?.lanes.map(([tone]) => tone)).toEqual(['terra', 'sonnet']);
-    expect(two.beats[0]!.note).toContain('由 Sol 或 Opus 实施');
-    expect(deriveStory({ stage: delegateStage }).beats[0]!.note).toContain('由 Terra 或 Sonnet 实施');
+    expect(two.beats[0]!.note).toContain('各子卡分别复核和实施');
+    expect(deriveStory({ stage: delegateStage }).beats[0]!.note).toContain('各子卡分别复核和实施');
   });
 
   it('keeps the frozen two-tier layout when a repeated start specifies only its splitter', () => {
@@ -64,6 +64,13 @@ describe('deriveStory', () => {
     });
     expect(repeated.delegationTopology).toBe('two-tier');
     expect(tiersFor(repeated)).toEqual(tiersFor(frozen));
+  });
+
+  it('keeps both blind review seats on a single Astra lane', () => {
+    const request = { provider: 'codex', model: 'gpt-6.3-astra', effort: 'ultra' };
+    const story = withRunningJob(deriveStory({}), { action: 'task.review', args: { seats: [request, request] } });
+    expect(story.beats[0]!.holders.map((holder) => holder.key)).toEqual(['seat-1', 'seat-2']);
+    expect(tiersFor(story)).toEqual([{ label: '模型', lanes: [['astra', 'Astra']] }]);
   });
 
   it('draws only the steps that have records', () => {

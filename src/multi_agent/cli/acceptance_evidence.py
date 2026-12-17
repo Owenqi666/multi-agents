@@ -10,13 +10,17 @@ from collections import Counter
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from multi_agent.core import acceptance_assessment
+from multi_agent.core.acceptance_witnesses import pytest_witness, scenario_key
 from multi_agent.core.events import thaw_json
 from multi_agent.core.integration import IntegrationMember
-from multi_agent.core.review_input import ExecutedCommand
+from multi_agent.core.review_input import ExecutedCommand, IntegrationReviewInput
 from multi_agent.core.task_execution import task_execution_hash, task_execution_json
 
 from .behavior_evidence import MAX_BEHAVIOR_BYTES, unverified_check, verdict_exit_code
 from .workspaces import _git
+
+permits_extension = acceptance_assessment.permits_extension
 
 
 def criteria(members: tuple[IntegrationMember, ...]) -> list[dict[str, Any]]:
@@ -72,7 +76,12 @@ def check_plan(
         or not isinstance(plan["rows"], list)
     ):
         raise ValueError("acceptance plan must bind this integration and candidate")
-    tests = _unique(plan["scenarios"], {"id", "probe_sha256", "expected"}, "id")
+    tests = _unique(
+        plan["scenarios"],
+        {"id", "probe_sha256", "expected"},
+        "id",
+        frozenset({"check_name"}),
+    )
     required = plan.get("required_probes", [])
     if (
         not isinstance(required, list)
@@ -82,6 +91,9 @@ def check_plan(
         raise ValueError("expected distinct registered prerequisite probe hashes")
     if not all(_hash(t["probe_sha256"]) for t in tests.values()):
         raise ValueError("each scenario requires its frozen executable probe SHA256")
+    keys = [scenario_key(s) for s in tests.values()]
+    if not all(_text(name) for _, name in keys) or len(set(keys)) != len(keys):
+        raise ValueError("each scenario needs a distinct check name within its probe")
     known = {(c["task_run_id"], c["ordinal"]): c for c in source}
     seen = set()
     used = set()
@@ -161,44 +173,6 @@ def check_plan(
     return plan
 
 
-def permits_extension(prior: dict[str, Any], current: dict[str, Any]) -> bool:
-    """A new registration may add obligations without replacing evidence requirements."""
-    prev = {s["id"]: s for s in current["scenarios"]}
-    if not set(prior.get("required_probes", [])) <= set(
-        current.get("required_probes", [])
-    ):
-        return False
-    if any(prev.get(s["id"]) != s for s in prior["scenarios"]):
-        return False
-    rows = {(r["task_run_id"], r["ordinal"]): r for r in current["rows"]}
-    for old in prior["rows"]:
-        new = rows.get((old["task_run_id"], old["ordinal"]))
-        if not new or (old["coverage"] == "complete" and new["coverage"] != "complete"):
-            return False
-        now = {o["id"]: o for o in new["obligations"]}
-        added = len(now) > len(old["obligations"])
-        for original in old["obligations"]:
-            item = now.get(original["id"])
-            if (
-                not item
-                or item["text"] != original["text"]
-                or item.get("kind") != original.get("kind")
-                or item.get("command") != original.get("command")
-                or not set(original["scenarios"]) <= set(item["scenarios"])
-            ):
-                return False
-            added |= len(item["scenarios"]) > len(original["scenarios"])
-        if old["coverage"] == "joint" and new["coverage"] == "partial":
-            return False
-        if (
-            old["coverage"] == "partial"
-            and new["coverage"] in ("joint", "complete")
-            and not added
-        ):
-            return False
-    return True
-
-
 def read_raw(
     path: Path, repository: Path, not_before_ns: int
 ) -> tuple[dict[str, Any], str]:
@@ -225,31 +199,31 @@ def read_raw(
     return raw, hashlib.sha256(data).hexdigest()
 
 
-def _runtime_witness(
+def _command_witness(
     row: dict[str, Any],
-    repo: Path,
     candidate: str,
     commands: tuple[ExecutedCommand, ...],
-    test_evidence_hash: str | None = None,
-) -> bool:
-    """A declaration or syntax-only result is insufficient to substantiate a runtime row."""
+    test_evidence_hash: str | None,
+) -> bool | None:
+    """Validate command claims from sealed bytes, independently of temporary host files."""
     import hashlib
 
     obs = row.get("observation")
     if not isinstance(obs, dict):
-        return False
-    if "registered_command" in obs:
+        return None
+    if "registered_command" in obs or obs.get("mode") == "verified_registered_receipt":
         from .task_context import _json_bytes
 
         if not (
             obs.get("mode") == "verified_registered_receipt"
+            and _text(obs.get("registered_command"))
             and _hash(test_evidence_hash)
             and obs.get("test_evidence_hash") == test_evidence_hash
             and _hash(obs.get("stdout_sha256"))
             and type(obs.get("exit_code")) is int
-            and type(row["actual"]) is int
+            and type(row.get("actual")) is int
             and row["actual"] == obs["exit_code"]
-            and type(row["expected"]) is int
+            and type(row.get("expected")) is int
             and row["expected"] == 0
         ):
             return False
@@ -257,7 +231,7 @@ def _runtime_witness(
             manifest = thaw_json(command.manifest)
             if not isinstance(manifest, dict):
                 continue
-            declared = manifest["command"]
+            declared = manifest.get("command")
             if not isinstance(declared, dict):
                 continue
             args = declared.get("args")
@@ -265,18 +239,24 @@ def _runtime_witness(
             if not isinstance(args, list) or not isinstance(actual, dict):
                 continue
             if (
-                declared["name"] == obs["registered_command"]
+                declared.get("name") == obs["registered_command"]
                 and obs.get("argv") == [declared["executable"], *args]
                 and command.stdout.sha256 == obs.get("workbench_stdout_sha256")
                 and command.stdout.sha256 == obs["stdout_sha256"]
+                and type(actual.get("exit_code")) is int
                 and actual["exit_code"] == obs["exit_code"]
                 and manifest.get("candidate") == candidate
                 and manifest.get("qualified") is True
                 and hashlib.sha256(_json_bytes(manifest)).hexdigest()
                 == obs.get("manifest_sha256")
             ):
-                return True
-        return False
+                break
+        else:
+            return False
+        if "command_stdout_sha256" not in obs:
+            return True
+        if obs["command_stdout_sha256"] != obs["stdout_sha256"]:
+            return False
     if "command_stdout_sha256" in obs:
         # A registered workbench command can emit a structured black-box observation.
         # Require the already sealed stdout itself to contain this check, including its verdict.
@@ -296,6 +276,43 @@ def _runtime_witness(
                     ) == task_execution_json(want):
                         return True
         return False
+    return None
+
+
+def current_command_witnesses(
+    packet: dict[str, Any] | None, source: IntegrationReviewInput
+) -> bool:
+    if not packet:
+        return True
+    return all(
+        _command_witness(
+            row,
+            source.source.candidate or "",
+            source.commands,
+            source.test_evidence_hash,
+        )
+        is not False
+        for row in packet["checks"]
+        if isinstance(row, dict) and row.get("kind") != "unverified"
+    )
+
+
+def _runtime_witness(
+    row: dict[str, Any],
+    repo: Path,
+    candidate: str,
+    commands: tuple[ExecutedCommand, ...],
+    test_evidence_hash: str | None = None,
+) -> bool:
+    """A declaration or syntax-only result is insufficient to substantiate a runtime row."""
+    import hashlib
+
+    obs = row.get("observation")
+    if not isinstance(obs, dict):
+        return False
+    command_match = _command_witness(row, candidate, commands, test_evidence_hash)
+    if command_match is not None:
+        return command_match
     public = obs.get("public_test")
     name = (
         public.partition("::")[0]
@@ -332,50 +349,7 @@ def _runtime_witness(
         != obs["file_sha256"]
     ):
         return False
-    phases = obs.get("phase_results")
-    if (
-        not isinstance(phases, list)
-        or not phases
-        or not all(isinstance(p, dict) for p in phases)
-        or type(obs.get("pytest_exit")) is not int
-        or obs["pytest_exit"] not in (0, 1)
-        or row["expected"] != "passed"
-    ):
-        return False
-    if "::" not in public:
-        collected = obs.get("collected")
-        reported = [p.get("nodeid") for p in phases]
-        if (
-            obs.get("scope") != "file"
-            or not isinstance(collected, list)
-            or not collected
-            or not all(
-                isinstance(n, str) and n.startswith(public + "::")
-                for n in [*collected, *reported]
-            )
-            or len(set(collected)) != len(collected)
-            or len(set(reported)) != len(reported)
-            or not set(reported) <= set(collected)
-        ):
-            return False
-        if row["actual"] == "passed" and (
-            len(collected) != len(reported)
-            or obs.get("deselected") is not False
-            or obs.get("collection_errors") != []
-        ):
-            return False
-    if row["actual"] == "failed":
-        return any(
-            p.get("setup") == p.get("teardown") == "passed"
-            and p.get("call") == "failed"
-            and not p.get("wasxfail")
-            for p in phases
-        )
-    return row["actual"] == "passed" and all(
-        not p.get("wasxfail")
-        and all(p.get(k) == "passed" for k in ("setup", "call", "teardown"))
-        for p in phases
-    )
+    return pytest_witness(row)
 
 
 def refusal(
@@ -407,6 +381,51 @@ def refusal(
     return None
 
 
+def _check_component_rows(
+    packet: dict[str, Any],
+    component: dict[str, Any],
+    checks: list[Any],
+) -> None:
+    """Bind the process output to the rows actually used for remeasurement."""
+    from multi_agent.core.review_input import behavior_components
+
+    probe = component["probe_sha256"]
+    expected = Counter(map(task_execution_json, checks))
+    # The submission reader checks slice bounds, order and disjointness.
+    owned = component.get("checks")
+    span = component.get("repair_check_slice")
+    if span is not None:
+        owned = packet["checks"][slice(*span)]
+    elif "checks" not in component and len(packet.get("component_evidence", ())) == 1:
+        owned = packet["checks"]
+    if (
+        not isinstance(owned, list)
+        or Counter(map(task_execution_json, owned)) != expected
+    ):
+        raise ValueError(f"component checks must match the raw result of probe {probe}")
+
+    if "component_evidence" in component:
+        # A nested diagnostic with no measurements can still block the
+        # review. No nested receipt can transfer the rows to another run.
+        leaves = tuple(
+            behavior_components({**component, "checks": owned}, for_repair=True)
+        )
+        assigned: Counter[str] = Counter()
+        for leaf in leaves:
+            if not leaf.get("checks") and leaf.get("passed") is not True:
+                continue
+            if any(
+                leaf.get(k) != component[k] for k in ("probe_sha256", "result_sha256")
+            ):
+                raise ValueError(
+                    f"nested component changes execution for probe {probe}"
+                )
+            rows = leaf.get("checks", owned if len(leaves) == 1 else ())
+            assigned.update(map(task_execution_json, rows))
+        if assigned and assigned != expected:
+            raise ValueError(f"incomplete nested component checks for probe {probe}")
+
+
 def observed(
     plan: dict[str, Any],
     registration: dict[str, Any],
@@ -434,7 +453,11 @@ def observed(
     parts = packet.get("component_evidence", [packet])
     if not isinstance(parts, list) or any(not isinstance(p, dict) for p in parts):
         raise ValueError("invalid candidate behavior components")
-    runs = {(p.get("probe_sha256"), p.get("result_sha256")): p for p in parts}
+    runs: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for p in parts:
+        runs.setdefault(
+            (p.get("probe_sha256", ""), p.get("result_sha256", "")), []
+        ).append(p)
     included = Counter(task_execution_json(c) for c in packet["checks"])
     values = []
     seen = set()
@@ -448,11 +471,14 @@ def observed(
         ):
             raise ValueError("invalid acceptance execution receipt")
         probe = f["probe_sha256"]
-        component = runs.get((probe, f["sha256"]))
-        if probe in seen or probe not in registration["probes"] or not component:
+        matches = runs.get((probe, f["sha256"]))
+        if probe in seen or probe not in registration["probes"] or not matches:
             raise ValueError(
                 "unregistered, duplicated or mismatched executable behavior result"
             )
+        if len(matches) != 1:
+            raise ValueError(f"ambiguous behavior components for probe {probe}")
+        component = matches[0]
         seen.add(probe)
         raw, h = read_raw(Path(f["path"]), repository, registration["probes"][probe])
         if (
@@ -476,6 +502,7 @@ def observed(
             raise ValueError(
                 "raw behavior execution differs from the host's candidate-bound verdict"
             )
+        _check_component_rows(packet, component, raw["checks"])
         if probe in plan.get("required_probes", []):
             measured = []
             unverified = []
@@ -547,7 +574,7 @@ def ledger(
 ) -> dict[str, Any]:
     tests = {s["id"]: s for s in plan["scenarios"]}
     registered = {(r["task_run_id"], r["ordinal"]): r for r in plan["rows"]}
-    seen = {(v["id"], v["probe_sha256"]): v for v in values if "id" in v}
+    seen = {(v["probe_sha256"], v["id"]): v for v in values if "id" in v}
     runs = {v["probe_sha256"]: v for v in values if v.get("kind") == "required_probe"}
     required = [
         {
@@ -583,7 +610,7 @@ def ledger(
             results = []
             for name in o["scenarios"]:
                 test = tests[name]
-                v = seen.get((name, test["probe_sha256"]))
+                v = seen.get(scenario_key(test))
                 if v and (
                     v.get("observation", {}).get("registered_command")
                     != o.get("command")

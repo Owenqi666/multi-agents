@@ -5,6 +5,8 @@ from dataclasses import asdict
 from typing import Any
 from urllib.parse import quote
 
+from multi_agent.store.integration_store import UnresolvedConfirmationError
+
 from .actions import ActionConflict
 from .resources import ArchiveUnsupported, _owned, _ResourceStore, _scope
 from .workspace import Workspace
@@ -37,6 +39,18 @@ def delivery_summary(
         if receipt is None:
             raise ActionConflict("A delivery summary is available after acceptance.")
         record = store.load_integration(identifier)
+        pending = store.unresolved_behavior(identifier, receipt.review_round_id)
+        warnings = []
+        if pending is not None:
+            warnings.append(
+                f"审核轮 {_code(pending.round_id)} 仍有未解决的行为检查，不能作为后续阶段的通过依据。"
+            )
+        try:
+            store.require_confirmation_decisions(record)
+        except UnresolvedConfirmationError as error:
+            warnings.append(
+                f"交叉确认 {_code(error.confirmation_id)} 尚未解决，不能作为后续阶段的通过依据。"
+            )
         result = store.load_integration_test_result(identifier, receipt.test_attempt)
         tasks = [
             {"id": m.task_input.card.id, "goal": m.task_input.card.goal}
@@ -50,6 +64,7 @@ def delivery_summary(
         "diff": f"/diffs/snapshot/{quote(receipt.snapshot_id, safe='')}",
         "review": f"/reviews/{quote(receipt.review_round_id, safe='')}",
     }
+    review_label = "原验收审核轮" if warnings else "通过的审核轮"
     lines = [
         "## 集成交付摘要",
         "",
@@ -64,9 +79,12 @@ def delivery_summary(
         "",
         "### 测试与审核",
         "",
+        "测试和审核仍可能遗漏需求。请对照原始目标逐项核对验收证据。",
+        "",
         f"- 测试第 {receipt.test_attempt} 次通过，证据 SHA-256 {_code(receipt.test_evidence_hash)}",
         *(f"- {_code(c.command.name)}，退出码 {c.exit_code}" for c in result.commands),
-        f"- 通过的审核轮 {_code(receipt.review_round_id)}，冻结快照 {_code(receipt.snapshot_id)}",
+        f"- {review_label} {_code(receipt.review_round_id)}，冻结快照 {_code(receipt.snapshot_id)}",
+        *(f"- {warning}" for warning in warnings),
         f"- 审核检查点 SHA-256 {_code(receipt.review_checkpoint_hash)}",
         "",
         (

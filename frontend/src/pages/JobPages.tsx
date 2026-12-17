@@ -1,4 +1,4 @@
-import { api } from '../api/client';
+import { api, demoScenario } from '../api/client';
 import { ENVIRONMENT_ACTION, jobs, useJobs } from '../api/jobs';
 import { useRead } from '../api/reads';
 import { ApiError, errorText } from '../api/transport';
@@ -9,8 +9,10 @@ import { Link, to } from '../app/router';
 import { JobBadge, jobEnding } from '../components/Badge';
 import { EmptyState } from '../components/EmptyState';
 import { LogBlock } from '../components/LogBlock';
+import { recordingGap } from '../components/ReadNote';
 import { Facts, Page, RecordLink, Raw, Section } from './common';
 import { JobActivityView, useJobActivity } from './JobActivity';
+import { RecordedJobs } from './RecordedDemo';
 import { useState } from 'react';
 import { tx, joinList, pair } from '../i18n';
 
@@ -30,23 +32,29 @@ export function JobsPage() {
   const writesAllowed = useWorkspaceWritesAllowed();
   return (
     <Page kicker={tx('作业')} title={tx('最近的作业')} aside={<button type="button" className="btn small" onClick={() => void jobs.refreshRecent()}>{tx('刷新列表')}</button>}>
-      {!ready ? <p className="loading">{tx('正在读取作业…')}</p> : !recent.length ? (
+      {!ready ? <p className="loading">{tx('正在读取作业…')}</p> : import.meta.env.DEV && demoScenario() ? (
+        <RecordedJobs recent={recent}>{(items) => <JobList items={items} />}</RecordedJobs>
+      ) : !recent.length ? (
         <EmptyState title={tx('还没有作业')} body={writesAllowed ? tx('提出目标、生成计划或领取阶段时，页面会提交作业，它们会列在这里。') : undefined}
           action={writesAllowed ? <Link className="btn primary" href="/new">{tx('提出目标')}</Link> : undefined} />
-      ) : (
-        <ul className="job-list">
-          {recent.map((j) => (
-            <li key={j.job_id}>
-              <JobBadge job={j} />
-              <Link href={to('jobs', j.job_id)} className="job-list-action">{actionLabel(j.action)}</Link>
-              <span className="stamp">{timeText(j.created_at ?? j.started_at)}</span>
-              {j.exit_code !== null && j.exit_code !== undefined ? <span className="stamp">{tx('退出码')} {j.exit_code}</span> : null}
-              <span className="job-list-args">{argsSummary(j.args)}</span>
-            </li>
-          ))}
-        </ul>
-      )}
+      ) : <JobList items={recent} />}
     </Page>
+  );
+}
+
+function JobList({ items }: { items: Job[] }) {
+  return (
+    <ul className="job-list">
+      {items.map((j) => (
+        <li key={j.job_id}>
+          <JobBadge job={j} />
+          <Link href={to('jobs', j.job_id)} className="job-list-action">{actionLabel(j.action)}</Link>
+          <span className="stamp">{timeText(j.created_at ?? j.started_at)}</span>
+          {j.exit_code !== null && j.exit_code !== undefined ? <span className="stamp">{tx('退出码')} {j.exit_code}</span> : null}
+          <span className="job-list-args">{argsSummary(j.args)}</span>
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -73,7 +81,7 @@ export function JobPage({ id }: { id: string }) {
     const missing = read.error instanceof ApiError && read.error.status === 404;
     return (
       <Page kicker={tx('作业')} title={tx('作业')}>
-        {read.error ? (
+        {read.error ? recordingGap(read.error, tx('作业详情')) ?? (
           <EmptyState title={missing ? tx('找不到这个作业') : tx('读不到这个作业')} body={errorText(read.error)}
             action={missing ? undefined : <button type="button" className="btn" onClick={read.reload}>{tx('重新读取')}</button>} />
         ) : <p className="loading">{tx('正在读取作业…')}</p>}
@@ -149,7 +157,15 @@ export function JobPage({ id }: { id: string }) {
       {logs.length ? (
         <Section title={tx('作业日志')}>
           <ul className="plain-list">
-            {logs.map((a) => <li key={a.artifact_id}><Link href={`${to('logs', a.artifact_id)}?title=${encodeURIComponent(`${actionLabel(job.action)} ${a.stream}`)}`}>{a.stream}</Link> <span className="stamp">{a.byte_count.toLocaleString('en-US')} {tx('字节')}</span></li>)}
+            {logs.map((a) => {
+              const query = new URLSearchParams({ log: 'job', action: job.action, stream: a.stream });
+              return (
+                <li key={a.artifact_id}>
+                  <Link href={`${to('logs', a.artifact_id)}?${query}`}>{a.stream}</Link>{' '}
+                  <span className="stamp">{a.byte_count.toLocaleString('en-US')} {tx('字节')}</span>
+                </li>
+              );
+            })}
           </ul>
         </Section>
       ) : null}

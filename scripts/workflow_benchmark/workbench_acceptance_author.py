@@ -10,7 +10,7 @@ from collections import Counter
 from pathlib import Path, PurePosixPath
 
 from cohort import git, save
-from workbench import SONNET, WorkbenchInfrastructureError
+from workbench import FLAGSHIP, WorkbenchInfrastructureError
 from workbench_behavior import file_hash
 from workbench_probe_author import export_source, freeze_public_runtime
 
@@ -104,6 +104,7 @@ RETIRED_OBSERVERS = {
     "4efa9d543ed6839928ee17076ff969d238d0b33e3583fb93d29e36eb0df8a031",
     "0d99264d6f225edef6362eaf22dcf4b39c0f7e93ba244082c22cf8ae5cbd4b21",
     "e2ca3817a354a2200ea2497637e7e337508d8f869607d571198b6f40ba2511d0",
+    "5cf023d01b458b24f233f601b5462d1d810977f4a6aa176e2f5e999af74dbe76",
 }
 
 
@@ -377,7 +378,7 @@ def _select_once(
     # The two native transports, if needed, share one frozen selector and one budget.
     def request_hash(text):
         return task_execution_hash(
-            [iid, inputs, SONNET, bench.job["claude_bin"], text, schema, role]
+            [iid, inputs, FLAGSHIP, bench.job["codex_bin"], text, schema, role]
         )
 
     request = request_hash(prompt)
@@ -434,8 +435,8 @@ def _select_once(
             )
         design, error, runtime = asyncio.run(
             _run_project_turn(
-                PlanningRequest("claude", *SONNET[1:]),
-                executable=bench.job["claude_bin"],
+                PlanningRequest(*FLAGSHIP),
+                executable=bench.job["codex_bin"],
                 timeout=min(remaining(), seconds),
                 grace=2,
                 cwd=ctx,
@@ -448,7 +449,7 @@ def _select_once(
         )
         record = {
             "transport_attempt": transport_attempt,
-            "role": SONNET,
+            "role": FLAGSHIP,
             "prompt": prompt,
             "runtime": runtime,
             "error": error,

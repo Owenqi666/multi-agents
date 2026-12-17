@@ -2,7 +2,9 @@
 
 from typing import Any
 
-from multi_agent.core.task_execution import task_execution_hash
+from multi_agent.core.acceptance_witnesses import scenario_key
+from multi_agent.core.review_input import behavior_verdict
+from multi_agent.core.task_execution import task_execution_hash, task_execution_json
 
 from .acceptance_evidence import permits_extension
 from .behavior_evidence import (
@@ -44,7 +46,7 @@ def supplement(
     if (
         prior.get("plan_sha256") != task_execution_hash(old)
         or judgments.get("plan_sha256") != prior["plan_sha256"]
-        or judgments.get("plan") != old
+        or task_execution_json(judgments.get("plan")) != task_execution_json(old)
         or judgments.get("independently_reviewed") is not True
     ):
         raise ValueError(
@@ -72,6 +74,10 @@ def supplement(
     for registered, received in ((old, prior_packet), (plan, new_packet)):
         if received is None:
             continue
+        # Summaries omit ordinary components' rows and nested receipts. An
+        # inconsistent success must not become eligible by losing that detail.
+        if received.get("passed") is True and behavior_verdict(received) is not True:
+            raise ValueError("supplement cannot carry inconsistent behavioral evidence")
         packets.append(received)
         scope = received.get("acceptance_coverage")
         if (
@@ -83,11 +89,6 @@ def supplement(
             raise ValueError(
                 "supplement requires each original candidate-bound registered receipt"
             )
-    components = [
-        part
-        for packet in packets
-        for part in packet.get("component_evidence", [packet])
-    ]
     executions = [
         run for packet in packets for run in packet["acceptance_coverage"]["executions"]
     ]
@@ -106,21 +107,9 @@ def supplement(
                 [(r["probe_sha256"], r["sha256"]) for r in executions]
             ),
             "checks": [check for p in packets for check in p["checks"]],
-            "component_evidence": repair_component_summaries(packets)
-            or [
-                {
-                    k: v
-                    for k, v in part.items()
-                    if k
-                    not in (
-                        "checks",
-                        "acceptance_coverage",
-                        "prior_criterion_review",
-                        "component_evidence",
-                    )
-                }
-                for part in components
-            ],
+            "component_evidence": repair_component_summaries(
+                packets, include_ordinary=True
+            ),
             "acceptance_coverage": {
                 "version": 1,
                 "integration_id": plan["integration_id"],
@@ -150,11 +139,11 @@ def supplement(
         },
         plan["candidate"],
     )
-    eligible = {(s["id"], s["probe_sha256"]) for s in old["scenarios"]}
+    eligible = {scenario_key(s) for s in old["scenarios"]}
     previous = [
         v
         for v in prior["observations"]
         if v.get("kind") == "required_probe"
-        or (v.get("id"), v["probe_sha256"]) in eligible
+        or (v["probe_sha256"], v.get("id")) in eligible
     ]
     return packet, [*previous, *fresh]

@@ -27,6 +27,12 @@ export const TIERS: TierDef[] = [
 ];
 
 export function tiersFor(story: Story): TierDef[] {
+  // A single family can fill every role. Keep the actual lane and both
+  // independent holders without drawing empty lanes for historical models.
+  const models = story.beats.flatMap((beat) => beat.holders.filter((h) => !h.plain));
+  if (models.length && models.every((holder) => holder.tone === 'astra')) {
+    return [{ label: '模型', lanes: [['astra', 'Astra']] }];
+  }
   if (story.delegationTopology !== 'two-tier') return TIERS;
   const observed = new Set(story.beats.flatMap((b) => b.holders.map((h) => h.tone)));
   const other = TIERS[2]!.lanes.filter(([tone]) => observed.has(tone));
@@ -204,7 +210,7 @@ export class WeaveRenderer implements StageRenderer {
     });
     const axis = `<line class="tier-axis" x1="16" y1="${fmt(top - 10)}" x2="16" y2="${fmt(axisBottom)}"/>`
       + `<path class="tier-axis" d="M12.5 ${fmt(top - 5)} L16 ${fmt(top - 11)} L19.5 ${fmt(top - 5)}"/>`
-      + tx('<text class="tier" x="16" y="{0}" text-anchor="middle">等级</text>', fmt(top - 18));
+      + (tiers.length > 1 ? tx('<text class="tier" x="16" y="{0}" text-anchor="middle">等级</text>', fmt(top - 18)) : '');
     base += axis + `<line class="rail-rule" x1="8" y1="${fmt(railsTop - 6)}" x2="${fmt(this.W - 8)}" y2="${fmt(railsTop - 6)}"/>`;
     gutter += axis + `<line class="rail-rule" x1="8" y1="${fmt(railsTop - 6)}" x2="${this.gutter}" y2="${fmt(railsTop - 6)}"/>`;
     for (const lane of this.lanes.values()) {

@@ -7,6 +7,7 @@ const PREFIX = 'multi-agent.goal-draft:';
 export interface GoalDraft {
   goal: string;
   saved_at: string;
+  pending?: { baseline: string; projectId: string; advisors: 0 | 1 | 2 };
 }
 
 /** One draft per repository; a form opened from a consultation keeps its edits apart. */
@@ -18,12 +19,25 @@ export function loadDraft(key: string): GoalDraft | null {
   try {
     const value: unknown = JSON.parse(window.localStorage.getItem(key) ?? 'null');
     if (value && typeof value === 'object' && typeof (value as GoalDraft).goal === 'string' && (value as GoalDraft).goal.trim()) {
-      return { goal: (value as GoalDraft).goal, saved_at: String((value as GoalDraft).saved_at ?? '') };
+      const draft = value as GoalDraft;
+      const pending = draft.pending;
+      const valid = pending && typeof pending.baseline === 'string'
+        && typeof pending.projectId === 'string' && [0, 1, 2].includes(pending.advisors);
+      return { goal: draft.goal, saved_at: String(draft.saved_at ?? ''), pending: valid ? pending : undefined };
     }
   } catch {
     /* unreadable storage or an old value: no draft */
   }
   return null;
+}
+
+/** Mark only this draft, including if the page closes before the POST settles. */
+export function markPending(key: string, goal: string, pending?: GoalDraft['pending']): void {
+  const current = loadDraft(key);
+  if (current?.goal !== goal) return;
+  try {
+    window.localStorage.setItem(key, JSON.stringify({ ...current, pending }));
+  } catch { /* optional browser storage */ }
 }
 
 export function saveDraft(key: string, goal: string): void {

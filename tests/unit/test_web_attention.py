@@ -356,6 +356,33 @@ def test_actual_integration_acceptance_clears_the_queue(workflow):
     assert not reasons()
 
 
+def test_failed_tests_do_not_offer_rework_without_a_blocking_finding(workflow):
+    ws = Workspace.open(workflow.repository, workflow.base)
+    workflow.database = ws.database
+    task_reviews.prepare(workflow)
+    for program in workflow.reviewers.values():
+        workflow_helpers.configure(program, reports_by_candidate={})
+    review = workflow_helpers.successful(
+        *task_reviews.review_arguments(workflow, dual=True), "--no-auto-rework", code=1
+    )
+    assert review["assessment"]["status"] == "needs_rework"
+    assert review["assessment"]["reasons"] == ["candidate_tests_failed"]
+    assert not review["current_eligible"]
+    task = workflow.first["task_run_id"]
+    shown = workflow_helpers.successful(
+        "task", "show", "--task", task, "--database", ws.database
+    )
+    assert shown["tests"][0]["details"]["retry_ready"]
+    assert shown["next_action"]["kind"] == "user_decision"
+    assert shown["next_action"]["review_round_id"] == review["round_id"]
+    assert "blocking finding" in shown["next_action"]["detail"]
+    [item] = [
+        i for i in read_attention(ws, ReadGate())["items"] if i["kind"] == "review"
+    ]
+    assert item["href"] == "/tasks/" + task
+    assert "test" in item["detail"] and "rework" not in item["detail"]
+
+
 def test_repair_clears_current_task_review_decision(workflow):
     ws = Workspace.open(workflow.repository, workflow.base)
     workflow.database = ws.database

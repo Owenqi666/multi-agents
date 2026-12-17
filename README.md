@@ -1,6 +1,6 @@
 # Multi-agents
 
-Multi-agents is a local macOS workbench for building and reviewing software with Codex and Claude Code. Each reviewer sees a frozen copy of the change, its requirements, and any available test evidence. You can trace a finding back to the code the reviewer saw.
+Multi-agents is a local macOS workbench for building and reviewing software with Codex. Live roles use `gpt-6.3-astra` at `ultra` effort. Planning, implementation and review run in independent sessions. Each reviewer sees a frozen copy of the change, its requirements, and any available test evidence. You can trace a finding back to the code the reviewer saw.
 
 You can plan a multi-stage project, start with a single task, or review existing work by choosing two Git commits or pasting a patch. Each instance serves one user and one repository. The interface is available in English and Chinese.
 
@@ -8,9 +8,9 @@ You can plan a multi-stage project, start with a single task, or review existing
 
 ## Whole-task workflow release
 
-The public baseline is tagged `workflow-v1.0.0-rc.1-public.1`. To use that exact version, run `git switch --detach workflow-v1.0.0-rc.1-public.1` after cloning. The tag versions the workflow independently of the Python package.
+This checkout uses the Astra workflow. The following tag, demo and scores describe the earlier multi-provider release. The public baseline is tagged `workflow-v1.0.0-rc.1-public.1`. To use that exact version, run `git switch --detach workflow-v1.0.0-rc.1-public.1` after cloning. The tag versions the workflow independently of the Python package.
 
-From a confirmed goal, choose **Open whole-task workspace**, select an owner and an independent reviewer, then choose **Run whole-task workflow**. The owner delivers a Git commit. The host runs public checks against that commit, and review findings go back to the same owner. The workspace shows the patch, test results and review decision. For staged projects, the workbench can choose the implementation handoff format automatically or use your v1/v2 override. [Whole-task UI and CLI](docs/workbench.md#run-a-whole-task-with-an-owner) · [Handoff selection](docs/workbench.md#choose-the-first-implementation-handoff)
+From a confirmed goal, choose **Open whole-task workspace**, set the time budget and optional advisor, then choose **Run whole-task workflow**. The owner delivers a Git commit. The host runs public checks against that commit, and review findings go back to the same owner. The workspace shows the candidate commit, test results and review decision. To inspect the full patch, [compare the baseline and candidate in your target repository](docs/workbench.md#run-a-whole-task-with-an-owner). For staged projects, the workbench can choose the implementation handoff format automatically or use your v1/v2 override. [Whole-task UI and CLI](docs/workbench.md#run-a-whole-task-with-an-owner) · [Handoff selection](docs/workbench.md#choose-the-first-implementation-handoff)
 
 Two previously seen FeatureBench tasks received targeted follow-up work before independent CPU grading. These scores describe the delivered patches. Performance on new tasks under a matched budget remains open.
 
@@ -23,7 +23,7 @@ D01 had six additional skips outside the scored denominator. D02's twelve preser
 
 ## Follow a change from request to acceptance
 
-In the recorded demo, a report should display `ready` once its backend value is available. The candidate still displays `draft`. Its tests pass because they accept either value.
+The recorded demo fixes the backend value at `AMOUNT = 1`. The scripted reviewer expects `ready`, but the candidate still displays `draft`. The test accepts both values, so the command passes.
 
 1. **Plan and implement.** Repository rules assign the backend to Codex and the frontend to Claude Code. The planner schedules the frontend after the backend. Independent tasks can run in separate Git worktrees. The home inbox links to stages, tasks, and reviews that need your attention.
 2. **Test and review.** One or two independent reviewers inspect the tested candidate. In the demo, a reviewer flags `draft` and links to `frontend/status.js:1`. You can record your judgment, ask that reviewer a question about the frozen snapshot, or start a repair task linked to the finding.
@@ -33,12 +33,14 @@ In the recorded demo, a report should display `ready` once its backend value is 
 
 *Two independent reviews of a frozen patch, captured in Chromium with scripted model responses.*
 
+Before accepting, compare the requested behavior with the assertions the reviewer saw. For this demo, assert `ready` for the supplied input. If a real project also needs a fallback for a missing value, test that case separately. The recording only exercises the fixed input. A passing command and an approving review can both miss the same requirement. [How to read the evidence](docs/workbench.md#check-the-evidence-before-accepting)
+
 ## How a browser action reaches a model
 
 | Layer | Design |
 | --- | --- |
 | React and TypeScript | Implementation and reviewer follow-ups use `POST /api/jobs`. The service returns HTTP 202 and the browser polls by job ID. A human decision on a finding goes to `POST /api/reviews/{id}/decisions`, which returns HTTP 201 with the saved decision. [Typed client](frontend/src/api/client.ts) |
-| Python service and CLI | One loopback service serves the UI and API. It translates jobs into Python CLI invocations, owns the subprocess, and records its exit status. Codex communicates through its local App Server over JSON-RPC. Claude Code streams JSON from a headless subprocess. [Job controller](src/multi_agent/web/jobs.py) · [Provider adapters](src/multi_agent/adapters/runtime.py) |
+| Python service and CLI | One loopback service serves the UI and API. It translates jobs into Python CLI invocations, owns the subprocess, and records its exit status. Codex communicates through its local App Server over JSON-RPC. The legacy adapter can still interpret Claude Code sessions. [Job controller](src/multi_agent/web/jobs.py) · [Provider adapters](src/multi_agent/adapters/runtime.py) |
 | Git and SQLite | The workbench checks each candidate diff against the task's allowed paths before integration. SQLite records review attempts transactionally, so a late reply stays attached to its original attempt. At acceptance the service rechecks the candidate and target refs. [Candidate checks](src/multi_agent/cli/task_candidates.py) · [State transitions](src/multi_agent/core/transitions.py) · [Acceptance checks](src/multi_agent/cli/integration_verification.py) |
 
 The job page shows each reviewer's progress. After an interruption, you can retry just the missing reviewers on the same snapshot once recovery is available. An eligible task test can run again on the same candidate under the original conditions. Earlier reviews stay attached to the test run they examined. You can reopen historical runs in a read-only archive. [Archive guide](docs/workbench.md#open-a-read-only-archive)
@@ -59,7 +61,7 @@ Open the URL printed by Vite. The default scenario ends in acceptance. Append `?
 
 ### Run against your own repository
 
-Install Git, Python 3.12 or later, uv, and the Node.js toolchain above. Single-task planning requires both the `codex` and `claude` executables. Sign in to the providers you use. The project test runner requires **Codex CLI 0.169.0** even when Claude implements the change. The Claude implementation adapter requires **Claude Code 2.1.325**.
+Install Git, Python 3.12 or later, uv, and the Node.js toolchain above. Sign in to Codex with access to `gpt-6.3-astra` and `ultra`. The workbench prefers the bundled macOS Codex CLI **0.177.3**. It also recognizes the original **0.169.0** protocol, whose model catalog can lack Astra. Supply `--codex-bin /path/to/codex` to choose an audited executable. Missing model access blocks the run. No Claude login is required for the current workflow.
 
 From the workbench source checkout, point the service at a Git repository with at least one commit and a private data directory outside that repository and its worktrees.
 
@@ -74,7 +76,7 @@ uv run python -m multi_agent.web --repository "$REPO" --data-dir "$DATA" --port 
 
 Open the printed URL. On **New goal**, check provider login status, inspect the rules and registered test commands for your chosen baseline, or copy a rules template. Commit your rules to `.multi-agent/rules.yaml` on that baseline. The setup check lists the commands. The first test run checks whether they execute in the test environment. [Project setup guide](docs/workbench.md#set-the-project-rules)
 
-For an end-to-end change, confirm the goal and open its **whole-task workspace**. Choose an owner and independent reviewer to implement, test and revise a cumulative patch under one time limit. [Whole-task workflow](docs/workbench.md#run-a-whole-task-with-an-owner)
+For an end-to-end change, confirm the goal and open its **whole-task workspace**. Set a time limit for the owner and independent reviewer to implement, test and revise a cumulative patch. [Whole-task workflow](docs/workbench.md#run-a-whole-task-with-an-owner)
 
 ## Verification
 
@@ -83,6 +85,7 @@ To submit frozen candidate commits to an independent coding benchmark, use the [
 ```sh
 scripts/verify.sh
 (cd frontend && corepack pnpm run check)
+(cd frontend && corepack pnpm run build)
 (cd frontend && corepack pnpm exec playwright install chromium && corepack pnpm run e2e)
 ```
 

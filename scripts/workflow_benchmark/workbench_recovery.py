@@ -10,6 +10,7 @@ from cohort import git, save
 from workbench import check_test_infrastructure, qualified_nonzero
 
 from multi_agent.core.path_patterns import path_matches
+from multi_agent.core.task_execution import task_execution_json
 
 
 def require(condition, reason):
@@ -218,7 +219,7 @@ def recover_stage(bench, plan_id, entry, failure):
         and not current["acceptance"]
         and not current["superseded_by"]
         and current["candidate"]["commit"] == failure.candidate
-        and current["test"] == failure.test,
+        and task_execution_json(current["test"]) == task_execution_json(failure.test),
         "integration failure is no longer current",
     )
     if failure.review is not None:
@@ -262,7 +263,8 @@ def recover_stage(bench, plan_id, entry, failure):
         require(
             record["integration_id"] == previous["integration_id"]
             and record["verification"] == "verified"
-            and record["acceptance"] == previous["acceptance"]
+            and task_execution_json(record["acceptance"])
+            == task_execution_json(previous["acceptance"])
             and record["candidate"]["commit"]
             == record["acceptance"]["candidate"]["commit"],
             "upstream acceptance differs from its frozen receipt",

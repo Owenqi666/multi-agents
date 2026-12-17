@@ -1,6 +1,6 @@
 # Web interface
 
-The React and TypeScript frontend shows the handoff between models, task worktrees, test results and review findings. The interface is available in Chinese and English; the switch in the top corner keeps the choice in the browser, and the first visit follows the browser language. The same build works with the local Python service and with the offline integration environment. [Project guide](../docs/workbench.md)
+The React and TypeScript frontend shows handoffs between agents, task worktrees, test results and review findings. The interface is available in Chinese and English. The switch in the top corner keeps the choice in the browser, and the first visit follows the browser language. The same build works with the local Python service and with the offline integration environment. [Project guide](../docs/workbench.md)
 
 ## Run the recorded demo
 
@@ -12,7 +12,11 @@ corepack pnpm install --frozen-lockfile
 corepack pnpm mock
 ```
 
-Open the URL printed in the terminal. The default `accept` scenario follows a project to an acceptance receipt. Append `?mock=rework` to inspect a blocking finding and the revised candidate, `?mock=dual-partial` to see a failed reviewer retry, or `?mock=cancel` for cancellation and interruption. The page reads saved HTTP responses and simulates job polling. It requires no model login or running Python service. [Sample format and recording](../docs/web-api/samples/README.md)
+Open the URL printed in the terminal. The default `accept` scenario follows a project to an acceptance receipt. Append `?mock=rework` to inspect a blocking finding and the revised candidate, `?mock=dual-partial` to see a failed reviewer retry, or `?mock=cancel` for cancellation and interruption. The page replays saved HTTP responses, including the model names from the original run, and simulates job polling. It requires no model login or running Python service. [Sample format and recording](../docs/web-api/samples/README.md)
+
+In `dual-partial`, open **Before the retry** and **After the retry** under **Recorded steps** on the home page to compare the same job at two points. In `cancel`, choose **Cancelled job** or **Job interrupted by a restart**. Each link reloads the sample at the indicated request number (`at`). You can replay a job only once the recording reaches its outcome.
+
+**Jobs** shows jobs replayed in this page session and, when a list is recorded, finished or interrupted jobs from that list. Reloading resets simulated submissions. Open `/jobs?mock=cancel` to see the recorded list.
 
 ## Connect to a running service
 
@@ -23,6 +27,8 @@ BRIDGE_URL=http://127.0.0.1:8765 corepack pnpm dev
 ```
 
 The example port should match the one printed by your backend. Vite proxies `/api` to that origin. To explore the animated handoff stage by itself, run `corepack pnpm specimen`.
+
+Run **Check Codex environment** to confirm that Codex offers `gpt-6.3-astra` with `ultra` reasoning. Every new role uses this configuration automatically. The standalone, task and integration review forms default to two blind reviewers in separate sessions on the same input. You can choose one reviewer instead. The whole-task workflow uses one independent reviewer. If the model is unavailable, the workbench keeps the original request for retry. The evidence panel shows reported model and effort separately and marks missing reports as unconfirmed.
 
 ## Interface text
 

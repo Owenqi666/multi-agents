@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { useJobs } from '../api/jobs';
 import { HELD, lockBusy, readWithLock, useRead } from '../api/reads';
-import { errorText } from '../api/transport';
+import { ApiError, errorText } from '../api/transport';
 import type { ArtifactPage, Diff, FrozenFile } from '../api/types';
 import { useArchiveMode } from '../api/workspace';
 import { shortId } from '../app/labels';
@@ -92,7 +92,7 @@ function joinLogPages(pages: ArtifactPage[]): string {
 export function LogPage({ id, title, locking }: { id: string; title: string; locking: boolean }) {
   const { active, submitting, ready } = useJobs();
   const [pages, setPages] = useState<ArtifactPage[]>([]);
-  const [problem, setProblem] = useState<string | null>(null);
+  const [pageError, setPageError] = useState<ApiError | string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const limit = 8192;
   const first = useRead<ArtifactPage>(`log/${id}/0`, () => api.artifact(id, 0, limit), { locking });
@@ -103,18 +103,19 @@ export function LogPage({ id, title, locking }: { id: string; title: string; loc
     if (!last || last.next_offset === null || held || loadingMore) return;
     const offset = last.next_offset;
     const fetchPage = () => api.artifact(id, offset, limit);
-    setProblem(null);
+    setPageError(null);
     setLoadingMore(true);
     try {
       const p = await (locking ? readWithLock(fetchPage) : fetchPage());
       if (p === HELD || lockBusy(p)) return;
       setPages((xs) => [...xs, p]);
     } catch (e) {
-      setProblem(errorText(e));
+      setPageError(e instanceof ApiError ? e : String(e));
     } finally {
       setLoadingMore(false);
     }
   };
+  const problem = pageError && errorText(pageError);
   const joined: ArtifactPage | null = all.length
     ? { offset: all[0]!.offset, next_offset: last!.next_offset, byte_count: last!.byte_count, sha256: last!.sha256, text: joinLogPages(all), stream: all[0]!.stream }
     : null;

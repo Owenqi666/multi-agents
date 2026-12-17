@@ -11,6 +11,7 @@ from typing import Any
 from uuid import uuid4
 
 from multi_agent.adapters.project_planner import _run_project_turn
+from multi_agent.core.model_policy import model_timeout, require_flagship
 from multi_agent.core.planning import PlanningRequest
 from multi_agent.core.review_input import (
     ExecutedReviewInput,
@@ -147,6 +148,7 @@ def answer_question(args: argparse.Namespace) -> dict[str, Any]:
     with TaskReviewStore.open_readonly(database) as store:
         finding, seat = resolve_finding(store, anchor)
         snapshot = load_review_input(store, anchor.snapshot_id)
+    require_flagship(seat.provider, seat.model, seat.effort)
     ensure_external(directory, snapshot)
     start_actor(
         "review", anchor.round_id, f"followup:{seat.key}", seat.provider, anchor.attempt
@@ -161,7 +163,7 @@ def answer_question(args: argparse.Namespace) -> dict[str, Any]:
                 executable=args.codex_bin
                 if seat.provider == "codex"
                 else args.claude_bin,
-                timeout=180,
+                timeout=model_timeout(180),
                 grace=2,
                 cwd=cwd,
                 log_dir=directory / "logs" / "followups" / uuid4().hex,

@@ -191,6 +191,7 @@ def replay(scenario, directory, monkeypatch, capsys):
     "path", sorted(SCENARIOS.glob("*.json")), ids=lambda path: path.stem
 )
 def test_phase_one_scenario(path, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("MULTI_AGENT_PROFILE", "legacy-v1")
     scenario = json.loads(path.read_text())
     assert replay(scenario, tmp_path / "first", monkeypatch, capsys) == replay(
         scenario, tmp_path / "second", monkeypatch, capsys

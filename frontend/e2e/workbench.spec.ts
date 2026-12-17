@@ -10,8 +10,8 @@ import { copyFileSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import type { Attention, Delivery, IntegrationRecord, Job, JobActivity, ReviewFindings } from '../src/api/types';
-import { act, NetworkLog, OfflineEnv, pick, readback, RECORDS, refreshEnvironments, REPO, settled } from './support';
+import type { Attention, Delivery, IntegrationRecord, Job, JobActivity, ReviewFindings, ReviewRound } from '../src/api/types';
+import { act, NetworkLog, OfflineEnv, expectRole, readback, RECORDS, refreshEnvironments, REPO, settled } from './support';
 import { claim, directStage, goalToPlan, integrationReview, leavesToIntegration } from './flow';
 
 test.use({ deviceScaleFactor: 2, permissions: ['clipboard-read', 'clipboard-write'] });
@@ -240,8 +240,8 @@ test('首次接入：按选中的提交检查规则，草稿留在本机，未�
     await expect(commands.getByText('build', { exact: true })).toBeVisible();
     await expect(commands.getByText('test', { exact: true })).toBeVisible();
     await expect(panel.getByText('就是当前 HEAD')).toBeVisible();
-    await expect(panel.getByText('还没有确认登录')).toHaveCount(2);
-    await expect(panel.getByText('现在就可以写下目标并直接确认原文；规则和登录可以之后再补。')).toBeVisible();
+    await expect(panel.getByText('还没有确认登录')).toHaveCount(1);
+    await expect(panel.getByText('无需登录或添加规则即可直接确认原文。确认后，目标的基线提交就固定了。')).toBeVisible();
     await shot(page, 'p4-1-head-with-rules');
 
     // A commit without rules: the template can be copied; nothing is written or started.
@@ -250,6 +250,7 @@ test('首次接入：按选中的提交检查规则，草稿留在本机，未�
     await expect(panel.getByText('不是当前 HEAD')).toBeVisible();
     await expect(commands).toHaveCount(0);
     await expect(panel.getByLabel('规则文件模板')).toContainText('version: 1');
+    await expect(panel.getByText(/请将新提交的 SHA 填入「基线提交」/)).toBeVisible();
     await panel.getByRole('button', { name: '复制模板' }).click();
     await expect(panel.getByText('已复制到剪贴板。')).toBeVisible();
     expect(await page.evaluate(() => navigator.clipboard.readText())).toContain('commands:');
@@ -296,7 +297,7 @@ test('首次接入：按选中的提交检查规则，草稿留在本机，未�
     expect((await api<{ items: Job[] }>(page, env.url, 'jobs')).items).toEqual([]);
 
     // With a valid baseline the original text is confirmed before any provider is checked.
-    await expect(panel.getByText('还没有确认登录')).toHaveCount(2);
+    await expect(panel.getByText('还没有确认登录')).toHaveCount(1);
     await act(page, '直接确认为目标');
     await expect(page).toHaveURL(/\/projects\//);
     await page.goto(`${env.url}/new`);
@@ -305,13 +306,13 @@ test('首次接入：按选中的提交检查规则，草稿留在本机，未�
 
     // After the environment checks the panel shows the observed sign-in.
     await refreshEnvironments(page);
-    await expect(panel.getByText('已登录')).toHaveCount(2);
+    await expect(panel.getByText('已登录')).toHaveCount(1);
     await shot(panel, 'p4-7-providers-signed-in');
     await inspect(page, 'p4-7-providers-signed-in', [panel], looks);
 
     // A consultation that fails keeps the draft and leads back through the inbox.
     await goal.fill('FAIL-CONSULT Build the quarterly report.');
-    await pick(page, '第一位顾问', 'claude-fable-5-2', 'low');
+    await expectRole(page, '第一位顾问');
     await act(page, '请顾问完善');
     await expect(page).toHaveURL(/\/consultations\//);
     const consultationId = decodeURIComponent(new URL(page.url()).pathname.split('/').pop()!);
@@ -391,8 +392,8 @@ test('待办、作业恢复、审查意见和交付摘要：从两个可领取�
     await shot(page, 'p1-2-plan-located-stage');
 
     // Claiming it fails in planning: its row turns into the failed stage, the other stays.
-    await pick(located, '阶段负责人', 'gpt-6.2-sol', 'low');
-    await pick(located, '卡片复核', 'claude-opus-5-5', 'low');
+    await expectRole(located, '阶段负责人');
+    await expectRole(located, '卡片复核');
     await act(page, '领取这个阶段', located);
     await home(page, env.url);
     await expect(inboxRow(page, 'Stage amount')).toContainText('可以领取这个阶段');
@@ -423,8 +424,8 @@ test('待办、作业恢复、审查意见和交付摘要：从两个可领取�
     await expect(page).toHaveURL(integrationUrl);
 
     // ---- 2 作业进展: a two-seat review; the first report arrives, the second seat is still running.
-    await pick(page, '审核席位 1', 'gpt-6.2-sol', 'low');
-    await pick(page, '审核席位 2', 'claude-opus-5-5', 'low');
+    await expectRole(page, '审核席位 1');
+    await expectRole(page, '审核席位 2');
     const auto = page.getByLabel(/自动返工/);
     if (await auto.isChecked()) await auto.uncheck();
     await page.getByRole('button', { name: '开始审核', exact: true }).click();
@@ -532,6 +533,10 @@ test('待办、作业恢复、审查意见和交付摘要：从两个可领取�
     ]);
     // The verdict of the round is the reviewers', whatever the user recorded.
     expect(stored.status).toBe('needs_rework');
+    const frozen = await readback<ReviewRound>(page, `${env.url}/api/resources/review/${encodeURIComponent(roundId)}`);
+    expect(frozen).toMatchObject({ assessment_scope: 'historical_frozen_input', source_current: null,
+      verification: 'unverified', current_eligible: false, assessment: { status: 'needs_rework' } });
+    await expect(section(page, '意见').locator('.badge-muted').filter({ hasText: '冻结的审核意见' })).toHaveText('冻结的审核意见 · 需要返工');
     await expect(section(page, '意见').getByText('需要返工', { exact: true })).toBeVisible();
     await shot(page, 'p3-1-findings-same-id-two-seats');
 
@@ -548,9 +553,7 @@ test('待办、作业恢复、审查意见和交付摘要：从两个可领取�
     await expect(page.getByLabel('基线提交')).not.toBeEditable();
     await expect(section(page, '来源意见')).toContainText('seat-2');
     await shot(page, 'p3-2-linked-correction-form');
-    // The substitute Codex catalog has no default review model, so one is chosen here.
-    await page.getByLabel('指定复核模型', { exact: true }).check();
-    await pick(page, '规划复核', 'gpt-6.2-sol', 'low');
+    await expectRole(page, '规划复核');
     await act(page, '开始单卡规划');
     await expect(page).toHaveURL(/\/task-plans\/(?!new)/);
     const planningRunId = decodeURIComponent(new URL(page.url()).pathname.split('/').pop()!);
@@ -776,6 +779,19 @@ test('离线演示模式：回放录制的样例，新面板按回放的步骤�
     await expect(inbox(page).getByText('可以领取这个阶段')).toBeVisible();
     await shot(page, 'demo-home');
 
+    // A direct link, history traversal and a full reload must stay in this recording.
+    const child = page.locator(`.home-below a[href^="/integrations/${CHILD}"]`);
+    await expect(child).toHaveAttribute('href', `/integrations/${CHILD}?mock=rework`);
+    await child.click();
+    await expect(page.getByLabel('交付摘要', { exact: true })).toBeVisible();
+    await page.goBack();
+    await expect(child).toBeVisible();
+    await page.goForward();
+    await expect(page).toHaveURL(`${base}/integrations/${CHILD}?mock=rework`);
+    await page.reload();
+    await expect(page.getByRole('note')).toContainText('演示：这里回放录制好的样例「rework」');
+    await expect(page.getByLabel('交付摘要', { exact: true })).toBeVisible();
+
     // The accepted integration's job: the activity is recorded, with nothing left to continue.
     await open('job', '/jobs/100003e0000000000000000000000000');
     await expect(page.getByRole('heading', { name: '概况', exact: true })).toBeVisible();
@@ -790,6 +806,13 @@ test('离线演示模式：回放录制的样例，新面板按回放的步骤�
     await open('review-56', `/reviews/${ROUND}`, 'rework', 56);
     await expect(card).toBeVisible();
     await expect(thread).toHaveCount(0);
+    // Leave the original view in this tab's history and reopen it through the workbench.
+    const reviewsLink = page.getByRole('navigation', { name: '主导航' }).getByRole('link', { name: '审核', exact: true });
+    await reviewsLink.click();
+    await page.getByLabel('记录类型').selectOption('review');
+    await page.getByLabel('记录 ID').fill(ROUND);
+    await page.getByRole('button', { name: '打开记录' }).click();
+    await expect(card).toBeVisible();
     // A judgement the recording does not hold is refused, in words that say this is a demo.
     await card.getByText('记录你的判断').click();
     await card.getByRole('radio', { name: '存疑' }).click();
@@ -800,6 +823,7 @@ test('离线演示模式：回放录制的样例，新面板按回放的步骤�
     // The findings were read again after the refusal: still nothing under this one.
     await settled(page);
     await expect(thread).toHaveCount(0);
+    await expect(page).toHaveURL(`${base}/reviews/${ROUND}?mock=rework&at=56`);
     // Step 57, the recorded judgement, and then what the recording read after it (step 58).
     await card.getByRole('radio', { name: '确认存在' }).click();
     await card.getByLabel('判断的理由').fill('The candidate still shows draft.');
@@ -808,6 +832,30 @@ test('离线演示模式：回放录制的样例，新面板按回放的步骤�
     await expect(thread).toContainText('The candidate still shows draft.');
     await expect(thread.locator('.thread-entry')).toHaveCount(1);
     await shot(page, 'demo-review-judged');
+    const judged = `${base}/reviews/${ROUND}?mock=rework&at=58`;
+    await expect(page).toHaveURL(judged, { timeout: 3000 });
+    await expect(reviewsLink).toHaveAttribute('href', '/reviews?mock=rework&at=58');
+    // A judgement changes the current entry, leaving the previous views at their own step.
+    await page.goBack();
+    await expect(page).toHaveURL(`${base}/reviews?mock=rework&at=56`);
+    await expect(page.getByLabel('记录类型')).toBeVisible();
+    await page.goBack();
+    await expect(page).toHaveURL(`${base}/reviews/${ROUND}?mock=rework&at=56`);
+    await expect(card).toBeVisible();
+    await settled(page);
+    await expect(thread).toHaveCount(0, { timeout: 3000 });
+    await page.goForward();
+    await expect(page.getByLabel('记录类型')).toBeVisible();
+    await page.goForward();
+    await expect(page).toHaveURL(judged);
+    await expect(thread.locator('.thread-entry')).toHaveCount(1);
+    await page.reload();
+    await expect(card).toBeVisible();
+    await settled(page);
+    await shot(page, 'demo-review-reloaded');
+    await expect(thread.locator('.thread-entry')).toHaveCount(1);
+    await expect(thread).toContainText('The candidate still shows draft.');
+    await expect(page).toHaveURL(judged);
 
     // Steps 58, 61 and 67 opened directly: the judgement, then the answer, then the linked planning.
     await open('review-58', `/reviews/${ROUND}`, 'rework', 58);
@@ -829,17 +877,24 @@ test('离线演示模式：回放录制的样例，新面板按回放的步骤�
     await settled(page);
     await expect(thread.locator('.thread-entry')).toHaveCount(2);
     await expect(card.getByLabel('要问的问题')).toHaveValue('');
+    await expect(page).toHaveURL(`${base}/reviews/${ROUND}?mock=rework&at=61`);
     await open('review-67', `/reviews/${ROUND}`, 'rework', 67);
     await expect(thread.locator('.thread-entry')).toHaveCount(3);
-    await expect(thread.getByRole('link', { name: /单卡规划/ })).toHaveAttribute('href', '/task-plans/10000400000000000000000000000000');
+    const planLink = thread.getByRole('link', { name: /单卡规划/ });
+    await expect(planLink).toHaveAttribute('href', '/task-plans/10000400000000000000000000000000?mock=rework&at=67');
     await shot(page, 'demo-review');
+    await planLink.click();
+    await expect(page).toHaveURL(`${base}/task-plans/10000400000000000000000000000000?mock=rework&at=67`);
+    await page.reload();
+    await expect(page.getByRole('note')).toContainText('演示：这里回放录制好的样例「rework」');
+    await expect(page.getByRole('heading', { name: '卡片', exact: true })).toBeVisible();
 
     // Step 72: the lineage has used its rework, and the page says why nothing is offered.
     await open('rework-72', `/integrations/${PARENT}`, 'rework', 72);
     await expect(page.getByLabel('返工资格')).toContainText('现在不能返工');
     await expect(page.getByLabel('返工资格')).toContainText('This integration lineage has already reserved its rework.');
     // Step 71 read the parent again: it now points at the integration the rework produced.
-    await expect(page.getByRole('link', { name: '打开返工后的集成' })).toHaveAttribute('href', `/integrations/${CHILD}`);
+    await expect(page.getByRole('link', { name: '打开返工后的集成' })).toHaveAttribute('href', `/integrations/${CHILD}?mock=rework&at=72`);
     await expect(page.getByRole('button', { name: '按阻塞意见返工（每条谱系一次）' })).toHaveCount(0);
 
     // Step 78: the delivery summary of the accepted child.

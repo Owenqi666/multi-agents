@@ -1,4 +1,4 @@
-"""Process-local Codex policies, pinned to the recorded 0.169.0 contract.
+"""Process-local Codex policies for the recorded CLI and audited desktop variant.
 
 The official, unmodified config schema and its provenance live in
 protocol/codex/config.schema.json and config-schema-source.json. Native command
@@ -16,6 +16,7 @@ from tempfile import mkdtemp
 from typing import Any
 
 from multi_agent.core.events import Error, FailureCategory
+from multi_agent.core.model_policy import legacy_profile
 from multi_agent.core.workspaces import WorkspaceRecord
 
 from .ownership import Acquisition, IsolationOwnership, OwnershipLedger
@@ -26,6 +27,11 @@ from .runtime_decode import RuntimeFailure
 PROFILE = "multi-agent-frozen-review"
 IMPLEMENTATION_PROFILE = "multi-agent-owned-implementation"
 VERSION = "codex-cli 0.169.0"
+DESKTOP_VERSION = "codex-cli 0.177.3"
+SUPPORTED_VERSIONS = (VERSION, DESKTOP_VERSION)
+_DESKTOP_CODEX = Path(
+    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+)
 
 # These are schema-defined switches, not arbitrary -c keys. Disabling discovery
 # is additional to auditing effective configuration and instruction sources.
@@ -592,3 +598,10 @@ class CodexIsolation:
         self._removed = True
         self.recorder.emit("isolation_removed", owner=str(self.root))
         return True
+
+
+def default_codex() -> str:
+    """Use the Astra-capable desktop runtime when installed. Explicit CLI paths win."""
+    if legacy_profile():
+        return "codex"
+    return str(_DESKTOP_CODEX) if os.access(_DESKTOP_CODEX, os.X_OK) else "codex"

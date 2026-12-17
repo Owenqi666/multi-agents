@@ -25,13 +25,12 @@ from multi_agent.core.task_test_execution import (
 from multi_agent.core.tasks import NamedCommand
 
 from .base import EnvironmentInfo
-from .codex_isolation import CodexIsolation
+from .codex_isolation import SUPPORTED_VERSIONS, CodexIsolation
 from .ownership import OwnershipLedger, RuntimeOwnershipReceipt
 from .probe.process import Process, SpawnFailed
 from .probe.recording import Redactor
 from .runtime_decode import RuntimeFailure, RuntimeJSONError
 from .test_isolation import (
-    VERSION,
     create_test_isolation,
     test_command_environment,
     validate_test_configuration,
@@ -498,8 +497,12 @@ class TaskTestRuntimeAdapter:
         )
         requirements = await self._request("configRequirements/read", None)
         try:
+            assert self._result.environment and self._result.environment.cli_version
             observations = validate_test_configuration(
-                config, requirements, self._isolation
+                config,
+                requirements,
+                self._isolation,
+                self._result.environment.cli_version,
             )
         except (TypeError, ValueError) as error:
             raise TestProtocolError(str(error)) from error
@@ -570,9 +573,9 @@ class TaskTestRuntimeAdapter:
             self._result = replace(
                 self._result, environment=EnvironmentInfo(cli_version=version or None)
             )
-            if code != 0 or version != VERSION:
+            if code != 0 or version not in SUPPORTED_VERSIONS:
                 raise TestProtocolError(
-                    "test command protocol requires actual codex-cli 0.169.0"
+                    "test command protocol requires actual codex-cli 0.169.0 or 0.177.3"
                 )
         finally:
             await self._isolation.terminate(process, self.policy.grace)
@@ -692,6 +695,8 @@ class TaskTestRuntimeAdapter:
             or value.get("stderr") != ""
         ):
             raise TestProtocolError("invalid streamed test command result")
+        assert self._result.environment and self._result.environment.cli_version
+        version = self._result.environment.cli_version.removeprefix("codex-cli ")
         code = value["exitCode"]
         mapped = code if 0 <= code <= 255 and code != 124 else None
         self._result = replace(
@@ -700,7 +705,7 @@ class TaskTestRuntimeAdapter:
             reported_exit_code=code,
             request_settled=True,
             exit_code=mapped,
-            exit_code_provenance="codex-v0.169.0-runtime-normalized"
+            exit_code_provenance=f"codex-v{version}-runtime-normalized"
             if mapped is not None
             else None,
         )

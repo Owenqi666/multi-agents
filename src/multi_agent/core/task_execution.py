@@ -64,8 +64,12 @@ def task_execution_value(value: Any) -> Any:
 
 
 def task_execution_json(value: Any) -> str:
+    return _canonical_json(task_execution_value(value))
+
+
+def _canonical_json(payload: Any) -> str:
     return json.dumps(
-        task_execution_value(value),
+        payload,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
@@ -74,7 +78,12 @@ def task_execution_json(value: Any) -> str:
 
 
 def task_execution_hash(value: Any) -> str:
-    return hashlib.sha256(task_execution_json(value).encode("utf-8")).hexdigest()
+    return task_payload_hash(task_execution_value(value))
+
+
+def task_payload_hash(payload: Any) -> str:
+    """Hash already decoded JSON without walking it again for dataclasses or bytes."""
+    return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
 
 
 def prepared_for_task(attempt: TaskAttempt) -> TaskExecutionPrepared | None:

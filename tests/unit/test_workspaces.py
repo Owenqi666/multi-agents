@@ -81,6 +81,21 @@ def workspace_repo(tmp_path):
     return repo, baseline
 
 
+def test_unavailable_baseline_blob_identifies_the_affected_input(workspace_repo):
+    repo, _ = workspace_repo
+    oid = _git(repo, "hash-object", "--stdin", input_bytes=b"unsaved").strip()
+    tree = _git(
+        repo,
+        "mktree",
+        "--missing",
+        input_bytes=b"100644 blob " + oid + b"\tconftest.py\n",
+    ).strip()
+    with pytest.raises(ValueError, match="baseline Git blob") as error:
+        workspaces._baseline_files(repo, tree.decode())
+    assert "conftest.py" in str(error.value)
+    assert oid.decode() in str(error.value)
+
+
 def _source_state(repo):
     files = {}
 

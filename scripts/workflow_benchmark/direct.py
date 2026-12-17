@@ -1,4 +1,4 @@
-"""Run a single native S or O session on the registered public problem."""
+"""Run one of the two matched native sessions on the registered public problem."""
 
 from __future__ import annotations
 
@@ -28,7 +28,6 @@ CONSOLE_OUTPUT_BYTES = public_test_bridge.CONSOLE_OUTPUT_BYTES
 REQUEST = public_test_bridge.REQUEST
 RESPONSE = public_test_bridge.RESPONSE
 
-CHOICES = {"S": ("codex", "gpt-6.2-sol"), "O": ("claude", "claude-opus-5-5")}
 INSTRUCTIONS = f"""Work independently in the supplied source tree. Implement the issue and deliver the finished changes in this session. The host records the candidate from your edits.
 {public_test_bridge.TEST_INSTRUCTIONS}
 Keep the registered checks and configuration intact. Work only on this issue using the supplied repository. To finish, return status delivered or no_delivery and a short summary."""
@@ -89,13 +88,29 @@ def public_test_config(job):
     }
 
 
+def direct_role(job):
+    from cohort import model_protocol
+
+    protocol = model_protocol()
+    arm = job["arm"]
+    if (
+        arm not in ("S", "O")
+        or job.get("model_protocol") != protocol["model_protocol"]
+        or job.get("direct_role") != protocol[arm]
+    ):
+        raise ValueError("unregistered direct benchmark role")
+    role = protocol[arm]
+    return role["provider"], role["model"], role["effort"]
+
+
 async def session(job, workspace, state):
     from multi_agent.adapters.base import Permission, SessionConfig
     from multi_agent.adapters.implementation_runtime import ImplementationRuntimeAdapter
+    from multi_agent.adapters.runtime import RuntimeAdapter, RuntimeFailure
     from multi_agent.core.events import Completed
     from multi_agent.core.task_execution import task_execution_value
 
-    provider, model = CHOICES[job["arm"]]
+    provider, model, effort = direct_role(job)
     logs = state / "logs"
     logs.mkdir()
     schema = {
@@ -110,15 +125,34 @@ async def session(job, workspace, state):
     remaining = job["deadline_epoch"] - time.time()
     if remaining <= 0:
         raise TimeoutError("arm deadline reached before session")
+    # Registration can outlive the provider catalog. Keep discovery logs
+    # separate from native turns, on the same absolute arm deadline.
+    options = {
+        "executable": job[provider + "_bin"],
+        "timeout": remaining,
+        "deadline_at": asyncio.get_running_loop().time() + remaining,
+        "grace": 2,
+    }
+    check = RuntimeAdapter(provider, log_dir=state / "dispatch-preflight", **options)
+    try:
+        info = await check.check_environment()
+    except RuntimeFailure as error:
+        raise RuntimeError(
+            f"Direct preflight failed before dispatch: {error}"
+        ) from error
+    if info.logged_in is not True:
+        raise RuntimeError("Direct preflight found no provider login")
+    advertised = (info.model_efforts or {}).get(model, ())
+    if model not in (info.models or ()) or effort not in advertised:
+        raise RuntimeError(f"Direct runtime does not advertise {model} / {effort}")
+    if time.time() >= job["deadline_epoch"]:
+        raise TimeoutError("arm deadline reached during direct preflight")
     adapter = ImplementationRuntimeAdapter(
         provider,
         workspace=workspace,
-        executable=job[provider + "_bin"],
-        timeout=remaining,
-        deadline_at=asyncio.get_running_loop().time() + remaining,
-        grace=2,
         log_dir=logs,
         output_schema=schema,
+        **options,
     )
     root = Path(workspace.root)
     bridge = public_test_bridge.registered_command_bridge(
@@ -128,7 +162,7 @@ async def session(job, workspace, state):
         prompt = job["problem_statement"] + "\n\n" + INSTRUCTIONS
         (state / "prompt.txt").write_text(prompt)
         handle = await adapter.start_session(
-            SessionConfig(model, "high", Permission.WORKSPACE_WRITE, root)
+            SessionConfig(model, effort, Permission.WORKSPACE_WRITE, root)
         )
         turn = await adapter.submit_turn(handle, prompt)
 
@@ -170,8 +204,8 @@ def main(job):
     if git(repo, "rev-parse", "HEAD").decode().strip() != base:
         raise ValueError("source baseline differs")
     paths = protected(job)
-    if job["arm"] == "S":
-        install_codex_policy(paths, runtime_denials(job))
+    direct_role(job)
+    install_codex_policy(paths, runtime_denials(job))
     if time.time() >= job["deadline_epoch"]:
         raise TimeoutError("deadline before worktree")
     with executor_lock(repo) as lease:

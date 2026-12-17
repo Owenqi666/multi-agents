@@ -71,9 +71,11 @@ def repository(tmp_path):
 
 @pytest.fixture
 def executables(tmp_path, monkeypatch):
+    monkeypatch.delenv("MULTI_AGENT_PROFILE", raising=False)
     capture = tmp_path / "runtime.jsonl"
     monkeypatch.setenv("FAKE_RUNTIME_CAPTURE", str(capture))
     selected = (
+        "gpt-6.3-astra",
         "gpt-6.2-astra",
         "gpt-6.2-sol",
         "gpt-6.1-terra",
@@ -100,7 +102,7 @@ def executables(tmp_path, monkeypatch):
                     "hidden": False,
                     "supportedReasoningEfforts": [
                         {{"reasoningEffort": level}}
-                        for level in (("high",) if name == "gpt-6.1-terra" else ("low", "medium", "high"))
+                        for level in (("high",) if name == "gpt-6.1-terra" else ("low", "medium", "high", "ultra"))
                     ],
                 }}
                 for name in {selected!r}
@@ -239,7 +241,6 @@ def test_web_workspace_git_and_rules(tmp_path, repository, executables):
         assert len(rules["rules_hash"]) == 64
         assert rules["applies_to"] == [
             "implementation",
-            "fallback",
             "leaf_executor",
             "middle_executor",
         ]
@@ -291,7 +292,7 @@ def test_web_workspace_environment_jobs_and_options(
     with _serve(repository, data_dir, binaries) as service:
         before = _workspace(service)
         assert not capture.exists()
-        assert set(_candidate_map(before, "review")) == {"Fable", "Opus", "Sonnet"}
+        assert _candidate_map(before, "review") == {}
         assert _candidate_map(before, "stage_lead") == {}
         status, accepted = _refresh(service, "codex", Origin=service.origin)
         assert status == 202
@@ -342,33 +343,16 @@ def test_web_workspace_environment_jobs_and_options(
             "claude": observed_claude,
         }
         review = _candidate_map(view, "review")
-        assert set(review) == {"Astra", "Sol", "Terra", "Fable", "Opus", "Sonnet"}
-        assert set(_candidate_map(view, "advisor")) == {"Astra", "Fable"}
-        assert set(_candidate_map(view, "planner")) == {"Astra", "Fable"}
-        assert set(_candidate_map(view, "stage_lead")) == {"Sol"}
-        assert set(_candidate_map(view, "fallback")) == {
-            "Sol",
-            "Opus",
-            "Terra",
-            "Sonnet",
-        }
-        assert set(_candidate_map(view, "stage_splitter")) == {"Sol", "Opus"}
-        assert set(_candidate_map(view, "top_level_splitter")) == {"Astra", "Fable"}
-        assert set(_candidate_map(view, "middle_executor")) == {"Sol", "Opus"}
-        assert set(_candidate_map(view, "leaf_executor")) == {"Terra", "Sonnet"}
+        assert set(review) == {"Astra"}
+        for role in view["presets"]["roles"]:
+            assert _candidate_map(view, role["id"]) == review
         assert (
-            review["Sol"]["source"]
-            == review["Sol"]["effort_source"]
+            review["Astra"]["source"]
+            == review["Astra"]["effort_source"]
             == "runtime_catalog"
         )
-        assert review["Sol"]["efforts"] == ["low", "medium", "high"]
-        assert review["Terra"]["efforts"] == ["high"]
-        assert (
-            review["Sonnet"]["source"]
-            == review["Sonnet"]["effort_source"]
-            == "workbench_preset"
-        )
-        assert "low" in review["Sonnet"]["efforts"]
+        assert review["Astra"]["efforts"] == ["ultra"]
+        assert review["Astra"]["model"] == "gpt-6.3-astra"
         assert view["presets"]["rules"]["implementation"][0]["provider"] == "claude"
         assert review["Astra"]["provider"] == "codex"
         assert "reported_model" not in observed_codex
@@ -581,7 +565,7 @@ def test_web_workspace_interrupted_close_retains_live_ownership(
 
 
 @pytest.mark.parametrize("include_previous", [True, False])
-def test_web_workspace_latest_visible_version_supplies_its_own_effort(
+def test_web_workspace_never_replaces_the_pinned_model_with_another_version(
     tmp_path, repository, executables, monkeypatch, include_previous
 ):
     binaries, capture = executables
@@ -614,21 +598,7 @@ def test_web_workspace_latest_visible_version_supplies_its_own_effort(
                 is None
             )
         view = _workspace(service)
-        for role in ("implementation", "fallback", "review"):
-            candidates = _candidate_map(view, role)
-            assert set(candidates) == {"Sol", "Sonnet"}
-            assert {entry["model"] for entry in candidates.values()} == set(
-                preferred.values()
-            )
-            assert all(
-                entry["efforts"] == ["low", "high"] for entry in candidates.values()
-            )
-            assert all(
-                entry["effort_source"] == "runtime_catalog"
-                for entry in candidates.values()
-            )
-        assert set(_candidate_map(view, "stage_lead")) == {"Sol"}
-        assert _candidate_map(view, "advisor") == {}
+        assert all(not role["candidates"] for role in view["presets"]["roles"])
         for provider, model in preferred.items():
             raw = view["environments"][provider]["models"]
             assert model in raw and outsider[provider] in raw

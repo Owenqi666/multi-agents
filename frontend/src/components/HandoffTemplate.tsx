@@ -8,6 +8,7 @@ const CHOICES: Record<HandoffChoice, string> = {
 const REASONS: Record<string, string> = {
   explicit: '手动指定',
   legacy_direct: '沿用历史直接阶段的默认版本',
+  auto_astra_v2: 'Astra 默认使用 v2 短交接',
   auto_opus_sonnet: '自动选择 v2：普通卡 Opus → Sonnet 已在两张卡上复现',
   auto_single_card_v2: '自动选择 v2：这条路线基于一张卡的对照结果暂定',
   auto_conservative: '自动采用保守版本',

@@ -1,8 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
-import { act, NetworkLog, OfflineEnv, pick } from './support';
+import { act, NetworkLog, OfflineEnv, expectRole } from './support';
 import { claim, directStage, goalToPlan } from './flow';
 
-/** The fixture's sync point: a Codex environment check finishes only once the running Sonnet
+/** The fixture's sync point: a Codex environment check finishes only once the running Astra
  *  leaf has started its session, so the job is surely mid-flight afterwards. */
 async function midFlight(page: Page, base: string): Promise<void> {
   const r = await page.request.post(`${base}/api/jobs`, { data: { action: 'environment.refresh', args: { provider: 'codex' } } });
@@ -30,7 +30,7 @@ test('cancel：作业只出现在所属阶段，取消及重启后可恢复', as
     await claim(page, 'summary', 'delegate');
     for (let i = 0; i < 2; i++) {
       const leaf = page.locator('.leaf').filter({ has: page.getByRole('button', { name: '领取子卡' }) }).first();
-      await pick(leaf, '执行者', 'claude-sonnet-5-5', 'low');
+      await expectRole(leaf, '执行者');
       await act(page, '领取子卡', leaf);
     }
     const stageUrl = page.url();

@@ -37,6 +37,7 @@ def synthetic_codex_auth(tmp_path, monkeypatch):
         )
     )
     auth.chmod(0o600)
+    monkeypatch.setenv("MULTI_AGENT_PROFILE", "legacy-v1")
     monkeypatch.setenv("CODEX_HOME", str(auth_home))
 
 

@@ -322,21 +322,29 @@ def freeze_project_rules(repository: Path, baseline: str) -> FrozenProjectRules:
     if not repository.is_dir() or any(char in str(repository) for char in "\n\r"):
         raise ValueError("repository must be a directory without line endings")
     commit = _resolve_commit(repository, baseline)
-    record = _git(repository, "ls-tree", "--full-tree", "-z", commit, "--", RULES_PATH)
+    record = _git(
+        repository, "ls-tree", "--full-tree", "-z", "-l", commit, "--", RULES_PATH
+    )
     if not record:
         raise MissingProjectRules("baseline has no .multi-agent/rules.yaml")
     metadata, path = record.removesuffix(b"\0").split(b"\t", 1)
-    mode, kind, oid = metadata.decode("ascii").split()
+    mode, kind, oid, length = metadata.decode("ascii").split()
     if (
         path != RULES_PATH.encode()
         or kind != "blob"
         or mode not in ("100644", "100755")
     ):
         raise ValueError("rules must be a regular Git blob")
-    if int(_git(repository, "cat-file", "-s", oid)) > MAX_INPUT_BYTES:
+    if not length.isdigit():
+        raise ValueError("invalid rules blob size")
+    size = int(length)
+    if size > MAX_INPUT_BYTES:
         raise ValueError("rules blob exceeds byte limit")
+    raw = _git(repository, "cat-file", "blob", oid)
+    if len(raw) != size:
+        raise ValueError("rules blob size does not match Git tree")
     try:
-        text = _git(repository, "cat-file", "blob", oid).decode("utf-8")
+        text = raw.decode("utf-8")
     except UnicodeDecodeError as error:
         raise ValueError("rules must be UTF-8") from error
     identity = (

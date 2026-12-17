@@ -1,41 +1,53 @@
 """Launch one independent macOS user service and keep recoverable batch evidence."""
 
 import argparse
-import json
+import asyncio
 import os
 import plistlib
+import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from cohort import digest, driver_directory, read, save, utc
+from cohort import active_protocol, digest, driver_directory, read, save, utc
 
 LABEL = "local.multiagent.featurebench."
 HERE = Path(__file__).resolve().parent
 
 
 def preflight(root):
-    cli = read(root / "cli-environment.json")["providers"]
-    checks = {}
-    for key, flags in (
-        ("codex", ["login", "status"]),
-        ("claude", ["auth", "status", "--json"]),
-    ):
-        result = subprocess.run(
-            [cli[key]["binary"], *flags], capture_output=True, text=True, check=False
-        )
-        checks[key] = {
-            "version": cli[key]["version"],
-            "exit": result.returncode,
-            "reported_login": False,
+    from release import file_hash
+
+    from multi_agent.adapters.codex_isolation import default_codex
+    from multi_agent.adapters.runtime import RuntimeAdapter
+    from multi_agent.core.model_policy import EFFORT, MODEL
+
+    active_protocol(root)
+    path = root / "cli-environment.json"
+    chosen = (
+        read(path)["providers"]["codex"]["binary"] if path.exists() else default_codex()
+    )
+    resolved = shutil.which(chosen)
+    if not resolved:
+        raise ValueError("No executable found for the registered Codex runtime")
+    binary = Path(resolved).resolve(strict=True)
+    adapter = RuntimeAdapter(
+        "codex", executable=str(binary), timeout=30, log_dir=root / "preflight-logs"
+    )
+    info = asyncio.run(adapter.check_environment())
+    checks = {
+        "codex": {
+            "binary": str(binary),
+            "sha256": file_hash(binary),
+            "version": info.cli_version,
+            "reported_login": info.logged_in is True,
+            "model": MODEL,
+            "effort": EFFORT,
+            "available": MODEL in (info.models or ())
+            and EFFORT in (info.model_efforts or {}).get(MODEL, ()),
         }
-        if result.returncode == 0:
-            checks[key]["reported_login"] = (
-                bool(json.loads(result.stdout).get("loggedIn"))
-                if key == "claude"
-                else "Logged in" in result.stdout + result.stderr
-            )
+    }
     data = {
         "checked_utc": utc(),
         "checks": checks,
@@ -46,7 +58,11 @@ def preflight(root):
         "pid": os.getpid(),
     }
     save(root / "service-preflight.json", data)
-    if not all(value["reported_login"] for value in checks.values()):
+    if not checks["codex"]["available"]:
+        raise RuntimeError(
+            f"Registered Codex runtime does not advertise {MODEL} / {EFFORT}"
+        )
+    if not checks["codex"]["reported_login"]:
         raise RuntimeError(
             "Service context cannot access the registered provider login"
         )
@@ -97,6 +113,7 @@ def dispatch(root):
 
 
 def start(root, *, smoke=False):
+    active_protocol(root)
     label = LABEL + digest(str(root).encode())[:12] + (".preflight" if smoke else "")
     target = root / (label + ".plist")
     entry = (

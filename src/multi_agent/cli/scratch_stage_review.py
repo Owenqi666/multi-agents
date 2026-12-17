@@ -11,6 +11,7 @@ from typing import Any
 from jsonschema import Draft202012Validator
 
 from multi_agent.adapters.project_planner import _run_project_turn
+from multi_agent.core.model_policy import legacy_profile, require_flagship
 from multi_agent.core.planning import PlanningRequest, planning_hash, planning_json
 from multi_agent.core.planning_execution import prepared_for
 from multi_agent.store.project_store import ProjectStore
@@ -68,6 +69,7 @@ def review_stage(
     if not view["split_verified"] or not view["leaves"]:
         raise ValueError("scratch stage needs verified cards")
     request = PlanningRequest(*args.seat)
+    require_flagship(request.provider, request.model, request.effort)
     if request.provider not in {
         policy.provider for policy in prepared.policy.providers
     } or not (request.model.strip() and request.effort.strip()):
@@ -85,7 +87,7 @@ def review_stage(
             raise ValueError(
                 "scratch stage requires every approved card and verified delivery"
             )
-        if request.model in (
+        if legacy_profile() and request.model in (
             state.planning_input.draft_request.model,
             delivered["executor"]["model"],
         ):
@@ -124,9 +126,11 @@ def review_stage(
     receipt = root / "review.json"
     existing = accepted_stage(store, stage.stage_run_id)
     if existing is not None:
-        if existing.get("review_input_sha256") != input_hash or _hash(
-            receipt.read_bytes()
-        ) != existing.get("approval_sha256"):
+        if (
+            existing.get("review_input_sha256") != input_hash
+            or existing["files"] != descriptions
+            or _hash(receipt.read_bytes()) != existing.get("approval_sha256")
+        ):
             raise ValueError(
                 "accepted scratch stage does not match this review and its inputs"
             )
@@ -138,7 +142,13 @@ def review_stage(
         }
     _validate_policy(prepared.policy)
     # Reserve before touching a provider. An interrupted or rejected call cannot launch a duplicate.
-    root.mkdir(mode=0o700)
+    try:
+        root.mkdir(mode=0o700)
+    except FileExistsError as conflict:
+        raise ValueError(
+            "scratch review already started without a recorded acceptance; "
+            "check the original review and its logs before revising the plan"
+        ) from conflict
     ctx = root / "context"
     ctx.mkdir(mode=0o700)
     source = Path(prepared.attempt_context.path)

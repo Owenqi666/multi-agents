@@ -1,13 +1,14 @@
 """One additive public-evidence attempt on a frozen stage candidate and its original clock."""
 
 import fcntl
+import hashlib
 import json
 import os
 import time
 from pathlib import Path
 
 from cohort import save
-from workbench import TERRA, checked_test, require
+from workbench import FLAGSHIP, checked_test, require
 from workbench_acceptance import (
     catalog_for,
     enroll,
@@ -18,24 +19,50 @@ from workbench_acceptance import (
     source_key,
 )
 from workbench_acceptance_author import SelectionProviderFailure, author_stage
-from workbench_behavior import _leaf_probes, combined_gate, file_hash, run_behavior
+from workbench_behavior import (
+    _leaf_probes,
+    combined_gate,
+    extend_probes,
+    file_hash,
+    frozen_probe,
+    measured_execution,
+    record_packet,
+    run_behavior,
+)
 from workbench_recovery import review_evidence
 
-from multi_agent.core.task_execution import task_execution_hash
+from multi_agent.core.acceptance_witnesses import scenario_key
+from multi_agent.core.review_input import behavior_verdict
+from multi_agent.core.task_execution import task_execution_hash, task_execution_json
 
 
 def _read(path):
     return json.loads(path.read_bytes())
 
 
+def _anchor(folder, state):
+    data = (folder / "anchor.json").read_bytes()
+    require(
+        hashlib.sha256(data).hexdigest() == state["anchor_sha256"],
+        "supplement parent checkpoint changed",
+    )
+    return json.loads(data)
+
+
+def _same(left, right):
+    return task_execution_json(left) == task_execution_json(right)
+
+
 def _gaps(review):
     ledger = review.get("acceptance_evidence") or {}
+    packet = review.get("behavior_evidence") or {}
     if (
         review.get("verification") != "verified"
         or not review.get("source_current")
         or not ledger.get("independently_reviewed")
-        or "prior_criterion_review" in (review.get("behavior_evidence") or {})
-        or (review.get("behavior_evidence") or {}).get("passed") is False
+        or "prior_criterion_review" in packet
+        or packet.get("passed") is False
+        or (packet.get("passed") is True and behavior_verdict(packet) is not True)
         or any(
             r["status"] == "failed"
             for r in [*ledger["rows"], *ledger["required_probes"]]
@@ -55,6 +82,7 @@ def _gaps(review):
 def _selection_targets(missing, catalog, gaps, ledger, evaluation):
     """Bind each selector key to its signed gap and the exact sites already measured."""
     signed = {source_key(g): g for g in gaps}
+    registered = {s["id"]: s for s in ledger.get("plan", {}).get("scenarios", [])}
     observations = {
         (v["probe_sha256"], v["id"]): v["observation"]
         for v in ledger.get("observations", [])
@@ -68,7 +96,12 @@ def _selection_targets(missing, catalog, gaps, ledger, evaluation):
         sites = {}
         for obligation in gap["obligations"]:
             for scenario in obligation["scenarios"]:
-                site = observations.get((scenario["probe_sha256"], scenario["id"]))
+                binding = registered.get(scenario["id"], scenario)
+                site = (
+                    observations.get(scenario_key(binding))
+                    if binding["probe_sha256"] == scenario["probe_sha256"]
+                    else None
+                )
                 if site:
                     sites[scenario["id"]] = {
                         k: site[k]
@@ -108,7 +141,7 @@ def _show(bench, iid, test):
         and view["target_is_current"]
         and not view.get("superseded_by")
         and view["test_evidence_verification"] == "verified"
-        and view["test"]["attempt"] == test["attempt"]
+        and _same(view["test"]["attempt"], test["attempt"])
         and view["test"]["evidence_hash"] == test["evidence_hash"],
         "supplement no longer has its registered test attempt",
     )
@@ -147,8 +180,8 @@ def complete(bench, entry, integrated, test, review, combined):
         gate["plan_sha256"] == task_execution_hash(previous)
         and previous["candidate"] == candidate
         and previous["integration_id"] == iid
-        and review["test_attempt"] == test["attempt"]
-        and _read(Path(original["plan"])) == previous,
+        and _same(review["test_attempt"], test["attempt"])
+        and _same(_read(Path(original["plan"])), previous),
         "supplement parent belongs to different stage evidence",
     )
     members = sorted({(r["task_run_id"], r["task_hash"]) for r in source})
@@ -178,7 +211,7 @@ def complete(bench, entry, integrated, test, review, combined):
         if path.exists():
             state = _read(path)
             require(
-                all(state[k] == v for k, v in identity.items()),
+                _same({k: state[k] for k in identity}, identity),
                 f"same candidate already used its supplementary attempt; see {path}",
             )
         else:
@@ -203,8 +236,12 @@ def complete(bench, entry, integrated, test, review, combined):
             }
             if entry.get("stage_workflow") is not None:
                 anchor["stage_workflow"] = entry["stage_workflow"]
-            save(folder / "anchor.json", anchor)
-            state["anchor_sha256"] = file_hash(folder / "anchor.json")
+            state["anchor_sha256"] = record_packet(
+                folder / "anchor.json",
+                anchor,
+                reuse=False,
+                error="supplement parent checkpoint changed",
+            )
             save(path, state)
         note = {
             "candidate": candidate,
@@ -257,26 +294,32 @@ def complete(bench, entry, integrated, test, review, combined):
             state.pop("reason")
             state.pop("finished_epoch")
             save(path, state)
+        # Reject altered measurements before updating the registration or overwriting
+        # the checkpoint. A fresh run still registers its plan before measuring.
+        measured = (
+            measured_execution(state["observation"], candidate, state["spec"])
+            if state["phase"] == "measured"
+            else None
+        )
         try:
             bench.remaining()
             current = _show(bench, iid, test)
             effective = current["reviews"][-1]
             if effective["round_id"] == review["round_id"]:
+                # The review keeps the parent plan after a supplement is registered.
+                active = current.get("acceptance_evidence") or {}
                 require(
                     effective["snapshot_id"] == review["snapshot_id"]
                     and (
                         (
                             effective["verification"] == "verified"
                             and effective["source_current"]
-                            and effective["acceptance_evidence"] == gate
+                            and _same(effective["acceptance_evidence"], gate)
                         )
                         or (
                             state.get("plan_sha256") is not None
-                            and effective["acceptance_evidence"]["plan_sha256"]
-                            == state["plan_sha256"]
-                            and file_hash(folder / "anchor.json")
-                            == state["anchor_sha256"]
-                            and _read(folder / "anchor.json")["review"] == review
+                            and active.get("plan_sha256") == state["plan_sha256"]
+                            and _same(_anchor(folder, state)["review"], review)
                         )
                     ),
                     "original independent review is no longer current",
@@ -293,8 +336,10 @@ def complete(bench, entry, integrated, test, review, combined):
                     state,
                     folder,
                     tag,
+                    measured=measured,
                 )
             return _finish(
+                bench.job,
                 entry,
                 test,
                 original,
@@ -341,12 +386,7 @@ def resume_command(job, attempt):
         "supplement does not belong to this workbench job",
     )
     state = _read(path)
-    anchor_file = path.with_name("anchor.json")
-    require(
-        file_hash(anchor_file) == state["anchor_sha256"],
-        "original supplementary inputs changed",
-    )
-    anchor = _read(anchor_file)
+    anchor = _anchor(path.parent, state)
     require(
         task_execution_hash(job) == anchor["job_sha256"],
         "resume requires the original frozen job",
@@ -394,14 +434,12 @@ def resume_stage_review(bench, entry, attempt):
         "supplement checkpoint is outside this workbench run",
     )
     state = _read(path)
-    anchor_path = path.with_name("anchor.json")
     require(
-        file_hash(anchor_path) == state["anchor_sha256"]
-        and state["stage_id"] == entry["stage_id"],
+        state["stage_id"] == entry["stage_id"],
         "supplement parent checkpoint changed",
     )
+    anchor = _anchor(path.parent, state)
     bench.deadline = min(bench.deadline, state["deadline_epoch"])
-    anchor = _read(anchor_path)
     integrated = bench.cli(
         "resume-supplement", "integration", "show", state["integration_id"], *bench.db
     )
@@ -422,19 +460,30 @@ def resume_stage_review(bench, entry, attempt):
 
 
 def _add(
-    bench, entry, integrated, source, test, prior, combined, gaps, state, folder, tag
+    bench,
+    entry,
+    integrated,
+    source,
+    test,
+    prior,
+    combined,
+    gaps,
+    state,
+    folder,
+    tag,
+    *,
+    measured=None,
 ):
     iid = integrated["integration_id"]
     candidate = state["candidate"]
     old = prior["acceptance_evidence"]["plan"]
     leaves = list(_leaf_probes(combined)) if combined else []
+    current = enroll(leaves, source, integrated)
     require(
-        {
-            k: v
-            for k, v in enroll(leaves, source, integrated).items()
-            if k != "required_probes"
-        }
-        == {k: v for k, v in old.items() if k != "required_probes"}
+        _same(
+            {k: v for k, v in current.items() if k != "required_probes"},
+            {k: v for k, v in old.items() if k != "required_probes"},
+        )
         and set(old.get("required_probes", [])) <= {s["sha256"] for s in leaves},
         "original executable acceptance manifests do not reproduce the signed registration",
     )
@@ -471,12 +520,7 @@ def _add(
             ],
         }
         bench.remaining()
-        anchor_file = folder / "anchor.json"
-        require(
-            file_hash(anchor_file) == state["anchor_sha256"],
-            "supplement parent checkpoint changed",
-        )
-        anchor = _read(anchor_file)
+        anchor = _anchor(folder, state)
         judgments["targets"] = _selection_targets(
             missing, catalog, gaps, prior["acceptance_evidence"], anchor["evaluation"]
         )
@@ -512,7 +556,11 @@ def _add(
     plan["required_probes"] = list(
         dict.fromkeys([*old.get("required_probes", []), spec["sha256"]])
     )
-    state.update(plan_sha256=task_execution_hash(plan))
+    digest = task_execution_hash(plan)
+    require(state.get("plan_sha256", digest) == digest, "supplementary plan changed")
+    if measured is None and "observation" in state:
+        measured = measured_execution(state["observation"], candidate, spec)
+    state.update(plan_sha256=digest)
     save(folder / "plan.json", plan)
     save(folder / "attempt.json", state)
     registered = bench.cli(
@@ -525,11 +573,11 @@ def _add(
         folder / "plan.json",
     )
     require(
-        registered["acceptance_criteria"] == source
-        and registered["plan_sha256"] == task_execution_hash(plan),
+        _same(registered["acceptance_criteria"], source)
+        and registered["plan_sha256"] == digest,
         "supplement changed the frozen criteria or registered plan",
     )
-    if "observation" not in state:
+    if measured is None:
         bench.remaining()
         observation = run_behavior(
             bench,
@@ -538,20 +586,10 @@ def _add(
             spec,
             receipt_dir=folder / "measurement",
         )
+        measured = measured_execution(observation, candidate, spec)
         state.update(observation=observation, phase="measured")
         save(folder / "attempt.json", state)
-    new = state["observation"]
-    data = _read(Path(new["path"]))
-    require(
-        file_hash(Path(new["path"])) == new["sha256"]
-        and data["result_sha256"] == file_hash(Path(new["raw"])),
-        "supplementary measurement changed",
-    )
-    execution = {
-        "probe_sha256": spec["sha256"],
-        "sha256": data["result_sha256"],
-        "path": new["raw"],
-    }
+    data, execution = measured
     data["acceptance_coverage"] = {
         "version": 1,
         "integration_id": iid,
@@ -559,8 +597,7 @@ def _add(
         "executions": [execution],
     }
     fresh = folder / "new-evidence.json"
-    save(fresh, data)
-    fresh.chmod(0o600)
+    record_packet(fresh, data, reuse=False, error="supplementary measurement changed")
     limits = bench.limits()
     state.update(
         phase="review_dispatch",
@@ -577,7 +614,7 @@ def _add(
         "--directory",
         state["review_directory"],
         "--seat",
-        *TERRA,
+        *FLAGSHIP,
         "--test-attempt",
         str(test["attempt"]),
         "--require-acceptance-evidence",
@@ -593,13 +630,13 @@ def _add(
     return result["review"]
 
 
-def _finish(entry, test, original, review, combined, state, folder):
+def _finish(job, entry, test, original, review, combined, state, folder):
     packet = review.get("behavior_evidence") or {}
     ancestor = packet.get("prior_criterion_review") or {}
     require(
         review.get("verification") == "verified"
         and review.get("source_current")
-        and review["test_attempt"] == test["attempt"]
+        and _same(review["test_attempt"], test["attempt"])
         and ancestor.get("round_id") == state["parent_round"]
         and ancestor.get("snapshot_id") == state["parent_snapshot"]
         and packet["candidate"] == state["candidate"]
@@ -607,11 +644,12 @@ def _finish(entry, test, original, review, combined, state, folder):
         "no verified supplemental review of this exact candidate, test and parent",
     )
     target = folder / "signed-evidence.json"
-    save(target, packet)
-    target.chmod(0o600)
+    digest = record_packet(
+        target, packet, reuse=False, error="signed supplementary observation changed"
+    )
     observation = {
         "path": str(target),
-        "sha256": file_hash(target),
+        "sha256": digest,
         "candidate": state["candidate"],
         "passed": packet["passed"],
         "probe_sha256": packet["probe_sha256"],
@@ -636,15 +674,15 @@ def _finish(entry, test, original, review, combined, state, folder):
     if observation not in entry.setdefault("behavior_checks", []):
         entry["behavior_checks"].append(observation)
     spec = state["spec"]
-    if spec not in entry.setdefault("supplemental_probes", []):
-        entry["supplemental_probes"].append(spec)
+    extend_probes(entry.setdefault("supplemental_probes", []), [spec])
     if state["observation"]["passed"] is False:
+        # The first repair inherits this stage's frozen job probe. Earlier
+        # stages join separately when the cumulative gate is rebuilt.
+        prior = entry.get("required_behavior_probe") or frozen_probe(
+            job, entry["stage_id"]
+        )
         entry["required_behavior_probe"] = combined_gate(
-            entry["stage_id"],
-            list(_leaf_probes(entry["required_behavior_probe"]))
-            if entry.get("required_behavior_probe")
-            else [],
-            spec,
+            entry["stage_id"], list(_leaf_probes(prior)) if prior else [], spec
         )
     state.update(phase="completed", review_round=review["round_id"])
     state.setdefault("finished_epoch", time.time())

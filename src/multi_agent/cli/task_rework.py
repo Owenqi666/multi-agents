@@ -16,7 +16,7 @@ from . import runner
 from .review_inputs import load_review_input
 from .snapshot import _path
 from .task_review_inputs import inspect_task_review_source
-from .workspaces import ExecutorLease
+from .workspaces import ExecutorLease, is_protected_path
 
 
 class ReworkRefused(ValueError):
@@ -77,10 +77,7 @@ def _actionable(assessment: dict[str, Any], value: TaskInput) -> None:
             ) from error
         if not any(
             path_matches(path, pattern) for pattern in value.card.write_scope
-        ) or any(
-            path_matches(path, pattern)
-            for pattern in value.frozen_rules.rules.protected_paths
-        ):
+        ) or is_protected_path(path, value.frozen_rules.rules.protected_paths):
             raise ReworkRefused(
                 "user_decision",
                 "blocking finding is outside the original writable scope",
@@ -146,6 +143,17 @@ def prepare_task_rework_source(
     if not isinstance(assessment, dict):
         raise TypeError("parent review has no assessment")
     _actionable(assessment, task_input)
+    store.require_task_review_executions(review_round_id)
+    if unresolved := store.unresolved_task_confirmation(
+        run_id,
+        declared.implementation_attempt,
+        declared.candidate.delivery.candidate,
+        review_round_id=review_round_id,
+    ):
+        raise ReworkRefused(
+            "user_decision",
+            f"Review {unresolved} still has an unresolved cross-confirmation.",
+        )
     if (
         current.number != declared.implementation_attempt
         or not implementation.candidate_ready

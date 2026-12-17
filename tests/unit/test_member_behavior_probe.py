@@ -71,11 +71,15 @@ def test_authored_probe_fails_and_passes_on_immutable_trees(tmp_path, monkeypatc
     )
 
     async def fake(req, **values):
-        assert req.model == "claude-sonnet-5-5" and req.effort == "high"
+        assert (req.provider, req.model, req.effort) == (
+            "codex",
+            "gpt-6.3-astra",
+            "ultra",
+        )
         assert (
             values["cwd"] / "source/service.py"
         ).read_text().strip() == "def observed(): return 31"
-        # Exercise the same wrapper that guards an actual read-only author turn.
+        # Retain coverage for the historical read-only Claude wrapper as well.
         import isolation
 
         context = values["cwd"]

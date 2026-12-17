@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from multi_agent.adapters.codex_isolation import DESKTOP_VERSION
 from multi_agent.cli.workspaces import (
     _git,
     create_workspace,
@@ -31,6 +32,7 @@ from multi_agent.core.events import (
     SessionStarted,
     thaw_json,
 )
+from multi_agent.core.model_policy import EFFORT, MODEL
 from multi_agent.core.workspaces import WorkspaceRecord
 
 from .base import Permission, SessionConfig
@@ -50,7 +52,7 @@ from .probe.recording import Recorder, Redactor
 from .runtime import _Rpc, _Turn
 from .runtime_decode import RuntimeFailure, object_value, result_value
 
-PINNED_VERSIONS = {"codex": "codex-cli 0.169.0", "claude": "2.1.325 (Claude Code)"}
+PINNED_VERSIONS = {"codex": DESKTOP_VERSION, "claude": "2.1.325 (Claude Code)"}
 CASES = ("codex-native", "codex-write", "claude-write")
 _MAX_JSON = 2 * 1024 * 1024
 
@@ -174,8 +176,8 @@ def _new_root(path: Path) -> Path:
 def prepare_plan(
     root: Path,
     *,
-    codex_model: str = "gpt-6.1-terra",
-    codex_effort: str = "medium",
+    codex_model: str = MODEL,
+    codex_effort: str = EFFORT,
     claude_model: str = "claude-sonnet-5-5",
     claude_effort: str = "medium",
 ) -> dict[str, Any]:
@@ -463,7 +465,7 @@ async def _run_native(
         )
         rpc = _Rpc(process)
         await rpc.initialize()
-        await adapter._audit_codex(rpc, isolation)
+        await adapter._audit_codex(rpc, isolation, version.strip())
         account = await rpc.request("account/read", {"refreshToken": False})
         if (
             not isinstance(account.get("account"), dict)
@@ -831,8 +833,8 @@ def main(argv: list[str] | None = None) -> int:
         help="explicitly execute one previously prepared plan case",
     )
     parser.add_argument("--case", choices=CASES)
-    parser.add_argument("--codex-model", default="gpt-6.1-terra")
-    parser.add_argument("--codex-effort", default="medium")
+    parser.add_argument("--codex-model", default=MODEL)
+    parser.add_argument("--codex-effort", default=EFFORT)
     parser.add_argument("--claude-model", default="claude-sonnet-5-5")
     parser.add_argument("--claude-effort", default="medium")
     args = parser.parse_args(argv)

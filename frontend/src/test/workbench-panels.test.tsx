@@ -8,15 +8,18 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { setTransport } from '../api/client';
 import { jobs } from '../api/jobs';
+import { remember } from '../api/reads';
+import { WorkspaceProvider } from '../api/workspace';
 import { ApiError, type Query, type Transport } from '../api/transport';
 import type {
-  Attention, AttentionItem, Delivery, FindingAnchor, IntegrationRecord, Job, JobActivity, Onboarding, ProjectPlan, ReviewFindings, ReviewRound, Workspace,
+  Attention, AttentionItem, Delivery, FindingAnchor, IntegrationRecord, Job, JobActivity, Onboarding, ProjectPlan, ReviewFindings, ReviewRound, ReworkEligibility, Workspace,
 } from '../api/types';
 import { jobEnding } from '../components/Badge';
 import { setLangForTest } from '../i18n';
 import { openIntegrationRevision } from '../pages/bits';
 import { AttentionPanel, REASON_LABEL, useAttention } from '../pages/Attention';
-import { EnvironmentHint, NewGoalPage } from '../pages/GoalPages';
+import { EnvironmentHint } from '../components/RoleModel';
+import { NewGoalPage } from '../pages/GoalPages';
 import { draftKey, loadDraft, saveDraft } from '../pages/goalDraft';
 import { DeliverySummary, ReworkBlock, ReworkOutcome } from '../pages/IntegrationExtras';
 import { JobActivityView, useJobActivity } from '../pages/JobActivity';
@@ -78,6 +81,33 @@ function Inbox() {
 }
 
 describe('首页待办', () => {
+  it.each(['zh', 'en'] as const)('keeps the unresolved review visible without offering rework (%s)', async (lang) => {
+    setLangForTest(lang);
+    const item = { kind: 'review', id: 'prior', label: 'Dispute', reason: 'review_decision',
+      detail: 'Inspect the original review.', href: '/tasks/task', unresolved_confirmation_review_id: 'prior' };
+    setTransport(fakeTransport({ '/jobs': { items: [] }, '/attention': { items: [item], complete: true } }));
+    await jobs.init();
+    render(<Inbox />);
+    const row = (await screen.findByRole('link', { name: 'Dispute' })).closest('li')!;
+    expect(row.textContent).toContain(lang === 'zh' ? '查看尚未解决的交叉确认' : 'Inspect unresolved cross-confirmation');
+    expect(row.textContent).not.toMatch(/返工|rework/i);
+  });
+
+  it.each(['zh', 'en'] as const)('distinguishes a fresh task review from a missing receipt without inferring a test pass (%s)', async (lang) => {
+    setLangForTest(lang);
+    const item = { kind: 'task', id: 'old', label: 'First review', reason: 'review_task', detail: 'Choose reviewers.', href: '/tasks/old' };
+    const items = [item, { ...item, id: 'new', label: 'Recovery', href: '/tasks/new', execution_incomplete: true }];
+    setTransport(fakeTransport({ '/jobs': { items: [] }, '/attention': { items, complete: true } }));
+    await jobs.init();
+    render(<Inbox />);
+    const recovery = await screen.findByRole('link', { name: 'Recovery' });
+    expect(recovery.getAttribute('href')).toBe('/tasks/new');
+    expect(recovery.closest('li')!.textContent).toMatch(lang === 'zh' ? /执行回执不完整.*新一轮审核/ : /Incomplete execution receipt.*new review/);
+    const ordinary = screen.getByRole('link', { name: 'First review' }).closest('li')!;
+    expect(ordinary.textContent).toContain(lang === 'zh' ? '选审核席位' : 'Choose reviewers');
+    expect(ordinary.textContent).not.toMatch(/通过|passed|回执|receipt/i);
+  });
+
   it('lists two claimable stages of one plan as separate rows, each with the link the service gave', async () => {
     setTransport(fakeTransport({
       '/jobs': { items: [] },
@@ -596,6 +626,75 @@ describe('审查意见', () => {
     await waitFor(() => expect(window.location.pathname).toBe('/integrations/i-child'), { timeout: 4000 });
   });
 
+  for (const lang of ['zh', 'en'] as const) {
+    const path = '/integrations/i1/rework-eligibility';
+    const component = <ReworkBlock it={{ integration_id: 'i1', rework: null } as unknown as IntegrationRecord} enabled />;
+    const label = lang === 'zh' ? '可以返工' : 'Can be reworked';
+    const retry = lang === 'zh' ? '重新读取' : 'Read again';
+    const eligible = (round_id: string, file: string, task_id: string, task_run_id: string): ReworkEligibility => {
+      const owner = { task_id, task_run_id };
+      return {
+        integration_id: 'i1', round_id, lock_busy: false, eligible: true, reason: null, owner,
+        findings: [{ seat: 'seat-1', finding_id: 'status', path: file, reference_status: 'verified', owners: [owner] }],
+      };
+    };
+    const old = eligible('r1', 'frontend/status.js', 'T-0800', 'old');
+    const none: ReworkEligibility = {
+      integration_id: 'i1', round_id: null, lock_busy: false, eligible: false, owner: null,
+      reason: 'The candidate has no current test.', findings: [],
+    };
+    for (const cached of ['empty', 'eligible'] as const) {
+      it.each(['busy', 'error'] as const)('can refresh a failed eligibility read after a cached ' + cached + ' result (' + lang + ', %s)', async (fault) => {
+        setLangForTest(lang);
+        remember('rework-eligibility/i1', cached === 'empty' ? none : old);
+        let response: ReworkEligibility | ApiError = fault === 'busy' ? { integration_id: 'i1', eligible: false, lock_busy: true } : new ApiError(500, 'read_error', 'No reply');
+        const fake = fakeTransport({ '/jobs': { items: [] }, [path]: () => response });
+        setTransport(fake);
+        await jobs.init();
+        render(component);
+        await waitFor(() => expect(fake.calls).toContain('GET ' + path));
+        const again = await screen.findByRole('button', { name: retry });
+        expect(screen.queryByText(label)).toBeNull();
+        if (fault === 'error') expect(screen.getByText(/No reply/)).toBeTruthy();
+        if (cached === 'eligible') {
+          expect(screen.getByText('frontend/status.js')).toBeTruthy();
+          expect(screen.getByRole<HTMLButtonElement>('button', { name: /按阻塞意见返工|Rework the blocking findings/ }).disabled).toBe(true);
+        }
+        response = eligible('r2', 'frontend/receipt.js', 'T-0801', 'new');
+        fireEvent.click(again);
+        const links = await screen.findAllByRole('link', { name: 'T-0801' });
+        expect(links.map((link) => link.getAttribute('href'))).toEqual(['/tasks/new', '/tasks/new']);
+        expect(screen.getByText('frontend/receipt.js')).toBeTruthy();
+        expect(screen.queryByText('frontend/status.js')).toBeNull();
+        expect(screen.queryByRole('link', { name: 'T-0800' })).toBeNull();
+        expect(screen.getByText(label)).toBeTruthy();
+        expect(screen.queryByRole('button', { name: retry })).toBeNull();
+        expect(fake.calls).toEqual(['GET /jobs', 'GET ' + path, 'GET ' + path]);
+      });
+    }
+
+    it('does not display cached eligibility as current while reloading (' + lang + ')', async () => {
+      setLangForTest(lang);
+      const fake = fakeTransport({ '/jobs': { items: [] }, [path]: none });
+      const slow = gated(fake, path);
+      slow.gate.hold = true;
+      setTransport(slow.transport);
+      await jobs.init();
+      remember('rework-eligibility/i1', old);
+      const view = render(component);
+      try {
+        await waitFor(() => expect(slow.gate.held).toBe(1));
+        expect(screen.queryByText(label)).toBeNull();
+        expect(screen.getByText(lang === 'zh' ? '待刷新' : 'pending refresh')).toBeTruthy();
+        expect(screen.getByRole<HTMLButtonElement>('button', { name: /按阻塞意见返工|Rework the blocking findings/ }).disabled).toBe(true);
+      } finally {
+        await act(async () => slow.release());
+      }
+      await waitFor(() => expect(view.container.textContent).toBe(''));
+      expect(fake.calls).toEqual(['GET /jobs', 'GET ' + path]);
+    });
+  }
+
   it('waits for the job instead of showing eligibility that was read under a held lock', async () => {
     const fake = fakeTransport({
       '/jobs': { items: [] }, '/integrations/i1/rework-eligibility': { integration_id: 'i1', eligible: false, lock_busy: true },
@@ -657,6 +756,178 @@ describe('首次接入和目标草稿', () => {
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(TEMPLATE));
     expect(await screen.findByText('已复制到剪贴板。')).toBeTruthy();
     expect(screen.queryByRole('list', { name: '已登记的命令' })).toBeNull();
+  });
+
+  it('rechecks the selected commit after HEAD advances and confirms that same commit without rules', async () => {
+    const selected = 'a'.repeat(40);
+    const newer = 'c'.repeat(40);
+    let head = selected;
+    const asked: unknown[] = [];
+    const submit = vi.fn(() => ({ job_id: 'job-baseline', state: 'queued' }));
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    vi.spyOn(window, 'scrollTo').mockImplementation(() => undefined);
+    setTransport(goalFake((query) => {
+      asked.push(query ?? null);
+      const baseline = (query as Query | undefined)?.baseline ?? head;
+      return baseline === selected ? onboardingOf({ head, baseline: selected }) : onboardingOf({
+        head, baseline: newer, next_steps: [{ kind: 'create_goal' }],
+        rules: { path: '.multi-agent/rules.yaml', status: 'ready', detail: null, commands: [{ name: 'new-only', argv: ['python3'] }] },
+      });
+    }, { '/jobs': submit }, { '/jobs/job-baseline': finished('job-baseline', 'project.confirm', { resources: [{ kind: 'project', id: 'proj' }] }) }));
+    await jobs.init();
+    render(<NewGoalPage />);
+    await screen.findByText('这个提交里没有规则文件');
+    expect(asked).toEqual([null]);
+    head = newer;
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '重新检查这个基线' })); });
+    expect((screen.getByLabelText('基线提交') as HTMLInputElement).value).toBe(selected);
+    expect(screen.queryByText('new-only')).toBeNull();
+    expect(screen.getByText(selected)).toBeTruthy();
+    expect(screen.getByText('不是当前 HEAD')).toBeTruthy();
+    expect(screen.getByText('这个提交里没有规则文件')).toBeTruthy();
+    expect(asked).toEqual([null, null, { baseline: selected }]);
+    fireEvent.change(screen.getByLabelText('原始目标'), { target: { value: 'Keep this commit.' } });
+    const confirm = screen.getByRole('button', { name: '直接确认为目标' }) as HTMLButtonElement;
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    fireEvent.click(confirm);
+    await waitFor(() => expect(submit).toHaveBeenCalledWith({ action: 'project.confirm',
+      args: { baseline: selected, original_goal: 'Keep this commit.', confirmed_goal: 'Keep this commit.' } }));
+    await waitFor(() => expect(window.location.pathname).toBe('/projects/proj'), { timeout: 4000 });
+  });
+
+  it('ignores an older failed recheck after a newer check of the same commit succeeds', async () => {
+    const fake = goalFake(() => onboardingOf({}));
+    let delay = false;
+    let reject!: (error: Error) => void;
+    setTransport({
+      ...fake,
+      get<T>(path: string, query?: Query) {
+        if (delay && path === '/workspace/onboarding') return new Promise<T>((_, fail) => { reject = fail; });
+        return fake.get<T>(path, query);
+      },
+    });
+    await jobs.init();
+    render(<NewGoalPage />);
+    const recheck = await screen.findByRole('button', { name: '重新检查这个基线' });
+    delay = true;
+    fireEvent.click(recheck);
+    delay = false;
+    await act(async () => { fireEvent.click(recheck); });
+    await act(async () => { reject(new ApiError(400, 'invalid_request', 'old response')); });
+    expect(screen.queryByText(/old response/)).toBeNull();
+    expect(screen.getByText('这个提交里没有规则文件')).toBeTruthy();
+  });
+
+  const checkedWorkspace = {
+    ...workspace,
+    environments: { codex: { logged_in: true, cli_version: 'codex-cli 0.177.3', observed_at: '2026-11-25T10:00:00Z', error: null } },
+    presets: { ...workspace.presets, roles: [{ id: 'advisor', label: 'Advisor', families: ['Astra'], candidates: [
+      { family: 'Astra', provider: 'codex', model: 'gpt-6.3-astra', efforts: ['ultra'], source: 'runtime_catalog' },
+    ] }] },
+  };
+
+  it.each(['unknown', 'missing_cli', 'login_required', 'checking', 'check_failed'])(
+    'withdraws cached advisor seats on a newer %s setup result without blocking confirmation', async (status) => {
+      let current = 'ready';
+      const submit = vi.fn();
+      const fake = goalFake(() => onboardingOf({ providers: { codex: { ...unknownProvider, status: current } } }),
+        { '/jobs': submit }, { '/workspace': checkedWorkspace });
+      setTransport(fake);
+      await jobs.init();
+      const page = <WorkspaceProvider><NewGoalPage /></WorkspaceProvider>;
+      const view = render(page);
+      await screen.findByText('已登录');
+      const consult = () => screen.getByRole<HTMLButtonElement>('button', { name: '请顾问完善' });
+      const confirm = () => screen.getByRole<HTMLButtonElement>('button', { name: '直接确认为目标' });
+      fireEvent.change(screen.getByLabelText('原始目标'), { target: { value: 'Keep this draft.' } });
+      await waitFor(() => expect(consult().disabled).toBe(false));
+
+      // The service changed CLI while the user was on another page. The workspace remains mounted.
+      view.rerender(<WorkspaceProvider>{null}</WorkspaceProvider>);
+      current = status;
+      view.rerender(page);
+      await screen.findByText(/直接确认原文不需要顾问/);
+      await waitFor(() => expect(confirm().disabled).toBe(false));
+      expect(fake.calls.filter((call) => call === 'GET /workspace')).toHaveLength(1);
+      expect(consult().disabled).toBe(true);
+      fireEvent.click(screen.getByRole('radio', { name: '两位' }));
+      expect(screen.getAllByText('未确认')).toHaveLength(2);
+      expect(consult().disabled).toBe(true);
+      fireEvent.click(consult());
+      expect(submit).not.toHaveBeenCalled();
+      current = 'ready';
+      fireEvent.click(screen.getByRole('button', { name: '重新检查这个基线' }));
+      await waitFor(() => expect(consult().disabled).toBe(false));
+      expect(screen.getAllByText('gpt-6.3-astra')).toHaveLength(2);
+      expect(loadDraft(draftKey('/repo'))?.goal).toBe('Keep this draft.');
+    },
+  );
+
+  it.each([
+    { cached: true, status: 500 }, { cached: false, status: 500 },
+    { cached: true, status: 0 }, { cached: false, status: 0 },
+  ])('holds the advisor after a setup read error ($status, cached ready = $cached) until a successful retry', async ({ cached, status }) => {
+    const submit = vi.fn();
+    let fail = !cached;
+    setTransport(goalFake(() => fail ? new ApiError(status, status ? 'workspace_unavailable' : 'network', 'offline')
+      : onboardingOf({ providers: { codex: { ...unknownProvider, status: 'ready' } } }),
+    { '/jobs': submit }, { '/workspace': checkedWorkspace }));
+    await jobs.init();
+    render(<NewGoalPage />);
+    fireEvent.change(await screen.findByLabelText('原始目标'), { target: { value: 'Do not lose my goal.' } });
+    const consult = screen.getByRole<HTMLButtonElement>('button', { name: '请顾问完善' });
+    const confirm = screen.getByRole<HTMLButtonElement>('button', { name: '直接确认为目标' });
+    const retry = () => fireEvent.click(screen.getByRole('button', { name: '重新检查这个基线' }));
+    if (cached) {
+      await waitFor(() => expect(consult.disabled).toBe(false));
+      fail = true;
+      retry();
+    }
+    await screen.findByText(/这个基线检查不了/);
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    expect(consult.disabled).toBe(true);
+    expect(screen.queryByText('已登录')).toBeNull();
+    fireEvent.click(consult);
+    expect(submit).not.toHaveBeenCalled();
+    fail = false;
+    retry();
+    await waitFor(() => expect(consult.disabled).toBe(false));
+    expect(screen.getByText('已登录')).toBeTruthy();
+    expect(loadDraft(draftKey('/repo'))?.goal).toBe('Do not lose my goal.');
+  });
+
+  it('holds cached advisors while a setup recheck is in flight and a new baseline is settling', async () => {
+    const submit = vi.fn();
+    const fake = goalFake(() => onboardingOf({ providers: { codex: { ...unknownProvider, status: 'ready' } } }),
+      { '/jobs': submit }, { '/workspace': checkedWorkspace });
+    const delayed = gated(fake, '/workspace/onboarding');
+    setTransport(delayed.transport);
+    await jobs.init();
+    render(<NewGoalPage />);
+    fireEvent.change(await screen.findByLabelText('原始目标'), { target: { value: 'Wait for setup.' } });
+    const consult = screen.getByRole<HTMLButtonElement>('button', { name: '请顾问完善' });
+    await waitFor(() => expect(consult.disabled).toBe(false));
+    delayed.gate.hold = true;
+    fireEvent.click(screen.getByRole('button', { name: '重新检查这个基线' }));
+    await waitFor(() => expect(delayed.gate.held).toBe(1));
+    expect(consult.disabled).toBe(true);
+    fireEvent.click(consult);
+    await act(async () => delayed.release());
+    await waitFor(() => expect(consult.disabled).toBe(false));
+    fireEvent.change(screen.getByLabelText('基线提交'), { target: { value: 'main' } });
+    expect(consult.disabled).toBe(true);
+    fireEvent.click(consult);
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('keeps the workspace advisor when an older service has no setup endpoint', async () => {
+    setTransport(goalFake(() => new ApiError(404, 'not_found', 'Unavailable'), {}, { '/workspace': checkedWorkspace }));
+    await jobs.init();
+    render(<NewGoalPage />);
+    fireEvent.change(await screen.findByLabelText('原始目标'), { target: { value: 'Ask the advisor.' } });
+    const consult = screen.getByRole<HTMLButtonElement>('button', { name: '请顾问完善' });
+    await waitFor(() => expect(consult.disabled).toBe(false));
+    expect(screen.getByText('gpt-6.3-astra')).toBeTruthy();
   });
 
   it('shows each provider state with what can be done about it', async () => {
@@ -817,7 +1088,7 @@ describe('首次接入和目标草稿', () => {
     vi.spyOn(window, 'scrollTo').mockImplementation(() => undefined);
     const gets = { '/jobs/job-c': () => outcome };
     setTransport(goalFake(() => onboardingOf({}), { '/jobs': submit }, { ...gets, '/workspace': { ...workspace, presets: { source: 'test', rules: {}, roles: [
-      { id: 'advisor', label: 'Advisor', families: [], candidates: [{ family: 'Fable', provider: 'claude', model: 'claude-fable-5-2', efforts: ['low', 'high'] }] },
+      { id: 'advisor', label: 'Advisor', families: [], candidates: [{ family: 'Astra', provider: 'codex', model: 'gpt-6.3-astra', efforts: ['ultra'] }] },
     ] } } }));
     await jobs.init();
     const first = render(<NewGoalPage />);
@@ -880,8 +1151,7 @@ it('sends one environment check however fast the hint button is clicked, and hol
   await new Promise((r) => setTimeout(r, 50));
   expect(submit).toHaveBeenCalledTimes(1);
   expect(submit).toHaveBeenCalledWith({ action: 'environment.refresh', args: { provider: 'codex' } });
-  // The other provider's check is its own.
-  expect((screen.getByRole('button', { name: '检查 Claude 环境' }) as HTMLButtonElement).disabled).toBe(false);
+  expect(screen.queryByRole('button', { name: '检查 Claude 环境' })).toBeNull();
   check = { ...check, state: 'finished', result: { logged_in: true } };
   await waitFor(() => expect(codex.disabled).toBe(false), { timeout: 4000 });
 });
@@ -1341,18 +1611,18 @@ describe('后端核对后的改动', () => {
   });
 
   it('shows what single-card planning requests by default, and submits nothing for it', async () => {
-    const defaults = { source: 'cli_default', stage_mode: 'direct' as const, sol: { model: 'gpt-6.2-sol', effort: 'high' }, card_review: { provider: 'claude', model: 'claude-opus-5-5', effort: 'high' },
-      task_plan: { draft: { provider: 'claude', model: 'claude-opus-5-5', effort: 'high' }, plan_review: { provider: 'codex', model: 'gpt-6.1-sol', effort: 'high' } } };
+    const profile = { provider: 'codex', model: 'gpt-6.3-astra', effort: 'ultra' };
+    const defaults = { source: 'cli_default', stage_mode: 'direct' as const, sol: profile, card_review: profile,
+      task_plan: { draft: profile, plan_review: profile } };
     const submit = vi.fn(() => ({ job_id: 'job-p', state: 'queued' }));
     setTransport(fakeTransport({
       '/workspace': { ...workspace, defaults }, '/jobs': { items: [] }, '/jobs/job-p': finished('job-p', 'plan.create'),
     }, { '/jobs': submit }));
     await jobs.init();
     render(<NewTaskPlanPage from={null} questionIndex={null} />);
-    const shown = await screen.findAllByText(/不指定时默认使用/);
-    expect(shown.map((line) => line.textContent?.replace(/\s+/g, ' ').trim())).toEqual([
-      '不指定时默认使用 claude · claude-opus-5-5 · high', '不指定时默认使用 codex · gpt-6.1-sol · high',
-    ]);
+    for (const name of ['草拟模型', '规划复核']) {
+      expect((await screen.findByRole('group', { name })).textContent).toContain('gpt-6.3-astra · ultra');
+    }
     fireEvent.change(screen.getByLabelText('单卡需求'), { target: { value: 'Add a check.' } });
     const start = screen.getByRole('button', { name: '开始单卡规划' }) as HTMLButtonElement;
     await waitFor(() => expect(start.disabled).toBe(false));
@@ -1360,9 +1630,7 @@ describe('后端核对后的改动', () => {
     await waitFor(() => expect(submit).toHaveBeenCalled());
     const body = (submit.mock.calls[0] as unknown[])[0] as { args: Record<string, unknown> };
     expect(Object.keys(body.args).sort()).toEqual(['baseline', 'requirements']);
-    // Naming a model hides the default of that seat only.
-    fireEvent.click(screen.getByLabelText('指定草拟模型'));
-    await waitFor(() => expect(screen.getAllByText(/不指定时默认使用/)).toHaveLength(1));
+    expect(screen.queryByLabelText('指定草拟模型')).toBeNull();
   });
 
   it('shows no default where the service does not report one', async () => {
@@ -1370,6 +1638,6 @@ describe('后端核对后的改动', () => {
     await jobs.init();
     render(<NewTaskPlanPage from={null} questionIndex={null} />);
     await screen.findByLabelText('单卡需求');
-    expect(screen.queryByText(/不指定时默认使用/)).toBeNull();
+    expect(screen.queryByText('gpt-6.3-astra')).toBeNull();
   });
 });

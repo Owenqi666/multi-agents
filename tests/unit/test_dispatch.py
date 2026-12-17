@@ -16,6 +16,7 @@ from multi_agent.core.dispatch import (
     RuleConflict,
     resolve_dispatch,
 )
+from multi_agent.core.model_policy import FLAGSHIP
 from multi_agent.core.path_patterns import PatternBudgetExceeded
 from multi_agent.core.snapshot import FrozenSnapshot
 from multi_agent.core.tasks import FrozenProjectRules, TaskCard
@@ -422,7 +423,14 @@ def test_decision_is_immutable_and_contains_only_selection_evidence() -> None:
     assert decision.choice.model == "model-a"
 
 
-def test_frontend_dispatch_does_not_restrict_review(tmp_path) -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+def test_frontend_dispatch_does_not_restrict_review(
+    tmp_path, monkeypatch, legacy
+) -> None:
+    if legacy:
+        monkeypatch.setenv("MULTI_AGENT_PROFILE", "legacy-v1")
+    else:
+        monkeypatch.delenv("MULTI_AGENT_PROFILE", raising=False)
     decision = resolve_dispatch(task("frontend/a.ts"), frozen(rule()))
     assert decision.choice.provider == CLAUDE
     snapshot = FrozenSnapshot(
@@ -435,17 +443,25 @@ def test_frontend_dispatch_does_not_restrict_review(tmp_path) -> None:
         (),
         (),
     )
-    gpt = SeatConfig("gpt", "codex", "gpt-review-model", "high")
+    historic = SeatConfig("gpt", "codex", "gpt-review-model", "high")
+    gpt = historic if legacy else SeatConfig("gpt", *FLAGSHIP)
     with ReviewStore(tmp_path / "review.sqlite") as store:
         store.save_snapshot(snapshot.snapshot_id, snapshot.to_dict())
-        identifier = new_review(
-            store,
-            snapshot.snapshot_id,
-            (gpt,),
-            timeout=60,
-            grace=2,
-            executables={"codex": "unused-fake-codex"},
-        )
+
+        def create(seat):
+            return new_review(
+                store,
+                snapshot.snapshot_id,
+                (seat,),
+                timeout=60,
+                grace=2,
+                executables={"codex": "unused-fake-codex"},
+            )
+
+        if not legacy:
+            with pytest.raises(ValueError, match="requires codex"):
+                create(historic)
+        identifier = create(gpt)
         stored = store.load_round(identifier)
         assert stored.seats[0].config == gpt
         assert stored.seats[0].attempts == ()

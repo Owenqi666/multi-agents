@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 import test_task_workflow_cli as cli
-from test_project_stage import _model_card, _planned_project
-from test_workflow_acceptance_closeout import FIXED, setup_case
+from test_project_stage import _model_card
+from test_workflow_acceptance_closeout import FIXED, flagship_project, setup_case
 
 workflow = cli.workflow
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="uses Seatbelt")
@@ -30,11 +30,9 @@ def test_w_distinguishes_unqualified_runtime_from_failing_public_command(
     cli.git(bench.repo, "commit", "-qm", "freeze the executable public case")
     baseline = cli.git(bench.repo, "rev-parse", "HEAD")
     workflow.baseline = entry["baseline"] = bench.job["baseline"] = baseline
-    plan = _planned_project(
-        workflow, [_model_card("names", [])], planner_model="claude-fable-5-2"
-    )["plan_id"]
+    plan = flagship_project(workflow, [_model_card("names", [])])["plan_id"]
     cli.configure(
-        Path(bench.job["claude_bin"]),
+        Path(bench.job["codex_bin"]),
         writes={
             "frontend/names.py": b"def upper(name):\n    raise AssertionError('name contract failed')\n".hex()
         },
@@ -120,7 +118,7 @@ def test_existing_owner_rework_stops_on_unqualified_child_retest(workflow, monke
     with pytest.raises(StageFailure) as initial:
         bench.stage(plan, entry)
     cli.configure(
-        Path(bench.job["claude_bin"]), writes={"frontend/names.py": FIXED.hex()}
+        Path(bench.job["codex_bin"]), writes={"frontend/names.py": FIXED.hex()}
     )
     cli.configure(Path(bench.job["codex_bin"]), mode="bad-config")
     with pytest.raises(PublicTestInfrastructureError):

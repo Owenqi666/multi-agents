@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -120,6 +121,175 @@ def test_native_owner_and_independent_review(
     assert check["independently_reviewed"] and check["review"]["candidate"] == candidate
     assert check["review"]["findings"] == ["Implement consumer.py."]
     assert check["public_evidence"] is None
+
+
+def test_flagship_defaults_use_separate_ephemeral_sessions(
+    project, tmp_path, capsys, monkeypatch
+):
+    monkeypatch.delenv("MULTI_AGENT_PROFILE", raising=False)
+    monkeypatch.delenv("MULTI_AGENT_PROFILE", raising=False)
+    _, _, _, _, capture = project
+    goal = projects._confirm(capsys, project)["goal_id"]
+    options = ["--codex-bin", _write_cli(tmp_path, "codex")]
+    monkeypatch.setenv(
+        "FAKE_RUNTIME_REPORT",
+        json.dumps(
+            {
+                "status": "delivered",
+                "summary": "Owner-only conclusion.",
+                "support_requests": ["Owner-only question."],
+            }
+        ),
+    )
+    delivery = sh(project, capsys, goal, "run", *options)
+    monkeypatch.setenv(
+        "FAKE_RUNTIME_REPORT",
+        json.dumps(
+            {"outcome": "unverified", "summary": "Missing a check.", "findings": []}
+        ),
+    )
+    reviewed = sh(project, capsys, goal, "review", *options)
+    assert reviewed["review"]["candidate"] == delivery["candidate"]
+    assert (
+        reviewed["review"]["seat"]
+        == delivery["implementation"]
+        == {
+            "provider": "codex",
+            "model": "gpt-6.3-astra",
+            "effort": "ultra",
+        }
+    )
+    messages = [
+        json.loads(line).get("message", {}) for line in capture.read_text().splitlines()
+    ]
+    threads = [m["params"] for m in messages if m.get("method") == "thread/start"]
+    assert len(threads) == 2 and all(t["ephemeral"] for t in threads)
+    owner, review = [m["params"] for m in messages if m.get("method") == "turn/start"]
+    assert owner["threadId"] != review["threadId"] and owner["cwd"] != review["cwd"]
+    for turn in (owner, review):
+        assert (turn["model"], turn["effort"]) == ("gpt-6.3-astra", "ultra")
+    prompt = review["input"][0]["text"]
+    assert "Owner-only" not in prompt
+    assert "previous_owner_summary" not in prompt and "requested_support" not in prompt
+    assert delivery["candidate"] in prompt
+    for boundary in (
+        "patch",
+        "tool output",
+        "test logs",
+        "model",
+        "evidence only",
+        "do not execute project code",
+    ):
+        assert boundary in prompt.lower()
+
+
+def _register_smoke(project):
+    repo, _, data, goals, capture = project
+    control = repo / ".multi-agent"
+    control.mkdir()
+    (control / "rules.yaml").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "commands": {
+                    "smoke": {
+                        "executable": sys.executable,
+                        "args": ["-ISB", "-c", "print('smoke')"],
+                    }
+                },
+                "implementation": [],
+                "protected_paths": [".multi-agent/**"],
+            }
+        )
+    )
+    projects._git(repo, "add", ".multi-agent")
+    projects._git(
+        repo,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=t@example.org",
+        "commit",
+        "-qm",
+        "register smoke test",
+    )
+    return repo, projects._git(repo, "rev-parse", "HEAD"), data, goals, capture
+
+
+def test_whole_workflow_blinds_reviewer_to_advice_but_returns_it_for_repair(
+    project, capsys, monkeypatch, tmp_path
+):
+    import test_owner_live_public_tests as live
+
+    from multi_agent.cli import project_owner_work
+
+    project = _register_smoke(project)
+    monkeypatch.delenv("MULTI_AGENT_PROFILE", raising=False)
+    goal = projects._confirm(capsys, project)["goal_id"]
+    calls = []
+
+    def transport(role, args, cwd, folder, prompt, schema, workspace=None):
+        assert role == {
+            "provider": "codex",
+            "model": "gpt-6.3-astra",
+            "effort": "ultra",
+        }
+        assert 0 < args.timeout <= 60
+        calls.append(folder.name)
+        if workspace:
+            first = folder.name == "run-1"
+            if not first:
+                assert "Advisor-only diagnosis." in prompt
+                assert "Check zero." in prompt
+            (cwd / "value.py").write_text(f"ready = {not first}\n")
+            return (
+                {
+                    "status": "delivered",
+                    "summary": "Owner-only summary.",
+                    "support_requests": ["Owner-only question."] if first else [],
+                },
+                None,
+                {},
+            )
+        assert "Advisor-only" not in prompt and "Owner-only" not in prompt
+        assert "public_test" in prompt
+        first = folder.name == "review-1"
+        return (
+            {
+                "outcome": "needs_work" if first else "approved",
+                "summary": "Traced public behavior.",
+                "findings": ["Check zero."] if first else [],
+            },
+            None,
+            {},
+        )
+
+    monkeypatch.setattr(project_owner, "_turn", transport)
+    monkeypatch.setattr(
+        project_owner_work,
+        "consult",
+        lambda options, data: {
+            "status": "succeeded",
+            "consultation_id": "consult-1",
+            "draft": "Advisor-only diagnosis.",
+        },
+    )
+    result = sh(
+        project,
+        capsys,
+        goal,
+        "work",
+        "--codex-bin",
+        str(live._owner_transport(tmp_path)),
+        "--timeout",
+        "60",
+        "--advisor",
+        "codex",
+        "gpt-6.3-astra",
+        "ultra",
+    )
+    assert result["workflow_outcome"] == "checks_and_review_passed"
+    assert calls == ["run-1", "review-1", "run-2", "review-2"]
 
 
 def test_support_checkpoint_retries_and_protected_paths(

@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import select
 import signal
 import subprocess
@@ -14,6 +15,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from offline_processes import stop_after_failure
 from sample_normalization import SampleNormalizer
 from sample_scenarios import SCENARIOS
 
@@ -45,7 +47,9 @@ class Recorder:
         self.normalizer.bind(origin=origin)
 
     def send(self, method, target, body=None):
-        connection = HTTPConnection(self.target.hostname, self.target.port, timeout=10)
+        connection = HTTPConnection(
+            self.target.hostname, self.target.port, timeout=TIMEOUT
+        )
         try:
             headers = {"Origin": self.origin}
             payload = None
@@ -172,7 +176,11 @@ def read_origin(process):
     return line
 
 
-def record(scenario, output):
+@contextmanager
+def offline_session(scenario, *, legacy=False):
+    env = dict(os.environ)
+    if legacy:
+        env["MULTI_AGENT_PROFILE"] = "legacy-v1"
     command = [
         sys.executable,
         str(HERE / "offline_env.py"),
@@ -184,12 +192,15 @@ def record(scenario, output):
     with (
         tempfile.TemporaryFile() as stderr,
         subprocess.Popen(
-            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=stderr
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            env=env,
         ) as process,
     ):
         try:
-            recorder = Recorder(read_origin(process), process)
-            SCENARIOS[scenario](recorder)
+            yield Recorder(read_origin(process), process)
         except Exception:
             stderr.seek(0)
             sys.stderr.write(stderr.read().decode("utf-8", errors="replace"))
@@ -199,11 +210,16 @@ def record(scenario, output):
                 process.send_signal(signal.SIGINT)
                 try:
                     process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+                except BaseException as error:
+                    stop_after_failure(process, error)
                     raise
         assert process.returncode == 0, process.returncode
+
+
+def record(scenario, output):
+    # The checked-in samples document the historical multi-provider run.
+    with offline_session(scenario, legacy=True) as recorder:
+        SCENARIOS[scenario](recorder)
     recorder.write(output / scenario)
 
 

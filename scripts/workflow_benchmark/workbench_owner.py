@@ -7,11 +7,11 @@ import tempfile
 import time
 from pathlib import Path
 
-from cohort import git, save
+from cohort import MODEL_PROTOCOL, git, model_protocol, save
 from direct import public_test, public_test_config
 from isolation import protected
-from whole_task_delivery import publish_whole_task
-from workbench import FABLE, SOL, TERRA, require
+from whole_task_delivery import publish_whole_task, review_status
+from workbench import require
 from workbench_probe_author import export_source
 
 
@@ -56,7 +56,7 @@ def _measure(bench, identity, folder):
             source = Path(temporary) / "candidate"
             export_source(bench.repo, identity["candidate"], source)
             result = public_test(bench.job, source, bench.remaining())
-    except (OSError, TimeoutError) as exc:
+    except (OSError, ValueError) as exc:
         result = {"exit_code": None, "output": str(exc)}
     code = result["exit_code"]
     if code == 0:
@@ -166,11 +166,10 @@ def _publish(
     }
 
 
-def _review(bench, gid, identity, role, folder, test, support):
-    from multi_agent.core.whole_task_flow import selected_verification_passed
-
+def _review(bench, gid, identity, role, folder, test):
     feedback = folder / "review-input.json"
-    review_input = {**identity, "public_test": test, "specialist": support}
+    # Preserve the receipt shape. Advice belongs only in the owner's repair input.
+    review_input = {**identity, "public_test": test, "specialist": None}
     if feedback.exists() and json.loads(feedback.read_bytes()) != review_input:
         fingerprint = hashlib.sha256(
             json.dumps(review_input, sort_keys=True).encode()
@@ -204,14 +203,7 @@ def _review(bench, gid, identity, role, folder, test, support):
         and view.get("status") == review["outcome"],
         "no independent whole-task review of this candidate",
     )
-    outcome = review["outcome"]
-    status = (
-        "signed"
-        if outcome == "approved"
-        and test["status"] == "passed"
-        and selected_verification_passed(review)
-        else ("rejected" if outcome == "needs_work" else "unverified")
-    )
+    status = review_status(review, test["status"])
     path = folder / "review.json"
     if path.exists() and json.loads(path.read_bytes()).get("product_review") != review:
         owner_attempt = view["attempts"][-1]["attempt"]
@@ -250,9 +242,12 @@ def _review(bench, gid, identity, role, folder, test, support):
 
 def run_whole_task(bench, original):
     job = bench.job
-    registered = {"owner": SOL, "support": FABLE, "reviewer": TERRA}
-    roles = job.get("whole_task_roles", registered)
-    require(roles == registered, "unregistered whole-task benchmark roles")
+    roles = model_protocol()["W"]["whole_task_roles"]
+    require(
+        job.get("model_protocol") == MODEL_PROTOCOL
+        and job.get("whole_task_roles") == roles,
+        "unregistered whole-task benchmark roles",
+    )
     root = bench.root / "whole-task"
     root.mkdir()
     test_config = root / "public-test-config.json"
@@ -357,7 +352,7 @@ def run_whole_task(bench, original):
             test=test_path,
         )
         review, verdict, review_path = _review(
-            bench, gid, bound, roles["reviewer"], folder, test, support
+            bench, gid, bound, roles["reviewer"], folder, test
         )
         pending = (
             []

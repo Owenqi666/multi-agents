@@ -6,6 +6,7 @@ import '../styles/ui.css';
 import './app.css';
 import { setTransport } from '../api/client';
 import { App } from './App';
+import { replaceReplayPosition, replayPosition } from './router';
 
 /** Mock mode needs no bridge: `pnpm mock`, or ?mock=<scenario> on the dev server. It only
  *  replays recorded samples and a fixed job timeline; it implements no business rules. */
@@ -15,9 +16,12 @@ async function start(): Promise<void> {
     const scenario = params.get('mock') ?? (import.meta.env.MODE === 'mock' ? 'accept' : null);
     if (scenario) {
       const { MockTransport } = await import('../mock/transport');
-      // An `at` that is not a positive number means the whole recording.
-      const at = Number(params.get('at'));
-      setTransport(new MockTransport(scenario, at > 0 ? at : Infinity));
+      const replay = new MockTransport(scenario, replayPosition(), replaceReplayPosition);
+      setTransport(replay);
+      // History may predate a judgement. Reopen that step with its own reads and jobs.
+      window.addEventListener('popstate', () => {
+        if (replayPosition() !== replay.demoPosition) window.location.reload();
+      });
     }
   }
   createRoot(document.getElementById('root')!).render(

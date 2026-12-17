@@ -8,6 +8,7 @@ from typing import Any, cast
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from multi_agent.adapters.runtime_decode import strict_json_loads
+from multi_agent.cli.task_cli import TaskReadConflict
 from multi_agent.store.database import ArchiveChanged, archive_reads
 from multi_agent.store.project_store import ProjectStore
 
@@ -15,7 +16,15 @@ from .actions import ActionConflict, UnknownAction, prepare_action
 from .activity import read_activity
 from .attention import read_attention
 from .delivery import delivery_summary
-from .jobs import ACTION, PROVIDERS, BusyCLI, BusyEnvironment, BusyJob, EnvironmentJobs
+from .jobs import (
+    ACTION,
+    PROVIDERS,
+    BusyCLI,
+    BusyEnvironment,
+    BusyJob,
+    EnvironmentJobs,
+    IdempotencyConflict,
+)
 from .onboarding import onboarding
 from .resources import (
     LOCKED_DIFF_KINDS,
@@ -195,6 +204,10 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 400, "invalid_request", "Expected action and args fields."
             )
         action, args = body["action"], body["args"]
+        keys = self.headers.get_all("Idempotency-Key", [])
+        if len(keys) > 1:
+            raise ValueError("Expected a single Idempotency-Key.")
+        key = keys[0] if keys else None
         if action != ACTION:
             return server.jobs.start_cli(
                 action,
@@ -208,6 +221,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                     runtime_read_paths=server.runtime_read_paths,
                 ),
                 args=args,
+                key=key,
             )
         if args.keys() != {"provider"}:
             raise RequestError(
@@ -218,7 +232,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
             raise RequestError(
                 400, "invalid_provider", "Provider must be codex or claude."
             )
-        return server.jobs.start(provider)
+        return server.jobs.start(provider, key=key)
 
     def _read(
         self, server: WorkspaceServer, parts: list[str], query: dict[str, list[str]]
@@ -231,7 +245,7 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 )
             case ["api", "workspace"]:
                 _no_query(query)
-                return server.workspace.view(server.jobs.view())
+                return server.workspace.view(*server.jobs.workspace_environments())
             case ["api", "workspace", "onboarding"]:
                 if query and (
                     query.keys() != {"baseline"} or len(query["baseline"]) != 1
@@ -278,9 +292,24 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                 _no_query(query)
                 return delivery_summary(server.workspace, identifier, server.origin)
             case ["api", "resources", kind, identifier]:
+                owner = (
+                    kind == "goal"
+                    and query == {"owner": ["1"]}
+                    and server.workspace.archive is None
+                )
                 with server.jobs.read_gate.read(
-                    guarded=kind in LOCKED_RESOURCE_KINDS
+                    guarded=kind in LOCKED_RESOURCE_KINDS or owner
                 ) as allowed:
+                    if not allowed and owner and not server.jobs.closed:
+                        # Show progress without competing for the repository
+                        # lease between two commands of the active job.
+                        return read_resource(
+                            server.workspace,
+                            kind,
+                            identifier,
+                            query,
+                            owner_progress_only=True,
+                        )
                     if not allowed:
                         return lock_busy_resource(kind, identifier, query)
                     return read_resource(server.workspace, kind, identifier, query)
@@ -369,12 +398,16 @@ class WorkspaceHandler(BaseHTTPRequestHandler):
                     "busy", str(error), details={"active_job_id": error.active_job_id}
                 ),
             )
+        except IdempotencyConflict as error:
+            status, body = 409, _error("idempotency_conflict", str(error))
         except (ActionConflict, BusyJob) as error:
             status, body = 409, _error("job_unavailable", str(error))
         except UnknownAction as error:
             status, body = 400, _error("unknown_action", str(error))
         except ArchiveUnsupported as error:
             status, body = 404, _error("archive_unsupported", str(error))
+        except TaskReadConflict as error:
+            status, body = 409, _error("task_changed", str(error))
         except ArchiveChanged as error:
             status, body = 409, _error("archive_changed", str(error))
         except KeyError:

@@ -10,6 +10,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from .dispatch import ImplementationChoice
+from .model_policy import FLAGSHIP, legacy_profile
 from .state import AttemptState, AttemptStatus
 from .tasks import FrozenProjectRules, TaskCard
 
@@ -65,8 +66,16 @@ class PlanningRequest:
     effort: str
 
 
-DEFAULT_TASK_DRAFT = PlanningRequest("claude", "claude-opus-5-5", "high")
-DEFAULT_TASK_PLAN_REVIEW = PlanningRequest("codex", "gpt-6.1-sol", "high")
+DEFAULT_TASK_DRAFT = PlanningRequest(*FLAGSHIP)
+DEFAULT_TASK_PLAN_REVIEW = PlanningRequest(*FLAGSHIP)
+
+
+def task_defaults() -> tuple[PlanningRequest, PlanningRequest]:
+    if legacy_profile():
+        return PlanningRequest("claude", "claude-opus-5-5", "high"), PlanningRequest(
+            "codex", "gpt-6.1-sol", "high"
+        )
+    return DEFAULT_TASK_DRAFT, DEFAULT_TASK_PLAN_REVIEW
 
 
 @dataclass(frozen=True, slots=True)

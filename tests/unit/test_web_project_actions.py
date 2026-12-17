@@ -18,6 +18,8 @@ OPUS = {"provider": "claude", "model": "claude-opus-5-5", "effort": "high"}
 
 @pytest.fixture
 def action_context(tmp_path, monkeypatch):
+    # These fixtures reproduce the original multi-provider wire contracts.
+    monkeypatch.setenv("MULTI_AGENT_PROFILE", "legacy-v1")
     workspace = Workspace(tmp_path / "repo", tmp_path / "data")
     directory = workspace.data_dir / "web-jobs" / "job-id" / "input"
     directory.mkdir(parents=True)

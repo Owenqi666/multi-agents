@@ -16,20 +16,27 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
+from multi_agent.adapters.codex_isolation import default_codex
 from multi_agent.adapters.runtime_decode import RuntimeFailure
 from multi_agent.core.dispatch import ImplementationChoice
 from multi_agent.core.events import FailureCategory, thaw_json
 from multi_agent.core.handoff_routing import TEMPLATE_CHOICES, normalize_template
+from multi_agent.core.model_policy import (
+    FLAGSHIP,
+    legacy_profile,
+    model_timeout,
+    planning_providers,
+    require_flagship,
+)
 from multi_agent.core.path_patterns import patterns_intersect
 from multi_agent.core.planning import (
-    DEFAULT_TASK_DRAFT,
-    DEFAULT_TASK_PLAN_REVIEW,
     DependencyReceipt,
     PlanningInput,
     PlanningPhase,
     PlanningRequest,
     PlanningState,
     UserDecision,
+    task_defaults,
 )
 from multi_agent.core.planning_execution import (
     PlanningExecutionPolicy,
@@ -79,8 +86,12 @@ from .task_inputs import (
     freeze_project_rules,
     validate_task_graph,
 )
-from .task_review_cli import _preserve_interruption, view_task_review
-from .task_rework import ReworkRefused
+from .task_review_cli import (
+    _preserve_interruption,
+    needs_fresh_task_review,
+    view_task_review,
+)
+from .task_rework import ReworkRefused, _actionable
 from .task_runner import execute_task_attempt
 from .task_test_cli import _existing_lease, view_task_test
 from .workspaces import ExecutorLease, executor_lock
@@ -417,10 +428,37 @@ def _plan_view(
     return result
 
 
+class TaskReadConflict(ValueError):
+    """Review evidence kept changing while building a single task view."""
+
+
 def _task_view(
     store: TaskReviewStore, database: Path, identifier: str, history: bool
 ) -> dict[str, Any]:
+    # Test and review details open their own read-only connections. A transaction
+    # here would not cover those reads and could block writers during Git checks.
+    db = store._connection
+    previous = None
+    for _ in range(2):
+        version = db.execute("PRAGMA data_version").fetchone()[0]
+        result = _read_task_view(store, database, identifier, history)
+        if (
+            not result["reviews"]
+            or db.execute("PRAGMA data_version").fetchone()[0] == version
+        ):
+            return result
+        # Commits to unrelated tasks also advance the database version.
+        if result == previous:
+            return result
+        previous = result
+    raise TaskReadConflict("Task reviews changed during inspection. Please retry.")
+
+
+def _read_task_view(
+    store: TaskReviewStore, database: Path, identifier: str, history: bool
+) -> dict[str, Any]:
     state = store.load_task(identifier)
+    task_input = store.load_task_input(identifier)
     schema = store._connection.execute("PRAGMA user_version").fetchone()[0]
     planning_id = store.find_planning_run_for_task(identifier) if schema >= 4 else None
     current = state.current_attempt
@@ -454,7 +492,7 @@ def _task_view(
         if run_id == identifier
     ]
     reviews = []
-    for round_id in store.list_reviews():
+    for round_id in store.task_review_candidates(identifier):
         review = store.load_round(round_id)
         raw = thaw_json(store.load_snapshot(review.snapshot_id))
         if not isinstance(raw, dict) or raw.get("kind") != "executed_task_review":
@@ -511,23 +549,49 @@ def _task_view(
                 "Inspect the explicitly selected review round; acceptance and merge remain user actions.",
                 **coordinates,
             )
-            if len(current_reviews) == 1 and current_reviews[0]["source_current"]:
-                reviewed = current_reviews[0]
-                if (
-                    reviewed["assessment"]["status"] == "needs_rework"
-                    and not rework_used
-                ):
+            reviewed = current_reviews[-1]
+            if needs_fresh_task_review(reviewed):
+                action = _next(
+                    "task_review",
+                    "Execution evidence is incomplete. Start a fresh review on the same test attempt.",
+                    test_attempt=reviewed["test_attempt"],
+                    **coordinates,
+                )
+            elif unresolved := reviewed.get("unresolved_confirmation_review_id"):
+                action = _next(
+                    "user_decision",
+                    "Inspect the unresolved cross-confirmation on this candidate.",
+                    review_round_id=unresolved,
+                    **coordinates,
+                )
+            elif (
+                reviewed["source_current"]
+                and reviewed["assessment"]["status"] == "needs_rework"
+                and not rework_used
+                and all(
+                    item.get("execution_incomplete") is True
+                    for item in current_reviews[:-1]
+                )
+            ):
+                # Failed tests alone can produce needs_rework. Dispatch also
+                # requires a verified blocking finding in the original scope.
+                try:
+                    _actionable(reviewed["assessment"], task_input)
+                except ReworkRefused as refusal:
+                    kind, detail = refusal.kind, refusal.detail
+                else:
                     kind = (
                         "budget_exhausted"
                         if budget is not None and budget["remaining"] == 0
                         else "rework"
                     )
-                    action = _next(
-                        kind,
-                        "Rework rechecks the original scope and complete review evidence.",
-                        review_round_id=reviewed["round_id"],
-                        **coordinates,
-                    )
+                    detail = "Rework rechecks the original scope and complete review evidence."
+                action = _next(
+                    kind,
+                    detail,
+                    review_round_id=reviewed["round_id"],
+                    **coordinates,
+                )
         elif current_tests:
             tested = current_tests[-1]
             complete = (
@@ -571,7 +635,7 @@ def _task_view(
         rework_used=rework_used,
         next_action=action,
         details={
-            "input": task_execution_value(store.load_task_input(identifier)),
+            "input": task_execution_value(task_input),
             "scope_block": task_execution_value(state.scope_block),
             "source_errors": errors,
         },
@@ -603,7 +667,9 @@ def view_task(
 
 
 def _program(value: str | None, default: str) -> str:
-    selected = default if value is None else value
+    selected = (
+        (default_codex() if default == "codex" else default) if value is None else value
+    )
     if not selected or "\0" in selected:
         raise ValueError("executable must be a nonempty program or path")
     path = shutil.which(selected)
@@ -672,10 +738,10 @@ def _initial_planning_policy(args: argparse.Namespace) -> PlanningExecutionPolic
     return capture_planning_policy(
         {
             provider: _program(getattr(args, provider + "_bin"), provider)
-            for provider in ("claude", "codex")
+            for provider in planning_providers()
         },
-        {"claude": limit, "codex": limit},
-        180 if args.timeout is None else args.timeout,
+        dict.fromkeys(planning_providers(), limit),
+        model_timeout(180) if args.timeout is None else args.timeout,
         2 if args.grace is None else args.grace,
     )
 
@@ -685,19 +751,20 @@ def _plan(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     if args.retry is None:
         _required(args, ("repository", "baseline", "requirements", "directory"))
         dependencies, decisions = _declarations(args.declarations)
+        draft, review = task_defaults()
         value = PlanningInput(
             args.requirements.read_bytes().decode("utf-8"),
             freeze_project_rules(args.repository, args.baseline),
-            PlanningRequest(DEFAULT_TASK_DRAFT.provider, *args.draft)
-            if args.draft
-            else DEFAULT_TASK_DRAFT,
-            PlanningRequest(DEFAULT_TASK_PLAN_REVIEW.provider, *args.plan_review)
+            PlanningRequest(draft.provider, *args.draft) if args.draft else draft,
+            PlanningRequest(review.provider, *args.plan_review)
             if args.plan_review
-            else DEFAULT_TASK_PLAN_REVIEW,
+            else review,
             dependencies,
             decisions,
         )
-        validate_planning_input(value)
+        validate_planning_input(value, configured_roles=True)
+        for request in (value.draft_request, value.review_request):
+            require_flagship(request.provider, request.model, request.effort)
         anchor = (
             FindingAnchor.from_dict(
                 json.loads(args.review_anchor.read_text(encoding="utf-8"))
@@ -835,6 +902,10 @@ def _plan(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
 
 def _unavailable(state: TaskState) -> frozenset[tuple[str, str]]:
+    # On explicit retry, recheck the fixed model against the current catalog.
+    # Only the legacy fallback chain excludes previously unavailable models.
+    if not legacy_profile():
+        return frozenset()
     result: set[tuple[str, str]] = set()
     for attempt in state.attempts:
         result.update(attempt.request.decision.unavailable_models)
@@ -881,7 +952,13 @@ def _selected_dispatch(
     planning: PlanningState, dispatch: TaskDispatchPolicy
 ) -> TaskDispatchPolicy:
     if planning.projection is not None and dispatch == TaskDispatchPolicy():
-        return replace(dispatch, requested=planning.projection.executor)
+        dispatch = replace(dispatch, requested=planning.projection.executor)
+    if not legacy_profile():
+        if dispatch.fallbacks:
+            raise ValueError("the fixed Astra workflow does not accept model fallbacks")
+        requested = dispatch.requested or ImplementationChoice(*FLAGSHIP)
+        require_flagship(requested.provider, requested.model, requested.effort)
+        return replace(dispatch, requested=requested)
     return dispatch
 
 
@@ -892,7 +969,7 @@ def _execution_policy(
     dispatch: TaskDispatchPolicy,
 ) -> TaskExecutionPolicy:
     assert planning.card is not None
-    default_timeout, default_grace = 180.0, 2.0
+    default_timeout, default_grace = model_timeout(180), 2.0
     if planning.projection is not None:
         if (
             dispatch.requested != planning.projection.executor
@@ -1005,7 +1082,7 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                     or dispatch.task_type is not None
                 ):
                     raise ValueError(
-                        "direct project stage requires its frozen Sol configuration"
+                        "direct project stage requires its frozen lead configuration"
                     )
                 if args.implementation_template is not None and normalize_template(
                     args.implementation_template

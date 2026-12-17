@@ -80,7 +80,15 @@ def test_provider_check_uses_the_latest_observation(repository, tmp_path, monkey
     binaries = {"codex": sys.executable, "claude": str(tmp_path / "absent-cli")}
     outcomes = iter(
         (
-            ({"cli_version": "fixture", "logged_in": True}, None),
+            (
+                {
+                    "cli_version": "fixture",
+                    "logged_in": True,
+                    "models": ["gpt-6.3-astra"],
+                    "model_efforts": {"gpt-6.3-astra": ["ultra"]},
+                },
+                None,
+            ),
             ({}, {"code": "environment_check_failed", "message": "test failure"}),
             ({"cli_version": "fixture", "logged_in": False}, None),
         )
@@ -95,9 +103,9 @@ def test_provider_check_uses_the_latest_observation(repository, tmp_path, monkey
 
         start = view()
         assert start["providers"]["codex"]["status"] == "unknown"
-        assert start["providers"]["claude"]["status"] == "missing_cli"
+        assert set(start["providers"]) == {"codex"}
         assert {"kind": "check_provider", "provider": "codex"} in start["next_steps"]
-        assert {"kind": "install_cli", "provider": "claude"} in start["next_steps"]
+        assert {"kind": "install_cli", "provider": "claude"} not in start["next_steps"]
         for result in ("ready", "check_failed", "login_required"):
             code, job = web._refresh(service, "codex")
             assert code == 202

@@ -1,6 +1,7 @@
 // Typed calls to the bridge, on top of a transport (HTTP, or the mock that replays samples).
 
 import { http, seg, type Query, type Transport } from './transport';
+import { submitJob } from './submissions';
 import type {
   ArtifactPage, Attention, Delivery, Diff, FindingActivityEntry, FindingAnchor, FindingDecision, FrozenFile, Job, JobActivity,
   Onboarding, Resource, ReviewFindings, ReworkEligibility, RunItem, Workspace,
@@ -32,8 +33,8 @@ export const api = {
   runs: (kind?: string) => transport.get<{ items: RunItem[] }>('/runs', kind ? { kind } : undefined),
   jobs: () => transport.get<{ items: Job[] }>('/jobs'),
   job: (id: string) => transport.get<Job>(`/jobs/${seg(id)}`),
-  submit: (action: string, args: Record<string, unknown>) =>
-    transport.post<{ job_id: string; state: string }>('/jobs', { action, args }),
+  submit: (action: string, args: Record<string, unknown>, repository?: string) =>
+    submitJob(transport, action, args, repository),
   cancel: (id: string) => transport.post<{ job_id: string; state: string }>(`/jobs/${seg(id)}/cancel`, {}),
   resource: <T>(kind: string, id: string, query?: Query) => transport.get<Resource<T>>(`/resources/${seg(kind)}/${seg(id)}`, query),
   diff: (kind: 'task' | 'integration' | 'snapshot', id: string, against?: 'parent') =>

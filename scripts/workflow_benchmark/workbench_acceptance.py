@@ -18,11 +18,17 @@ from workbench_acceptance_author import (
 from workbench_behavior import (
     _leaf_probes,
     combined_gate,
+    extend_probes,
     file_hash,
+    measured_execution,
     merge_observations,
+    observation_packet,
+    record_packet,
     run_behavior,
 )
 from workbench_registered_probe import command_probe
+
+from multi_agent.core.task_execution import task_execution_hash, task_execution_json
 
 
 def catalog_for(source):
@@ -106,6 +112,7 @@ def mapping(design, catalog, source, spec):
 
 
 def source_key(row):
+    require(type(row["ordinal"]) is int, "invalid acceptance criterion identity")
     return (row["task_run_id"], row["task_hash"], row["ordinal"], row["text"])
 
 
@@ -127,7 +134,7 @@ def unique_probes(bench, specs):
             continue
         prior = unique[identity].get("acceptance_contract", {})
         more = spec.get("acceptance_contract", {})
-        if more and prior != more:
+        if more and task_execution_json(prior) != task_execution_json(more):
             unique[identity]["acceptance_contract"] = {
                 key: [*prior.get(key, []), *more.get(key, [])]
                 for key in ("scenarios", "rows")
@@ -222,7 +229,11 @@ def enroll(specs, source, integrated):
             if t["id"] not in relevant_ids:
                 continue
             require(
-                t["probe_sha256"] == spec["sha256"] and tests.get(t["id"], t) == t,
+                t["probe_sha256"] == spec["sha256"]
+                and (
+                    t["id"] not in tests
+                    or task_execution_json(tests[t["id"]]) == task_execution_json(t)
+                ),
                 "conflicting executable or expected behavior",
             )
             tests[t["id"]] = t
@@ -282,11 +293,10 @@ def prepare_stage_acceptance(
         )["acceptance_criteria"]
     specs = list(_leaf_probes(probe)) if probe else []
     previous = entry.get("stage_acceptance_probe")
-    if previous and previous not in specs:
-        specs.append(previous)
-    for prior_supplement in entry.get("supplemental_probes", []):
-        if prior_supplement not in specs:
-            specs.append(prior_supplement)
+    restored = [previous] if previous else []
+    restored.extend(entry.get("supplemental_probes", []))
+    if restored:
+        extend_probes(specs, restored)
     registered_command = command_probe(bench, entry, test, source)
     if registered_command:
         specs.append(registered_command)
@@ -357,7 +367,10 @@ def prepare_stage_acceptance(
         path,
     )
     require(
-        registered["acceptance_criteria"] == source, "registered stage criteria changed"
+        task_execution_json(registered["acceptance_criteria"])
+        == task_execution_json(source)
+        and registered["plan_sha256"] == task_execution_hash(plan),
+        "registered stage criteria or plan changed",
     )
     records = []
     executions = []
@@ -376,13 +389,8 @@ def prepare_stage_acceptance(
             continue
         records.append(record)
         if spec["sha256"] in eligible:
-            executions.append(
-                {
-                    "probe_sha256": spec["sha256"],
-                    "sha256": file_hash(Path(record["raw"])),
-                    "path": record["raw"],
-                }
-            )
+            _, execution = measured_execution(record, candidate, spec)
+            executions.append(execution)
     observation = (
         merge_observations(candidate, records)
         if len(records) > 1
@@ -391,7 +399,7 @@ def prepare_stage_acceptance(
         else None
     )
     if observation:
-        raw = json.loads(Path(observation["path"]).read_bytes())
+        raw = observation_packet(observation)
         raw["acceptance_coverage"] = {
             "version": 1,
             "integration_id": iid,
@@ -399,9 +407,10 @@ def prepare_stage_acceptance(
             "executions": executions,
         }
         bound = folder / "review-evidence.json"
-        save(bound, raw)
-        bound.chmod(0o600)
-        observation = {**observation, "path": str(bound), "sha256": file_hash(bound)}
+        digest = record_packet(
+            bound, raw, reuse=False, error="registered behavior observation changed"
+        )
+        observation = {**observation, "path": str(bound), "sha256": digest}
     outcome = {
         "stage_id": stage_id,
         "integration_id": iid,

@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from multi_agent.adapters.codex_isolation import default_codex
 from multi_agent.core.task_execution import prepared_for_task, task_execution_hash
 from multi_agent.core.task_test_events import TaskTestCommandReported
 from multi_agent.core.task_test_execution import prepared_for_test
@@ -46,7 +47,7 @@ def add_parser(commands: Any) -> None:
             "--command", dest="required_commands", action="append", required=True
         )
         parser.add_argument("--declaration-source", required=True)
-        parser.add_argument("--codex-bin", default="codex")
+        parser.add_argument("--codex-bin", default=default_codex())
         parser.add_argument("--timeout", type=float, default=180)
         parser.add_argument("--grace", type=float, default=2)
         parser.add_argument("--output-bytes-limit", type=int, default=8 * 1024 * 1024)

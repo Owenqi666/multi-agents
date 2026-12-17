@@ -68,7 +68,7 @@ def test_repaired_selector_uses_its_parent_and_frozen_criteria(tmp_path, monkeyp
         remaining=lambda: 60,
         job={
             "problem_statement": "Double a number.",
-            "claude_bin": "unused",
+            "codex_bin": "unused",
             "visible_command": [sys.executable, "-V"],
         },
     )

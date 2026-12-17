@@ -89,7 +89,9 @@ function DecisionForm({ anchor, about, onRecorded }: { anchor: FindingAnchor; ab
   const [decision, setDecision] = useState<FindingDecision>('confirmed');
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState<string | null>(null);
+  const [problem, setProblem] = useState<ApiError | string | null>(null);
+  const detail = problem instanceof ApiError && problem.code === 'invalid_request'
+    ? problem.localMessage?.() ?? problem.message : null;
   const submit = async (): Promise<void> => {
     if (busy || !reason.trim()) return;
     setBusy(true);
@@ -100,7 +102,7 @@ function DecisionForm({ anchor, about, onRecorded }: { anchor: FindingAnchor; ab
       onRecorded();
     } catch (e) {
       // The service says why in its own words (the seat was retried, the archive is read-only).
-      setProblem(e instanceof ApiError && e.code === 'invalid_request' ? `${errorText(e)} ${e.message}` : errorText(e));
+      setProblem(e instanceof ApiError ? e : String(e));
       onRecorded();
     } finally {
       setBusy(false);
@@ -119,7 +121,7 @@ function DecisionForm({ anchor, about, onRecorded }: { anchor: FindingAnchor; ab
         <div className="form-actions">
           <button type="button" className="btn" disabled={busy || !reason.trim()} onClick={() => void submit()}>{busy ? tx('正在记录…') : tx('记录判断')}</button>
           {!reason.trim() ? <span className="action-why">{tx('先写下理由。')}</span> : null}
-          {problem ? <span className="action-why problem" role="alert">{problem}</span> : null}
+          {problem ? <span className="action-why problem" role="alert">{errorText(problem)}{detail ? ` ${detail}` : null}</span> : null}
         </div>
       </div>
     </details>

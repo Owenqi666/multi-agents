@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import runpy
 import sys
 import time
@@ -23,11 +24,13 @@ from offline_fixture import (
     STANDALONE_REVIEW,
     STATUS,
     TASK_EVIDENCE,
+    UNAVAILABLE_RETRY,
     WELCOME,
     project_document,
 )
 
 from multi_agent.core.events import Message
+from multi_agent.core.model_policy import MODEL, legacy_profile
 from multi_agent.core.task_execution import task_execution_hash
 from multi_agent.store.task_test_store import TaskTestStore
 
@@ -87,12 +90,28 @@ def _planning(frozen):
     raise ValueError(f"unexpected offline planning stage: {selected}")
 
 
-def _review(root, scenario, provider, frozen):
+def review_seat(prompt, provider):
+    """Read the seat from the dual review prompt, including same-model retries."""
+    seat = re.search(
+        r"^Independent review seat: (?:seat|reviewer)-([12])$", prompt, re.MULTILINE
+    )
+    if seat:
+        return int(seat[1])
+    if (targets := Path("confirmation-targets.json")).is_file():
+        # A cross-confirmation is assigned to the reviewer opposite its target.
+        (other,) = {item["target_seat"] for item in json.loads(targets.read_text())}
+        return 3 - int(other.rsplit("-", 1)[1])
+    return 2 if provider == "claude" else 1
+
+
+def _review(root, scenario, provider, frozen, prompt):
     if scenario == STANDALONE_REVIEW:
-        return _standalone_review(root, provider, frozen)
+        return _standalone_review(root, provider, frozen, review_seat(prompt, provider))
     if frozen.get("kind") == "executed_integration_review":
-        if scenario == "dual-partial" and provider == "claude":
-            first = root / "runtime" / f"{frozen['integration_id']}-first-claude-seat"
+        if scenario == "dual-partial" and (
+            provider == "claude" or "Independent review seat: seat-1" in prompt
+        ):
+            first = root / "runtime" / f"{frozen['integration_id']}-first-seat"
             try:
                 first.touch(exist_ok=False)
             except FileExistsError:
@@ -124,7 +143,7 @@ def _review(root, scenario, provider, frozen):
     return {"summary": "The offline candidate is ready.", "findings": []}, "success"
 
 
-def _standalone_review(root, provider, frozen):
+def _standalone_review(root, provider, frozen, seat):
     for _ in range(15):
         os.write(2, b"offline review diagnostic " * 28 + b"\n")
     os.write(2, f"{provider} independent review payload end\n".encode())
@@ -143,16 +162,16 @@ def _standalone_review(root, provider, frozen):
         }, "success"
 
     pasted = frozen["repository"] is None
-    if pasted and provider == "claude":
+    if pasted and seat == 2:
         digest = sha256(Path("diff.patch").read_bytes()).hexdigest()
-        marker = root / "runtime" / f"review-claude-first-{digest}"
+        marker = root / "runtime" / f"review-seat-2-first-{digest}"
         try:
             marker.touch(exist_ok=False)
         except FileExistsError:
             pass
         else:
             return {}, "model-error"
-    side = "baseline" if pasted and provider == "codex" else "candidate"
+    side = "baseline" if pasted and seat == 1 else "candidate"
     line, quote = {
         (True, "baseline"): (3, "AMOUNT = 0"),
         (True, "candidate"): (5, "AMOUNT = 1"),
@@ -229,7 +248,6 @@ def _response(root, scenario, provider, prompt):
         frozen = json.loads(path.read_text())
         if (
             scenario == STANDALONE_PLAN
-            and provider == "claude"
             and frozen["requirements"] == EVIDENCE_PLANS["codex"][2]
         ):
             context = json.loads(Path(".planning-context.json").read_text())
@@ -250,7 +268,7 @@ def _response(root, scenario, provider, prompt):
     if Path("project-goal.json").is_file():
         return project_document(), "success"
     if (path := Path("review-input.json")).is_file():
-        return _review(root, scenario, provider, json.loads(path.read_text()))
+        return _review(root, scenario, provider, json.loads(path.read_text()), prompt)
     raise ValueError("unexpected offline model role")
 
 
@@ -300,6 +318,15 @@ def _transport_source():
         source = source.replace(old, new)
     first = source.index('        name = "model-2" if "cursor" in params')
     last = source.index('    elif method == "thread/start":', first)
+    models = (
+        {
+            k: v
+            for k, v in (CODEX_MODEL_EFFORTS | CLAUDE_MODEL_EFFORTS).items()
+            if k != MODEL
+        }
+        if legacy_profile()
+        else {MODEL: CODEX_MODEL_EFFORTS[MODEL]}
+    )
     catalog = [
         {
             "id": model,
@@ -308,7 +335,7 @@ def _transport_source():
                 {"reasoningEffort": effort} for effort in efforts
             ],
         }
-        for model, efforts in (CODEX_MODEL_EFFORTS | CLAUDE_MODEL_EFFORTS).items()
+        for model, efforts in models.items()
     ]
     source = (
         source[:first]
@@ -325,7 +352,10 @@ def _transport_source():
     return source.replace(
         terminal,
         '        if offline_evidence and implementation and mode == "success":\n'
-        "            offline_usage(emit, thread_id, turn_id)\n" + terminal,
+        "            offline_usage(emit, thread_id, turn_id)\n"
+        '        if mode == "rate-limited":\n'
+        '            turn.update(status="failed", items=[], error={"message": "Try again", "codexErrorInfo": "rateLimitExceeded"})\n'
+        + terminal,
     )
 
 
@@ -344,13 +374,27 @@ def _wait_for_cancel_turn(root):
     if state["repository"] != str(root / "repository"):
         raise ValueError("offline environment belongs to another workspace")
     running = [job for job in state["jobs"].values() if job["state"] == "running"]
-    if not any(
-        job["action"] == "environment.refresh" and job["args"] == {"provider": "codex"}
-        for job in running
-    ):
+    refresh = next(
+        (
+            job
+            for job in running
+            if job["action"] == "environment.refresh"
+            and job["args"] == {"provider": "codex"}
+        ),
+        None,
+    )
+    if refresh is None:
         return
     job = next((job for job in running if job["action"] == "task.run"), None)
     if job is None:
+        return
+    # Both jobs use Codex. Delay only the refresh process, never the implementation's
+    # own environment preflight which must complete before it can publish "waiting".
+    owner = str(Path(os.environ["CODEX_HOME"]).parent)
+    logs = data / "web-environment" / "logs" / refresh["job_id"]
+    if not any(
+        owner in log.read_text() for log in logs.glob("codex-environment-*.jsonl")
+    ):
         return
     identifier = job["job_id"]
     planning_id = job["args"]["planning_run_id"]
@@ -362,9 +406,7 @@ def _wait_for_cancel_turn(root):
             plan.card is None
             or plan.card.write_scope not in ((STATUS,), (BANNER,))
             or plan.projection is None
-            or plan.projection.executor.provider != "claude-code"
-            or job["args"].get("implementation", {}).get("provider", "claude-code")
-            != "claude-code"
+            or plan.projection.executor.provider not in ("codex", "claude-code")
         ):
             return
         while time.monotonic() < deadline:
@@ -380,16 +422,14 @@ def _wait_for_cancel_turn(root):
                     and attempt.runtime.session_id is not None
                     and any(
                         isinstance(event, Message)
-                        and event.raw_type == "assistant"
+                        and event.raw_type in ("assistant", "item/completed")
                         and event.text == "waiting"
                         for event in attempt.events
                     )
                 ):
                     return
             time.sleep(0.05)
-    raise TimeoutError(
-        "cancel fixture did not observe the active Claude implementation"
-    )
+    raise TimeoutError("cancel fixture did not observe the active implementation")
 
 
 def main():
@@ -436,12 +476,22 @@ def main():
         )
 
     def codex_response(prompt, model):
-        if (
-            scenario == TASK_EVIDENCE
-            and prompt.startswith("Implementation template:")
-            and model == "gpt-6.2-sol"
+        if scenario in (TASK_EVIDENCE, UNAVAILABLE_RETRY) and prompt.startswith(
+            "Implementation template:"
         ):
-            return {}, "model-error"
+            if model == "gpt-6.2-sol":
+                return {}, "model-error"
+            if model == MODEL and implementation_inputs(prompt)[1] == AMOUNT:
+                marker = root / "runtime" / "first-amount-implementation"
+                try:
+                    marker.touch(exist_ok=False)
+                except FileExistsError:
+                    pass
+                else:
+                    return (
+                        {},
+                        "rate-limited" if scenario == TASK_EVIDENCE else "model-error",
+                    )
         return _response(root, scenario, provider, prompt)
 
     runpy.run_path(

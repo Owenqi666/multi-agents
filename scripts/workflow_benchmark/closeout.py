@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 from cohort import digest, read, save, utc
-from native_usage import KEYS
+from native_usage import KEYS, METER_ERRORS, reconcile_usage, session_key
 
 
 def build(root):
@@ -29,6 +29,7 @@ def build(root):
     receipts = {}
     physical = {}
     missing = set()
+    usage_errors = []
     for arm in "WSO":
         instances = root / "manifests" / (arm + ".json")
         ids = read(instances)
@@ -54,12 +55,26 @@ def build(root):
                         "patch_sha256": export["patch_sha256"],
                         **owner,
                     }
-            ledger = read(folder / "usage.json")
+            errors = []
+            try:
+                job = read(folder / "job.json")
+                ledger = reconcile_usage(folder, arm, job, errors)
+            except METER_ERRORS as error:
+                errors.append(f"usage: {error}")
+                ledger = None
+            if errors:
+                usage_errors.append(
+                    {"case": row["case_id"], "arm": arm, "errors": errors}
+                )
             for provider in ("codex", "claude"):
-                if ledger["totals"][provider]["total"]["complete_total"] is None:
+                if ledger is None or (
+                    ledger["totals"][provider]["total"]["complete_total"] is None
+                ):
                     missing.add((provider, row["case_id"], arm))
+            if ledger is None:
+                continue
             for s in ledger["sessions"]:
-                key = s["provider"] + ":" + (s["session_id"] or s["sha256"])
+                key = session_key(s)
                 if key in physical:
                     raise ValueError(
                         f"Native session reused between experimental arms: {key}"
@@ -114,6 +129,7 @@ def build(root):
             "sessions": list(physical.values()),
             "by_provider": totals,
             "unknown_arm_totals": sorted(missing),
+            "usage_errors": usage_errors,
             "actual_billed_usd": None,
         },
     )

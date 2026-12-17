@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 import type { DirectStage, IntegrationRecord, ReviewRound, TaskView } from '../src/api/types';
-import { act, jobRequest, NetworkLog, OfflineEnv, readback } from './support';
+import { act, ASTRA, expectRole, jobRequest, NetworkLog, OfflineEnv, readback } from './support';
 import { claim, directStage, GOAL, goalToPlan, integrationReview, leavesToIntegration, reviewCandidate } from './flow';
 import { checkSessionLog, sessionArtifacts, sessionResource } from './session-logs';
 
@@ -24,14 +24,13 @@ test('accept：从目标走到接受，含一个直接阶段和一个分派阶�
     const task = await sessionResource<TaskView>(page, env.url, 'task', direct.task_run_id!);
     const taskRound = await sessionResource<ReviewRound>(page, env.url, 'review', task.data.reviews.at(-1)!.round_id);
     await page.goto(`${env.url}/tasks/${task.data.task_run_id}`);
-    const solLog = await checkSessionLog(page, env.url, sessionArtifacts(task, { implementation_attempt: 1 }), 'gpt-6.2-sol');
+    const astraLog = await checkSessionLog(page, env.url, sessionArtifacts(task, { implementation_attempt: 1 }), ASTRA.model);
     await page.goto(`${env.url}/reviews/${taskRound.data.round_id}`);
-    const taskReviewLog = await checkSessionLog(page, env.url, sessionArtifacts(taskRound, { seat: 1, review_attempt: 1 }), 'actual-claude');
+    const taskReviewLog = await checkSessionLog(page, env.url, sessionArtifacts(taskRound, { seat: 1, review_attempt: 1 }), ASTRA.model);
     await page.goto(planUrl);
     await claim(page, 'summary', 'delegate');
     const firstLeaf = page.locator('.leaf').first();
-    await firstLeaf.getByLabel('执行者：模型').selectOption('claude-sonnet-5-5');
-    await firstLeaf.getByLabel('执行者：档位').selectOption('low');
+    await expectRole(firstLeaf, '执行者');
     await expect(firstLeaf.getByLabel('实施交接模板')).toHaveCount(0);
     await firstLeaf.getByLabel('复核后先停下，不马上实施').uncheck();
     await firstLeaf.getByLabel('实施交接模板').selectOption('v2');
@@ -47,7 +46,7 @@ test('accept：从目标走到接受，含一个直接阶段和一个分派阶�
     expect(firstRound.assessment?.status).toBe('ready');
     const integrationRound = await sessionResource<ReviewRound>(page, env.url, 'review', firstRound.round_id);
     await page.locator(`.round-head a[href="/reviews/${firstRound.round_id}"]`).click();
-    const integrationReviewLog = await checkSessionLog(page, env.url, sessionArtifacts(integrationRound, { seat: 1, review_attempt: 1 }), 'actual-claude');
+    const integrationReviewLog = await checkSessionLog(page, env.url, sessionArtifacts(integrationRound, { seat: 1, review_attempt: 1 }), ASTRA.model);
     await page.goBack();
     await act(page, '重新测试');
     const retested = await readback<IntegrationRecord>(page, integrationApi);
@@ -56,7 +55,7 @@ test('accept：从目标走到接受，含一个直接阶段和一个分派阶�
     await expect(page.getByRole('button', { name: '接受', exact: true })).toBeDisabled();
     await expect(page.locator('.round-head a').first()).toHaveAttribute('href', `/reviews/${firstRound.round_id}`);
     const reviewRequest = jobRequest(page, 'integration.review');
-    await reviewCandidate(page, [['claude-opus-5-5', 'low']]);
+    await reviewCandidate(page, 1);
     expect((await reviewRequest).postDataJSON().args.test_attempt).toBe(2);
     const reviewed = await readback<IntegrationRecord>(page, integrationApi);
     const newRound = reviewed.reviews.at(-1)!;
@@ -83,7 +82,7 @@ test('accept：从目标走到接受，含一个直接阶段和一个分派阶�
     expect(net.lockViolations(), '作业未结束期间没有抢锁读取').toEqual([]);
     await net.record('accept', {
       result: 'passed', same_page_after_refresh: here, registered_logs: ['consultation', 'project-plan'],
-      session_logs: { sol: solLog, task_review: taskReviewLog, integration_review: integrationReviewLog },
+      session_logs: { sol: astraLog, task_review: taskReviewLog, integration_review: integrationReviewLog },
       retest: { historical_round: firstRound.round_id, historical_test: firstRound.test_attempt,
         current_round: newRound.round_id, current_test: newRound.test_attempt, accepted_round: accepted.acceptance?.review_round_id },
     });

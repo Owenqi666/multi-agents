@@ -11,7 +11,6 @@ import { Badge } from '../components/Badge';
 import { DiffView } from '../components/DiffView';
 import { EmptyState } from '../components/EmptyState';
 import { ReadFrame } from '../components/ReadNote';
-import { EnvironmentHint } from './GoalPages';
 import { useSeats } from './bits';
 import { Facts, Page, Section, useResource } from './common';
 import { tx } from '../i18n';
@@ -180,9 +179,8 @@ function RunForm({ id }: { id: string }) {
   const seats = useSeats(ws, { independent: true });
   return (
     <Section title={tx('开始审核')} note={tx('双席读取同一份冻结输入，独立给出意见。')}>
-      <EnvironmentHint ws={ws} />
       <div className="review-snapshot-seats">{seats.form}</div>
-      <ActionButton action="review.run" primary label={tx('开始审核')} disabled={!seats.valid} reason={tx('请选好每席的模型和档位。双席的模型须不同。')}
+      <ActionButton action="review.run" primary label={tx('开始审核')} disabled={!seats.valid} reason={tx('请检查 Codex 环境。')}
         args={() => ({ snapshot_id: id, seats: seats.seats })}
         onDone={(job) => { if (window.location.pathname === to('snapshots', id)) openResult(job, 'review'); }} />
     </Section>

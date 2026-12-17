@@ -69,15 +69,6 @@ def inherit_acceptance(
         or accepted.snapshot_id != integration["review_snapshot_id"]
     ):
         raise ValueError("accepted coordinates differ from the verified test or review")
-    repo = Path(plan["goal"]["repository"])
-    if (
-        _resolve_commit(repo, accepted.candidate.commit) != accepted.candidate.commit
-        or _git(repo, "rev-parse", accepted.candidate.commit + "^{tree}")
-        .decode()
-        .strip()
-        != accepted.candidate.tree
-    ):
-        raise ValueError("continued repository lacks the exact accepted tree")
     proof = {
         "source_plan_id": run.plan_id,
         "stage_run_id": run.stage_run_id,
@@ -86,12 +77,16 @@ def inherit_acceptance(
     }
     project = plan["goal"]["project_id"]
     with store._connection as db:
+        db.execute("BEGIN IMMEDIATE")
         db.execute(
             "INSERT INTO continued_stage_acceptances VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
             (project, run.stage_run_id, planning_json(proof)),
         )
-        if stored_acceptance(store, project, run.stage_run_id) != proof:
+        if planning_json(
+            stored_acceptance(store, project, run.stage_run_id)
+        ) != planning_json(proof):
             raise ValueError("a different source acceptance is already registered")
+        inherited_dependency(store, plan_id, run)
     return proof
 
 
@@ -113,12 +108,36 @@ def inherited_dependency(
     if run.plan_id == plan_id:
         return None
     plan = store.show_plan(plan_id)
-    entry = stored_acceptance(store, plan["goal"]["project_id"], run.stage_run_id)
-    if entry is None:
+    original = store.show_plan(run.plan_id)["goal"]
+    if original["git_common_dir"] == plan["goal"]["git_common_dir"]:
         return None
-    if entry["source_plan_id"] != run.plan_id or entry["stage_id"] != run.stage_id:
-        raise ValueError("inherited acceptance no longer matches the frozen stage")
-    a = entry["acceptance"]
+    # A copied database cannot substitute the source checkout for an explicit
+    # carry. Its acceptance and review must still describe the same integration.
+    try:
+        entry = stored_acceptance(store, plan["goal"]["project_id"], run.stage_run_id)
+        if entry is None:
+            raise ValueError("the continued stage requires an inherited acceptance")
+        a = entry["acceptance"]
+        if (
+            entry["source_plan_id"] != run.plan_id
+            or entry["stage_run_id"] != run.stage_run_id
+            or entry["stage_id"] != run.stage_id
+            or not isinstance(a, dict)
+            or not store.matches_continued_acceptance(
+                original["git_common_dir"], run, a
+            )
+        ):
+            raise ValueError("inherited acceptance no longer matches the frozen stage")
+        commit = a["candidate"]["commit"]
+        tree = a["candidate"]["tree"]
+    except (KeyError, TypeError, json.JSONDecodeError) as error:
+        raise ValueError("incomplete inherited acceptance") from error
+    repo = Path(plan["goal"]["repository"])
+    if (
+        _resolve_commit(repo, commit) != commit
+        or _git(repo, "rev-parse", commit + "^{tree}").decode().strip() != tree
+    ):
+        raise ValueError("continued repository lacks the exact accepted tree")
     return StageDependency(
         stage_id=run.stage_id,
         stage_run_id=run.stage_run_id,

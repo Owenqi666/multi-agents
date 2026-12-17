@@ -45,25 +45,46 @@ export function cancelledInResult(result: Record<string, unknown> | null): boole
  *    gave no answer failed;
  *  - errored: there is an error and the service did not say which kind (an older service),
  *    or a non-zero exit code with neither an error nor a receipt. No judgement is made;
+ *  - open: the owner command finished but its workflow is incomplete or unverified;
  *  - done: no error, and exit code 0 or none (an environment check);
  *  - unmet: no error, exit code 1 with a receipt. It ran to its end and the result is not a
  *    success: a review that asks for rework, failed tests, but also a planning or a rework
  *    that did not work out. Which of those is in the records. */
-export type JobEnding = 'unfinished' | 'interrupted' | 'cancelled' | 'refused' | 'failed' | 'errored' | 'done' | 'unmet';
+export type JobEnding = 'unfinished' | 'interrupted' | 'cancelled' | 'refused' | 'failed' | 'errored' | 'done' | 'unmet' | 'open';
 
-type Ended = Pick<Job, 'state' | 'exit_code' | 'result' | 'error'> & Pick<Partial<Job>, 'error_kind'>;
+type Ended = Pick<Job, 'state' | 'exit_code' | 'result' | 'error'> & Pick<Partial<Job>, 'error_kind' | 'action'>;
+
+// Older owner receipts can retain a previous attempt's stop reason.
+function ownerStopConflictsWithExit({ action, result, exit_code }: Ended): boolean {
+  if (action !== 'project.owner.run' && action !== 'project.owner.review' && action !== 'project.owner.work') return false;
+  if (result?.kind !== 'project_owner' || result.scope !== 'whole_task') return false;
+  if (result.failure_category === 'cancelled') return exit_code !== 130;
+  if (result.failure_category === 'timeout' || result.failure_category === 'cleanup_incomplete') return exit_code !== 1;
+  return false;
+}
+
+function openOwnerLabel(job: Ended): string {
+  return job.result?.workflow_outcome === 'open' && !ownerStopConflictsWithExit(job)
+    ? tx('已结束，整题仍待处理') : tx('整题结果未核验');
+}
 
 export function jobEnding(job: Ended): JobEnding {
   if (job.state === 'interrupted') return 'interrupted';
   if (job.state !== 'finished') return 'unfinished';
-  // A cancellation shows as the kind of the error, as exit code 130, or in the receipt of an
-  // action that ends its cancellation with exit code 1.
-  if (job.error_kind === 'cancelled' || job.exit_code === 130 || cancelledInResult(job.result)) return 'cancelled';
-  if (job.error) {
+  const conflict = ownerStopConflictsWithExit(job);
+  if (conflict && !job.error && job.error_kind == null) return 'open';
+  if (job.error_kind === 'cancelled' || job.exit_code === 130) return 'cancelled';
+  // A stale owner cancellation must not hide a service error saving the output.
+  // Other actions, such as project.plan, can report cancellation with exit 1.
+  if (!conflict && cancelledInResult(job.result)) return 'cancelled';
+  if (job.error || (conflict && job.error_kind != null)) {
     if (job.error_kind === 'refused') return 'refused';
-    if (job.error_kind === 'failed') return 'failed';
+    if (job.error_kind === 'failed' || job.error_kind === 'timeout') return 'failed';
     if (job.error_kind === 'interrupted') return 'interrupted';
     return 'errored';
+  }
+  if (job.action === 'project.owner.work' && (job.exit_code === 0 || job.exit_code == null)) {
+    return job.exit_code === 0 && job.result?.workflow_outcome === 'checks_and_review_passed' ? 'done' : 'open';
   }
   if (job.exit_code === 0 || job.exit_code === null || job.exit_code === undefined) return 'done';
   if (job.exit_code === 1 && job.result !== null) return 'unmet';
@@ -85,9 +106,13 @@ export function jobBadge(job: Ended): JobBadgeInfo {
         case 'interrupted': return { tone: 'warn', label: tx('已中断') };
         case 'cancelled': return { tone: 'muted', label: tx('已取消') };
         case 'refused': return { tone: 'fail', label: tx('被拒绝') };
-        case 'done': return { tone: 'ok', label: tx('已结束') };
+        case 'open': return { tone: 'warn', label: openOwnerLabel(job) };
+        case 'done': return { tone: 'ok', label: job.action === 'project.owner.work' ? tx('检查和独审均通过') : tx('已结束') };
         case 'unmet': return { tone: 'warn', label: tx('结果不满足') };
-        case 'failed': return { tone: 'fail', label: tx('失败') };
+        case 'failed':
+          if (job.action?.startsWith('project.owner.') && job.error?.code === 'cli_timeout') return { tone: 'fail', label: tx('整题操作超时') };
+          if (job.error?.code === 'cli_cleanup_incomplete') return { tone: 'fail', label: tx('停止或清理尚未确认') };
+          return { tone: 'fail', label: tx('失败') };
         default: return { tone: 'fail', label: tx('有错误') };
       }
   }
@@ -98,6 +123,7 @@ export function jobBadge(job: Ended): JobBadgeInfo {
 export function endingText(what: string, job: Ended): string {
   switch (jobEnding(job)) {
     case 'done': return tx('「{0}」已结束。', what);
+    case 'open': return openOwnerLabel(job);
     case 'refused': return tx('「{0}」被服务拒绝：{1}', what, job.error?.message ?? tx('退出码 {0}', job.exit_code ?? '—'));
     case 'unmet': return tx('「{0}」跑完了，但结果不是成功（退出码 {1}）。原因在对应的记录里。', what, job.exit_code ?? '—');
     case 'cancelled': return tx('「{0}」已取消。', what);

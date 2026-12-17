@@ -20,11 +20,26 @@ export function useWorkspace() {
   return shared ?? local;
 }
 
+/** Only reuse the shell's workspace when offering advice. Never start a read for a hint. */
+export function useSharedWorkspace() {
+  return useContext(WorkspaceContext)?.data ?? null;
+}
+
 export function useArchiveMode() {
   return useContext(WorkspaceContext)?.data?.read_only === true;
+}
+
+export function useWorkspaceRepository() {
+  return useContext(WorkspaceContext)?.data?.repository;
 }
 
 export function useWorkspaceWritesAllowed() {
   const workspace = useContext(WorkspaceContext);
   return workspace === null || workspace.data?.read_only === false;
+}
+
+/** Keep drafts mounted while the service rechecks a previously writable workspace. */
+export function useWorkspacePending() {
+  const workspace = useContext(WorkspaceContext);
+  return workspace !== null && (workspace.loading || workspace.stale || !!workspace.error);
 }

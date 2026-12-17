@@ -164,7 +164,7 @@ def prepared_test(value, *, implementation_attempt=1):
     )
 
 
-def synthetic(store):
+def synthetic(store, *, review_recorded=True):
     """Populate trusted host facts explicitly; no files/runtime evidence claimed."""
     state, value, history = tests.implementation()
     store.create_task(
@@ -301,6 +301,10 @@ def synthetic(store):
         review, disposition = apply(review, envelope)
         assert store.apply("review", envelope) == disposition
         review_history.append((envelope, disposition))
+    execution = {}
+    if review_recorded:
+        store.set_execution("review", "gpt", 1, {"workspace_unchanged": True})
+        execution = {"gpt": {"1": {"workspace_unchanged": True}}}
     checkpoint = {
         "version": 1,
         "review": {
@@ -309,7 +313,7 @@ def synthetic(store):
             "input_snapshot_id": outer.snapshot_id,
             "parent_round_id": None,
             "metadata": metadata,
-            "execution": {},
+            "execution": execution,
             "history": task_execution_value(tuple(review_history)),
         },
         "confirmation": None,
@@ -463,6 +467,20 @@ def test_second_rework_is_refused_even_after_failure_or_cancel(outcome):
         state,
         Disposition.HISTORY_ONLY,
     )
+
+
+def test_rework_does_not_consume_a_slot_after_an_incomplete_review_write(tmp_path):
+    path = tmp_path / "incomplete.sqlite3"
+    with TaskReviewStore(path) as store:
+        seed = synthetic(store, review_recorded=False)
+        with pytest.raises(ValueError, match="execution evidence"):
+            store.reserve_task_rework_execution("run", *seed.pair)
+    with TaskReviewStore.open_readonly(path) as reopened:
+        assert reopened.load_task("run") == seed.state
+        assert reopened.load_task_history("run") == seed.history
+        assert (
+            thaw_json(reopened.load_task_rework_checkpoint("review")) == seed.checkpoint
+        )
 
 
 def test_task_rework_store_atomic_reservation_and_reopen(stored):

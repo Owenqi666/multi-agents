@@ -12,6 +12,7 @@ from typing import Any
 from uuid import uuid4
 
 from multi_agent.core.dispatch import ImplementationChoice
+from multi_agent.core.model_policy import FLAGSHIP, legacy_profile, require_flagship
 from multi_agent.core.planning import (
     PlanningInput,
     PlanningPhase,
@@ -29,6 +30,7 @@ from multi_agent.core.project_roles import (
     validate_implementation_handoff,
     validate_leaf_executor,
 )
+from multi_agent.core.task_state import TaskPhase
 from multi_agent.core.tasks import TaskCard, reviewed_amendment
 from multi_agent.store.project_store import ProjectStore
 
@@ -160,13 +162,24 @@ def delegated_view(
         for card_id, identifier in leaf_runs.items()
     }
     scratch = state.planning_input.scratch_workspace_id is not None
+    acceptance: dict[str, Any] = {}
     if scratch:
         from .scratch_execution import read_scratch_delivery
+        from .scratch_prerequisite import scratch_acceptance_view
 
+        acceptance = scratch_acceptance_view(store, database, stage.stage_run_id)
         for card_id, identifier in leaf_runs.items():
-            leaves[card_id]["scratch_delivery"] = read_scratch_delivery(
-                store, identifier
-            )
+            try:
+                leaves[card_id]["scratch_delivery"] = read_scratch_delivery(
+                    store, identifier
+                )
+            except (OSError, ValueError):
+                if not acceptance["scratch_acceptance_sha256"]:
+                    raise
+                # A child consumes the accepted database copy. The original
+                # leaf still cannot be re-reviewed or used as fresh evidence.
+                leaves[card_id]["scratch_delivery"] = None
+                leaves[card_id]["scratch_delivery_unavailable"] = True
     records = []
     for card in definitions:
         leaf = leaves.get(card.id)
@@ -240,6 +253,7 @@ def delegated_view(
     return {
         "kind": "project_stage",
         **stage.to_dict(),
+        **acceptance,
         "topology": split_topology(state.planning_input.draft_request),
         "goal_id": goal["goal_id"],
         "planning": parent,
@@ -384,7 +398,14 @@ def _claim(
         executor = prior.executor
         reviewer = previous.planning_input.review_request
     if executor is None:
-        raise ValueError("first claim requires --implementation PROVIDER MODEL EFFORT")
+        if legacy_profile():
+            raise ValueError(
+                "first claim requires --implementation PROVIDER MODEL EFFORT"
+            )
+        executor = ImplementationChoice(*FLAGSHIP)
+    require_flagship(executor.provider, executor.model, executor.effort)
+    if reviewer is not None:
+        require_flagship(reviewer.provider, reviewer.model, reviewer.effort)
     split_id = revision_split or (
         prior.split_run_id if prior else stage.planning_run_id
     )
@@ -774,7 +795,14 @@ def launch_leaf(
         if interrupted:
             return {**result(), "interrupted": True}
         state = store.load_planning(identifier)
-    if args.review_only or state.phase != PlanningPhase.READY:
+    if args.review_only:
+        return result()
+    if state.phase == PlanningPhase.BOUND and state.bound_task_run_id:
+        # Binding commits separately from the first implementation reservation.
+        task = store.load_task(state.bound_task_run_id)
+        if task.phase != TaskPhase.READY or task.attempts:
+            return result()
+    elif state.phase != PlanningPhase.READY:
         return result()
     if state.planning_input.scratch_workspace_id is not None:
         from .scratch_execution import execute_scratch_leaf
@@ -800,7 +828,7 @@ def launch_leaf(
             timeout=None,
             grace=None,
             codex_bin=policy.for_provider("codex").executable,
-            claude_bin=policy.for_provider("claude").executable,
+            claude_bin=policy.executables().get("claude"),
         )
     )
     return {**result(), "interrupted": True} if status == 130 else result()

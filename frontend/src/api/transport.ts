@@ -8,6 +8,8 @@ export class ApiError extends Error {
     readonly code: string,
     message: string,
     readonly details: Record<string, unknown> | null = null,
+    /** Only the replay generates its own refusal. Service messages stay verbatim. */
+    readonly localMessage?: () => string,
   ) {
     super(message);
   }
@@ -18,11 +20,14 @@ export class ApiError extends Error {
   }
 }
 
+// Only the replay can signal that no exchange was recorded. A saved 404 is still an ordinary ApiError.
+export class UnrecordedRead extends ApiError {}
+
 export type Query = Record<string, string | number | boolean | null | undefined>;
 
 export interface Transport {
   get<T>(path: string, query?: Query): Promise<T>;
-  post<T>(path: string, body: unknown): Promise<T>;
+  post<T>(path: string, body: unknown, idempotencyKey?: string): Promise<T>;
 }
 
 export function seg(id: string): string {
@@ -61,12 +66,15 @@ export const http: Transport = {
     }
     return parse<T>(res);
   },
-  async post<T>(path: string, body: unknown): Promise<T> {
+  async post<T>(path: string, body: unknown, idempotencyKey?: string): Promise<T> {
     let res: Response;
     try {
       res = await fetch(`/api${path}`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        headers: {
+          'content-type': 'application/json', accept: 'application/json',
+          ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
+        },
         body: JSON.stringify(body),
       });
     } catch (e) {
@@ -90,6 +98,8 @@ export function errorText(e: unknown): string {
     case 'invalid_host': case 'invalid_origin': return tx('请从服务打印的 http://127.0.0.1:<端口> 地址打开页面。');
     case 'workspace_unavailable': return tx('服务读取工作区失败，可以重试。');
     case 'network': return tx('连不上本机服务，确认它还在运行。');
+    case 'confirmation_unknown': return tx('未收到提交回执。请先查看作业列表，确认后可在本页用相同参数重试。');
+    case 'idempotency_conflict': return tx('提交标识已用于其他操作。请先查看作业记录。');
     default: return e.message;
   }
 }

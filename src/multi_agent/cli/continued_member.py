@@ -18,6 +18,7 @@ from multi_agent.core.planning_execution import (
     PlanningProviderPolicy,
 )
 from multi_agent.core.review_input import (
+    IntegrationReviewInput,
     behavior_components,
     measured_repair_checks,
 )
@@ -26,10 +27,12 @@ from multi_agent.store.integration_store import IntegrationStore
 from multi_agent.store.planning_store import PlanningStore
 from multi_agent.store.project_store import ProjectStore
 
+from .acceptance_evidence import current_command_witnesses
 from .behavior_evidence import read_behavior_evidence
 from .integration_cli import _view
 from .integration_verification import verification_view
 from .planning_evidence import inspect_project_split, inspect_projected_draft
+from .review_inputs import load_review_input
 from .task_cli import view_task
 
 
@@ -111,6 +114,7 @@ def freeze_member(
             or previous["request"]["member"]["task_run_id"] != member.task_run_id
         ):
             raise ValueError("archived task is not the actual previous rework member")
+        rejected = load_review_input(old, review["snapshot_id"])
     with ProjectStore.open_readonly(source_db) as old_project:
         original = old_project.load_planning(member.planning_run_id)
         projection, card = original.projection, original.card
@@ -170,6 +174,10 @@ def freeze_member(
                 "archived split or independent card review no longer verifies"
             )
     evidence = read_behavior_evidence(Path(request["behavior_evidence"]), baseline)
+    if not isinstance(
+        rejected, IntegrationReviewInput
+    ) or not current_command_witnesses(evidence, rejected):
+        raise ValueError("behavior observations differ from the current test commands")
     checks = measured_repair_checks(
         evidence, (f["finding"] for f in verified["blocking_findings"])
     )

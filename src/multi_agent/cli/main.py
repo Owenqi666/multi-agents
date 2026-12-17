@@ -7,7 +7,9 @@ import sqlite3
 from pathlib import Path
 from typing import Any, cast
 
+from multi_agent.adapters.codex_isolation import default_codex
 from multi_agent.core import SeatConfig
+from multi_agent.core.model_policy import FLAGSHIP, model_timeout
 from multi_agent.core.snapshot import FrozenSnapshot, TestEvidence
 from multi_agent.job_activity import capture_activity
 from multi_agent.store import ReviewStore
@@ -131,12 +133,11 @@ def parser() -> argparse.ArgumentParser:
         "--seat",
         nargs=3,
         action="append",
-        required=True,
         metavar=("PROVIDER", "MODEL", "EFFORT"),
     )
-    run.add_argument("--timeout", type=float, default=180)
+    run.add_argument("--timeout", type=float, default=model_timeout(180))
     run.add_argument("--grace", type=float, default=2)
-    run.add_argument("--codex-bin", default="codex")
+    run.add_argument("--codex-bin", default=default_codex())
     run.add_argument("--claude-bin", default="claude")
     show = commands.add_parser(
         "show", help="show current reports, recovery state and evidence"
@@ -159,7 +160,7 @@ def parser() -> argparse.ArgumentParser:
     )
     followup.add_argument("--review-anchor", required=True, type=Path)
     followup.add_argument("--question", required=True, type=Path)
-    followup.add_argument("--codex-bin", default="codex")
+    followup.add_argument("--codex-bin", default=default_codex())
     followup.add_argument("--claude-bin", default="claude")
     benchmark = commands.add_parser(
         "benchmark",
@@ -221,7 +222,43 @@ def freeze_input(args: argparse.Namespace, store: ReviewStore) -> dict[str, Any]
     return result
 
 
+def _read_review(args: argparse.Namespace) -> dict[str, Any]:
+    from multi_agent.store.database import ArchivedDatabase, archive_reads
+    from multi_agent.store.task_review_store import TaskReviewStore
+
+    from . import runner
+
+    path = args.data_dir.expanduser().resolve() / "reviews.sqlite3"
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        if args.command == "show" and args.round_id is None:
+            return {"rounds": []}
+        raise KeyError(
+            args.snapshot_id if args.command == "snapshot" else args.round_id
+        ) from None
+    if path.is_symlink():
+        raise ValueError("review queries require a regular database file")
+    # A live rollback journal needs SQLite's regular read locks. For a stable
+    # archive use the same sidecar-free WAL reader and identity checks as the web UI.
+    journal = path.with_name(path.name + "-journal")
+    archive = None if journal.exists() else ArchivedDatabase.open(path)
+    with archive_reads(archive), TaskReviewStore.open_readonly(path) as store:
+        if args.command == "snapshot":
+            snapshot = load_review_input(store, args.snapshot_id)
+            return {"snapshot_id": snapshot.snapshot_id, "input": snapshot.to_dict()}
+        if args.round_id is None:
+            return {
+                "rounds": [
+                    runner.view_round(store, key) for key in store.list_reviews()
+                ]
+            }
+        return runner.view_round(store, args.round_id, history=args.history)
+
+
 def dispatch(args: argparse.Namespace) -> dict[str, Any]:
+    if args.command in ("show", "snapshot"):
+        return _read_review(args)
     if args.command == "finding-followup":
         from .finding_followup import answer_question
 
@@ -252,19 +289,8 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any]:
     with ReviewStore(directory / "reviews.sqlite3") as store:
         if args.command == "freeze":
             return freeze_input(args, store)
-        if args.command == "snapshot":
-            snapshot = load_review_input(store, args.snapshot_id)
-            return {"snapshot_id": snapshot.snapshot_id, "input": snapshot.to_dict()}
         from . import runner
 
-        if args.command == "show":
-            if args.round_id is None:
-                return {
-                    "rounds": [
-                        runner.view_round(store, key) for key in store.list_reviews()
-                    ]
-                }
-            return runner.view_round(store, args.round_id, history=args.history)
         with runner.execution_lock(directory):
             seat_keys = None
             if args.command == "run":
@@ -273,7 +299,7 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 seats = tuple(
                     SeatConfig(f"reviewer-{index}", *fields)
-                    for index, fields in enumerate(args.seat, 1)
+                    for index, fields in enumerate(args.seat or [FLAGSHIP], 1)
                 )
                 identifier = runner.new_review(
                     store,
@@ -359,7 +385,14 @@ def _main(args: argparse.Namespace) -> int:
         return report_refusal(error, notes=False)
     print(json.dumps(output, ensure_ascii=False, indent=2, allow_nan=False))
     if args.command == "project" and args.project_action == "owner":
-        return int(args.owner_action != "show" and output["status"] == "failed")
+        if args.owner_action == "show":
+            return 0
+        if output.get("failure_category") == "cancelled":
+            return 130
+        return int(
+            output["status"] == "failed"
+            or output.get("failure_category") in ("timeout", "cleanup_incomplete")
+        )
     if args.command == "project" and args.project_action in ("plan", "consult"):
         if args.project_action == "consult" and any(
             item["error"] and item["error"]["failure_category"] == "cancelled"

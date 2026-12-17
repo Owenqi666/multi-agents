@@ -174,6 +174,18 @@ def test_signed_gap_keys_bind_equal_text_and_registered_command_name():
         "ordinal": 1,
         "measured_sites": {"measured": {"public_test": "tests/test_ok.py::test_ok"}},
     }
+    alias = {
+        "plan": {
+            "scenarios": [{**obligation["scenarios"][0], "check_name": "on_disk"}]
+        },
+        "observations": [
+            {**ledger["observations"][0], "id": "on_disk"},
+            {**ledger["observations"][0], "observation": {"public_test": "unrelated"}},
+        ],
+    }
+    assert (
+        _selection_targets(rows, catalog_for(rows), gaps, alias, evaluation) == result
+    )
     assert result["fixture_rejections"] == [
         {"criteria": ["criterion-2"], "reason": "fixture failure"}
     ]

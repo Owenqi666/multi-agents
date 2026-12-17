@@ -10,10 +10,12 @@ import { ActionButton } from '../components/Action';
 import { Badge, endingText, jobEnding } from '../components/Badge';
 import { ReadFrame } from '../components/ReadNote';
 import { handoffArgs, handoffLabel, HandoffEvidence, HandoffPicker } from '../components/HandoffTemplate';
+import { reviewToRestart } from '../stage/evidence';
 import { DispatchForm } from './TaskPlanPage';
+import { recordedProgress } from './RecordedDemo';
 import { TaskAttemptEvidence } from './TaskAttemptEvidence';
 import { TaskSessionLogs } from './SessionLogs';
-import { currentTaskReview, ReviewRetry, RoundSummary, useCommands, useSeats } from './bits';
+import { currentTaskReview, ReviewRetry, RoundSummary, taskRetryRound, useCommands, useSeats } from './bits';
 import { ArtifactLinks, Evidence, Facts, NextNote, Page, Section, useResource } from './common';
 import { tx, joinList } from '../i18n';
 
@@ -27,16 +29,24 @@ export function TaskPanel({ task, detail = false, sessionArtifacts, frozenHandof
   const [handoff, setHandoff] = useState<HandoffChoice>();
   const ws = useWorkspace();
   const archive = useArchiveMode();
-  const next = archive ? null : task.next_action;
+  const lastRound = currentTaskReview(task);
+  const hasBlocker = lastRound?.assessment?.groups.some((group) => group.blocking);
+  const staleNote = detail && recordedProgress(task);
+  const requested = archive || staleNote ? null : task.next_action;
+  const next = requested?.kind === 'rework' && (!hasBlocker || requested.review_round_id !== lastRound?.round_id)
+    ? null : requested;
   const kind = next?.kind ?? null;
   const card = task.details?.input?.card;
   const available = task.details?.input?.frozen_rules?.rules?.commands?.map((c) => c.name) ?? [];
   const cmd = useCommands(available, card?.test_refs ?? []);
   const seats = useSeats(ws.data);
-  const lastRound = currentTaskReview(task);
-  const retryRound = lastRound?.confirmation_round_id
-    ? task.reviews.find((round) => round.round_id === lastRound.confirmation_round_id)
-    : lastRound;
+  const interrupted = !archive && reviewToRestart(task);
+  const retryRound = archive ? undefined : taskRetryRound(task);
+  // The current decision can point to a round that cannot verify its own receipts.
+  const dispute = !lastRound && next?.kind === 'user_decision' && next.review_round_id
+    && task.reviews.some((r) => r.metadata.kind === 'review' && r.implementation_attempt === task.implementation_attempt
+      && r.candidate === task.candidate && r.execution_incomplete && r.unresolved_confirmation_review_id === next.review_round_id)
+    ? next.review_round_id : undefined;
   const attempt = task.implementation_attempt;
   // Retesting the same candidate. The task record carries one test per implementation: its
   // current one. On it the service says whether it would accept a retest (`details.retry_ready`:
@@ -57,8 +67,9 @@ export function TaskPanel({ task, detail = false, sessionArtifacts, frozenHandof
   // A review of this implementation exists already (of the test that is about to be replaced).
   const reviewedBefore = task.reviews.some((round) => round.implementation_attempt === undefined || round.implementation_attempt === attempt);
   const reworked = task.attempts.some((a) => a.request.kind === 'task_rework_started');
-  return (
+  const implementation = (
     <>
+      {staleNote}
       <Section title={tx('实施')} note={<NextNote next={next} />}>
         <Facts rows={[
           [tx('阶段'), (PHASE[task.phase] ? tx(PHASE[task.phase]!) : task.phase)],
@@ -103,7 +114,13 @@ export function TaskPanel({ task, detail = false, sessionArtifacts, frozenHandof
       ) : null}
 
       {sessionArtifacts ? <TaskSessionLogs attempts={task.attempts} artifacts={sessionArtifacts} /> : null}
+    </>
+  );
 
+  if (staleNote) return implementation;
+  return (
+    <>
+      {implementation}
       <Section title={tx('测试')} note={tx('工作台运行登记过的命令，不用模型。')}>
         {task.tests.length ? (
           <ul className="plain-list">
@@ -145,19 +162,29 @@ export function TaskPanel({ task, detail = false, sessionArtifacts, frozenHandof
         ) : null}
       </Section>
 
-      <Section title={tx('代码审核')} note={tx('两席同时开始、互不可见；结论按两席的意见汇总。')}>
-        {task.reviews.length ? task.reviews.map((r) => <RoundSummary key={r.round_id} round={r} />) : <p className="muted">{tx('还没有审核。')}</p>}
+      <Section title={tx('代码审核')} note={tx('双席盲审时，两席同时开始，互不可见，结论汇总双方意见。')}>
+        {task.reviews.length ? task.reviews.map((r) => {
+          const current = r.metadata.kind === 'confirmation' ? lastRound?.confirmation_round_id : lastRound?.round_id;
+          const historical = current !== r.round_id || r.test_attempt !== lastTest?.test_attempt
+            || (r.candidate != null && r.candidate !== task.candidate);
+          return <RoundSummary key={r.round_id} round={r} context={historical ? 'historical' : undefined} />;
+        }) : <p className="muted">{tx('还没有审核。')}</p>}
         {kind === 'task_review' && attempt !== null && next?.test_attempt != null ? (
           <div className="form-actions column">
+            {interrupted ? <p className="stale-note" role="status">{tx('审核已保存，但本轮无法核验。新审核将沿用测试 {0} 的结果。请先核对席位和自动返工设置，刷新后这些选项会恢复默认值。', next.test_attempt)}</p> : null}
             {seats.form}
-            <ActionButton action="task.review" primary label={tx('开始审核')} disabled={!seats.valid} reason={tx('两席的模型要不同。')}
+            <ActionButton action="task.review" primary label={interrupted ? tx('发起新一轮审核') : tx('开始审核')} disabled={!seats.valid} reason={tx('请检查 Codex 环境。')}
               args={() => ({ task_run_id: task.task_run_id, implementation_attempt: attempt, test_attempt: next.test_attempt, seats: seats.seats, ...(seats.autoRework ? {} : { auto_rework: false }) })} />
           </div>
         ) : null}
         <div className="form-actions">
+          {dispute ? <Link href={to('reviews', dispute)}>{tx('查看尚未解决的交叉确认')}</Link> : null}
           <ReviewRetry round={retryRound} />
-          {lastRound && lastRound.seats.length === 2 && !lastRound.confirmation_round_id && lastRound.status === 'ready_for_assessment' && lastRound.assessment && lastRound.assessment.status !== 'ready' ? (
+          {lastRound && !archive && hasBlocker && lastRound.seats.length === 2 && !lastRound.confirmation_round_id && lastRound.status === 'ready_for_assessment' ? (
             <ActionButton action="task.confirm" label={tx('请两席交叉确认')} args={() => ({ round_id: lastRound.round_id })} />
+          ) : null}
+          {!hasBlocker && lastRound?.assessment?.reasons.includes('candidate_tests_failed') ? (
+            <p className="action-why">{tx('请先查看失败的测试。审核席位没有提出可供交叉确认或返工的阻塞意见。')}</p>
           ) : null}
           {kind === 'rework' && next?.review_round_id ? (
             <ActionButton action="task.rework" primary label={tx('按阻塞意见返工')} args={() => ({ round_id: next.review_round_id })} />
@@ -178,7 +205,7 @@ function TestLogs({ taskRunId, implementation, test }: { taskRunId: string; impl
   return (
     <ReadFrame read={read} what={tx('测试日志')}>
       {(r) => <ArtifactLinks artifacts={r.artifacts} locking
-        label={(a) => a.coordinates ? tx('命令 {0} {1}', String(a.coordinates.sequence ?? ''), a.stream ?? '') : a.key ?? a.stream ?? tx('日志')} />}
+        label={(a) => a.coordinates ? { log: 'command', command: a.coordinates.sequence, stream: a.stream } : undefined} />}
     </ReadFrame>
   );
 }

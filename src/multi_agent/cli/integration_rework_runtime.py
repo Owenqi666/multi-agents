@@ -209,6 +209,9 @@ def _prepare(
         "task_hash": member.task_input.card.task_hash,
         "output_schema": schema,
     }
+    for declaration in source.user_declarations or ():
+        if declaration.task_run_id == member.task_run_id:
+            payload["user_declarations"] = declaration
     prompt = (
         f"""Implementation template: {_VERSION}
 Perform the one authorized repair of the verified findings below. The working

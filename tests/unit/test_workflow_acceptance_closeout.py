@@ -9,7 +9,9 @@ from shutil import copytree
 
 import pytest
 import test_task_workflow_cli as cli
-from test_project_stage import _model_card, _planned_project
+from test_project_stage import _model_card
+
+from multi_agent.core.model_policy import FLAGSHIP
 
 workflow = cli.workflow
 
@@ -22,7 +24,44 @@ pytestmark = pytest.mark.skipif(
 FIXED = b"def upper(name):\n    return name.upper()\n"
 
 
+def flagship_project(workflow, stages=None):
+    document = {
+        "title": "Project",
+        "architecture": "One code path",
+        "shared_interfaces": ["Shared status field"],
+        "stages": stages or [_model_card("write", []), _model_card("later", ["write"])],
+    }
+    planner = cli.executable(workflow, "codex", "review", report=document)
+    project = ("--data-dir", workflow.base, "project")
+    goal = cli.successful(
+        *project,
+        "confirm",
+        "--repo",
+        workflow.repository,
+        "--baseline",
+        workflow.baseline,
+        "--original-goal",
+        workflow.requirements,
+        "--confirmed-goal",
+        workflow.requirements,
+    )
+    return cli.successful(
+        *project,
+        "plan",
+        goal["goal_id"],
+        "--planner",
+        *FLAGSHIP,
+        "--codex-bin",
+        planner,
+        "--timeout",
+        "20",
+        "--grace",
+        "0.2",
+    )
+
+
 def setup_case(workflow, monkeypatch, scenario):
+    monkeypatch.delenv("MULTI_AGENT_PROFILE", raising=False)
     monkeypatch.syspath_prepend(str(cli.REPOSITORY / "scripts/workflow_benchmark"))
     from public_runtime import clean_python
     from workbench import Workbench
@@ -37,6 +76,12 @@ def setup_case(workflow, monkeypatch, scenario):
         "from pathlib import Path\nassert Path('frontend/names.py').is_file()\n"
     )
     (repo / "frontend/names.py").write_text("def upper(name):\n    return name\n")
+    workflow.rules["implementation"][0].update(
+        provider="codex",
+        default_model="gpt-6.3-astra",
+        default_effort="ultra",
+        allowed_models=["gpt-6.3-astra"],
+    )
     workflow.rules["commands"] = {"test": {"executable": cmd[0], "args": cmd[1:]}}
     (repo / ".multi-agent/rules.yaml").write_text(json.dumps(workflow.rules))
     cli.git(repo, "add", ".")
@@ -55,11 +100,7 @@ def setup_case(workflow, monkeypatch, scenario):
         goal="Consume the verified name normalizer",
         approach="Build on the previously accepted name behavior",
     )
-    plan = _planned_project(
-        workflow,
-        stages,
-        planner_model="claude-fable-5-2",
-    )
+    plan = flagship_project(workflow, stages)
     broken = b"def upper(name):\n    return name.lower()\n"
     source_finding = cli.blocking_report()["findings"][0] | {
         "path": "frontend/names.py",
@@ -79,41 +120,30 @@ def setup_case(workflow, monkeypatch, scenario):
             rationale="The call returned unknown for empty input.",
         )
         initial = b'def upper(name):\n    return name.upper() or "unknown"\n'
-    bins = {}
-    for provider in ("codex", "claude"):
-        transport = base / "bin" / f"{provider}-transport.py"
-        if provider == "codex":
-            transport.write_text(
-                transport.read_text().replace(
-                    'name = "model-2" if "cursor" in params else "model-1"',
-                    'name = "gpt-6.1-terra" if "cursor" in params else "gpt-6.2-sol"',
-                )
-            )
-        bins[provider] = cli.executable(
-            workflow,
-            provider,
-            "acceptance-control",
-            split_cards=[
-                {
-                    "id": "T-0391",
-                    "goal": "Normalize names",
-                    "write_scope": ["frontend/names.py"],
-                    "test_refs": ["test"],
-                    "acceptance_criteria": [CRITERION],
-                }
-            ],
-            test_transport=str(cli.FAKES / "test_cli.py"),
-            writes={"frontend/names.py": initial.hex()},
-            failure_findings=[source_finding],
-        )
+    codex = cli.executable(
+        workflow,
+        "codex",
+        "acceptance-control",
+        split_cards=[
+            {
+                "id": "T-0391",
+                "goal": "Normalize names",
+                "write_scope": ["frontend/names.py"],
+                "test_refs": ["test"],
+                "acceptance_criteria": [CRITERION],
+            }
+        ],
+        test_transport=str(cli.FAKES / "test_cli.py"),
+        writes={"frontend/names.py": initial.hex()},
+        failure_findings=[source_finding],
+    )
     bench = Workbench(
         {
             "python": sys.executable,
             "state_dir": str(base),
             "repo": str(repo),
             "baseline": workflow.baseline,
-            "codex_bin": str(bins["codex"]),
-            "claude_bin": str(bins["claude"]),
+            "codex_bin": str(codex),
             "visible_command": cmd,
             "workbench_src": str(cli.REPOSITORY),
             "problem_statement": CRITERION,
@@ -245,7 +275,7 @@ def test_incremental_evidence_accepts_and_unlocks_a_real_downstream_stage(
     workflow, monkeypatch, scenario
 ):
     bench, plan_id, entry, choices = setup_case(workflow, monkeypatch, scenario)
-    from workbench import OPUS, SOL, StageFailure
+    from workbench import StageFailure
 
     if scenario != "first":
         with pytest.raises(StageFailure) as stopped:
@@ -262,7 +292,7 @@ def test_incremental_evidence_accepts_and_unlocks_a_real_downstream_stage(
                 for r in failure.review["acceptance_evidence"]["required_probes"]
             )
         cli.configure(
-            Path(bench.job["claude_bin"]), writes={"frontend/names.py": FIXED.hex()}
+            Path(bench.job["codex_bin"]), writes={"frontend/names.py": FIXED.hex()}
         )
         effective_plan, candidate = bench.resume_rejected(plan_id, entry, failure)
         assert effective_plan == plan_id and candidate != failure.candidate
@@ -343,11 +373,11 @@ def test_incremental_evidence_accepts_and_unlocks_a_real_downstream_stage(
         "--mode",
         "delegate",
         "--topology",
-        "three-tier",
+        "two-tier",
         "--splitter",
-        *SOL,
+        *FLAGSHIP,
         "--card-review",
-        *OPUS,
+        *FLAGSHIP,
         "--baseline",
         candidate,
         *bench.bins,

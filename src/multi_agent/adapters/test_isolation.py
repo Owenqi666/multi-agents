@@ -25,7 +25,7 @@ from .codex_isolation import (
 from .ownership import OwnershipLedger
 from .probe.process import Process, SpawnFailed
 from .probe.recording import Recorder
-from .runtime import _CODEX_NULL_FIELDS, _CODEX_NULL_TOP_LEVEL
+from .runtime import _CODEX_NULL_FIELDS, _CODEX_NULL_TOP_LEVEL, normalized_config
 from .runtime_decode import strict_json_loads
 from .test_recording import BoundedTestProcess, _state
 
@@ -283,7 +283,10 @@ def create_test_isolation(
 
 
 def validate_test_configuration(
-    response: dict[str, Any], requirements: dict[str, Any], isolation: CodexIsolation
+    response: dict[str, Any],
+    requirements: dict[str, Any],
+    isolation: CodexIsolation,
+    version: str = VERSION,
 ) -> dict[str, Any]:
     """Same pinned normalization as the existing fixed-profile audit."""
 
@@ -314,6 +317,7 @@ def validate_test_configuration(
         or not isinstance(origins, dict)
     ):
         raise TypeError("test configuration response is incomplete")
+    config = normalized_config(config, version, PROFILE)
     own = 0
     for layer in layers:
         if not isinstance(layer, dict) or not isinstance(layer.get("name"), dict):

@@ -2,7 +2,8 @@ import { useEffect, type ReactNode } from 'react';
 import { demoScenario } from '../api/client';
 import { jobs, useJobs } from '../api/jobs';
 import { useReadsInFlight } from '../api/reads';
-import { useArchiveMode, useWorkspaceWritesAllowed, WorkspaceProvider } from '../api/workspace';
+import { useArchiveMode, useWorkspace, useWorkspaceWritesAllowed, WorkspaceProvider } from '../api/workspace';
+import { ReadWarning } from '../components/ReadNote';
 import { ThemeSwitch } from '../components/ThemeSwitch';
 import { LanguageSwitch } from '../components/LanguageSwitch';
 import { useLang } from '../i18n';
@@ -11,6 +12,7 @@ import { JobBar } from './JobBar';
 import { PageBoundary } from './PageBoundary';
 import { Link, match, navigate, useLocation } from './router';
 import { ArchivePage } from '../pages/ArchivePage';
+import { logTitle } from '../pages/common';
 import { HomePage } from '../pages/HomePage';
 import { NewGoalPage, ConsultationPage } from '../pages/GoalPages';
 import { ProjectsPage, ProjectPage, GoalPage } from '../pages/ProjectPages';
@@ -49,7 +51,7 @@ const ROUTES: Route[] = [
   ['/snapshots/:id', (p) => <ReviewSnapshotPage key={p.id!} id={p.id!} />],
   ['/snapshots/:id/file', (p, q) => <FrozenFilePage id={p.id!} side={(q.get('side') as 'baseline' | 'candidate') ?? 'candidate'} path={q.get('path') ?? ''} line={Number(q.get('line') ?? 0)} end={Number(q.get('end') ?? q.get('line') ?? 0)} />],
   ['/diffs/:kind/:id', (p, q) => <DiffPage kind={p.kind as 'task' | 'integration' | 'snapshot'} id={p.id!} against={q.get('against') === 'parent' ? 'parent' : undefined} />],
-  ['/logs/:id', (p, q) => <LogPage key={p.id!} id={p.id!} title={q.get('title') ?? tx('日志')} locking={q.get('locking') === '1'} />],
+  ['/logs/:id', (p, q) => <LogPage key={p.id!} id={p.id!} title={logTitle(q)} locking={q.get('locking') === '1'} />],
   ['/jobs', () => <JobsPage />],
   ['/jobs/:id', (p) => <JobPage key={p.id!} id={p.id!} />],
 ];
@@ -71,6 +73,7 @@ function Outlet() {
 function WorkspaceShell() {
   const { path, query } = useLocation();
   const archive = useArchiveMode();
+  const workspace = useWorkspace();
   const writesAllowed = useWorkspaceWritesAllowed();
   const reading = useReadsInFlight();
   const { active, settling } = useJobs();
@@ -83,6 +86,7 @@ function WorkspaceShell() {
     document.documentElement.dataset.reading = reading > 0 || settling ? '1' : '0';
     document.documentElement.dataset.job = active ? active.state : 'none';
   }, [reading, active, settling]);
+  const sample = demoScenario();
   const nav: [string, string][] = archive ? [['/archive', tx('归档')]] : [['/', tx('舞台')], ['/projects', tx('项目')], ['/task-plans', tx('单卡')], ['/reviews', tx('审核')], ['/jobs', tx('作业')]];
   const current = (href: string) => href === '/' ? path === '/' : path.startsWith(href) || (href === '/reviews' && path.startsWith('/snapshots/'));
   return (
@@ -108,8 +112,14 @@ function WorkspaceShell() {
         </div>
       </header>
       <JobBar />
+      <ReadWarning read={workspace} what={tx('工作区')} />
       {/* A recording, not a service: said on every page, so that a replayed submission is not taken for a real one. */}
-      {demoScenario() ? <p className="demo-note" role="note">{tx('演示：这里回放录制好的样例「{0}」。提交的操作只重放录制的结果，不会真的执行，也不会改动任何仓库。', demoScenario())}</p> : null}
+      {sample ? (
+        <p className="demo-note" role="note">
+          {tx('演示：这里回放录制好的样例「{0}」。提交只会重放结果，不会执行操作或改动仓库。时间仅为示例，无法据此判断事件顺序或耗时。', sample)}{' '}
+          {path !== '/' ? <a href={'/?mock=' + encodeURIComponent(sample)}>{tx('打开完整样例')}</a> : null}
+        </p>
+      ) : null}
       {/* A page that throws while rendering is replaced by a notice; going elsewhere clears it. */}
       <main className="app-main"><PageBoundary location={`${path}?${query}`}><Outlet /></PageBoundary></main>
     </div>
@@ -117,7 +127,7 @@ function WorkspaceShell() {
 }
 
 export function App() {
-  // Switching the language redraws every page, including drawings measured with the fonts.
-  const lang = useLang();
-  return <WorkspaceProvider><WorkspaceShell key={lang} /></WorkspaceProvider>;
+  // Translate the mounted page without resetting its drafts or resubmitting reads.
+  useLang();
+  return <WorkspaceProvider><WorkspaceShell /></WorkspaceProvider>;
 }

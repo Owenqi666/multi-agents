@@ -18,7 +18,7 @@ export class OfflineEnv {
   private lines: string[] = [];
   private waiting: ((line: string) => void)[] = [];
   url = '';
-  standalonePlans: { codex: string; claude: string; top: string } | null = null;
+  standalonePlans: { codex: string; claude: string } | null = null;
   archive: { snapshotId: string; version: number; files: Record<string, string> } | null = null;
   /** The temporary target repository, for scenarios that move its branch from outside. */
   repository: string | null = null;
@@ -204,9 +204,12 @@ export class NetworkLog {
 
 // ---- Page helpers ----
 
-export async function pick(scope: Page | Locator, label: string, model: string, effort: string): Promise<void> {
-  await scope.locator(`select[aria-label="${label}：模型"]`).first().selectOption(model);
-  await scope.locator(`select[aria-label="${label}：档位"]`).first().selectOption(effort);
+export const ASTRA = { provider: 'codex', model: 'gpt-6.3-astra', effort: 'ultra' };
+
+export async function expectRole(scope: Page | Locator, label: string): Promise<void> {
+  const group = scope.getByRole('group', { name: label, exact: true }).first();
+  await expect(group).toContainText(`${ASTRA.model} · ${ASTRA.effort}`);
+  await expect(group.getByRole('combobox')).toHaveCount(0);
 }
 
 /** Wait until the page has read the state after the last job. */
@@ -239,15 +242,10 @@ export async function act(page: Page, name: string, scope: Page | Locator = page
   return outcome;
 }
 
-/** Run both environment checks once, as a person would on first use. Codex candidates
- *  (Astra, Sol, Terra) only exist after a successful check. */
 export async function refreshEnvironments(page: Page): Promise<void> {
-  await expect(page.locator('.hint, select[aria-label$="：模型"]').first()).toBeVisible();
-  for (const name of ['检查 Codex 环境', '检查 Claude 环境']) {
-    const b = page.getByRole('button', { name });
-    if (!(await b.count())) continue;
-    await b.first().click();
-    await expect(page.getByRole('button', { name })).toHaveCount(0, { timeout: 120_000 });
-  }
-  await expect(page.locator('.hint')).toHaveCount(0);
+  await expect(page.locator('.hint, .picker').first()).toBeVisible();
+  const check = page.getByRole('button', { name: '检查 Codex 环境' });
+  if (await check.count()) await check.first().click();
+  await expect(page.locator('.hint')).toHaveCount(0, { timeout: 120_000 });
+  await settled(page);
 }

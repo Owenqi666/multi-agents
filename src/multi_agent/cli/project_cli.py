@@ -13,12 +13,14 @@ from tempfile import TemporaryDirectory
 from typing import Any
 from uuid import uuid4
 
+from multi_agent.adapters.codex_isolation import default_codex
 from multi_agent.adapters.project_planner import (
     PROMPT_VERSION,
     parse_project_plan,
     run_project_planner,
 )
 from multi_agent.adapters.runtime_decode import strict_json_loads
+from multi_agent.core.model_policy import FLAGSHIP, model_timeout, require_flagship
 from multi_agent.core.planning import PlanningRequest
 from multi_agent.core.project_plan import ConfirmedGoal
 from multi_agent.job_activity import observe, start_actor
@@ -55,11 +57,11 @@ def add_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     )
     plan.add_argument("goal_id")
     plan.add_argument(
-        "--planner", nargs=3, metavar=("PROVIDER", "MODEL", "EFFORT"), required=True
+        "--planner", nargs=3, metavar=("PROVIDER", "MODEL", "EFFORT"), default=FLAGSHIP
     )
-    plan.add_argument("--timeout", type=float, default=300)
+    plan.add_argument("--timeout", type=float, default=model_timeout(300))
     plan.add_argument("--grace", type=float, default=2)
-    plan.add_argument("--codex-bin", default="codex")
+    plan.add_argument("--codex-bin", default=default_codex())
     plan.add_argument("--claude-bin", default="claude")
     revise = actions.add_parser(
         "revise", help="publish an edited version of a project plan"
@@ -194,6 +196,7 @@ def _plan(
     args: argparse.Namespace, store: ProjectStore, data_path: Path
 ) -> dict[str, Any]:
     request = PlanningRequest(*args.planner)
+    require_flagship(*args.planner)
     if request.provider not in ("codex", "claude"):
         raise ValueError("planner provider must be codex or claude")
     _string(request.model, "planner model", nonempty=True)

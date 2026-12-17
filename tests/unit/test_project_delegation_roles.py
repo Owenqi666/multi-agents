@@ -239,7 +239,8 @@ def test_delegated_roles_reject_mode_provider_family_and_identity_mismatches():
     ):
         with pytest.raises(ValueError):
             stage_roles(**args)
-    assert stage_roles("direct") == stage_roles("delegate") == (SOL, OPUS)
+    flagship = PlanningRequest("codex", "gpt-6.3-astra", "ultra")
+    assert stage_roles("direct") == stage_roles("delegate") == (flagship, flagship)
 
 
 def test_reported_top_level_splitter_rejects_before_new_leaf_or_review(workflow):

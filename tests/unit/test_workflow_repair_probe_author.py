@@ -124,9 +124,9 @@ def test_one_readonly_selection_and_same_frozen_probe_before_after(
     async def select(request, **turn):
         calls.append(turn["role"])
         assert (request.provider, request.model, request.effort) == (
-            "claude",
-            "claude-sonnet-5-5",
-            "high",
+            "codex",
+            "gpt-6.3-astra",
+            "ultra",
         )
         assert 300 < turn["timeout"] <= 600
         ctx = turn["cwd"]
@@ -189,7 +189,9 @@ def test_one_readonly_selection_and_same_frozen_probe_before_after(
     assert calls == ["targeted public regression"]
 
 
-@pytest.mark.parametrize("release", ["previous", "f09", "r01-r02", "r04", "rerun4"])
+@pytest.mark.parametrize(
+    "release", ["previous", "f09", "r01-r02", "r04", "rerun4", "pre-observer-fix"]
+)
 def test_selection_only_registers_current_observer_but_sealed_legacy_is_read_only(
     tmp_path, monkeypatch, release
 ):
@@ -253,6 +255,7 @@ def test_selection_only_registers_current_observer_but_sealed_legacy_is_read_onl
         "r01-r02": "68a572a5e8c00a9725d1c595ff5a053a13bc80b89bbcc0bfb4c554b3a4a10434",
         "r04": "4efa9d543ed6839928ee17076ff969d238d0b33e3583fb93d29e36eb0df8a031",
         "rerun4": "0d99264d6f225edef6362eaf22dcf4b39c0f7e93ba244082c22cf8ae5cbd4b21",
+        "pre-observer-fix": "5cf023d01b458b24f233f601b5462d1d810977f4a6aa176e2f5e999af74dbe76",
     }[release]
     assert retired in RETIRED_OBSERVERS
     legacy_files = {**current["files"], str(runner): retired}

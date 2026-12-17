@@ -297,7 +297,15 @@ def codex_reroutes(raw: bytes, session_id: str) -> list[CodexReroute] | None:
 
 
 class CodexDecoder:
-    def __init__(self, thread_id: str, turn_id: str, *, structured: bool) -> None:
+    def __init__(
+        self,
+        thread_id: str,
+        turn_id: str,
+        *,
+        structured: bool,
+        pinned_model: str | None = None,
+    ) -> None:
+        self.pinned_model = pinned_model
         self.thread_id = thread_id
         self.turn_id = turn_id
         self.structured = structured
@@ -306,6 +314,20 @@ class CodexDecoder:
 
     def decode(self, message: dict[str, Any]) -> tuple[AdapterEvent, ...]:
         method = message.get("method")
+        if method == "model/rerouted" and self.pinned_model:
+            params = object_value(message.get("params"), "reroute notification params")
+            if (
+                params.get("threadId") == self.thread_id
+                and params.get("turnId") == self.turn_id
+                and params.get("toModel") != self.pinned_model
+            ):
+                raise RuntimeFailure(
+                    Error(
+                        "Codex rerouted the pinned model. The result cannot be accepted.",
+                        FailureCategory.MODEL_UNAVAILABLE,
+                        raw_type=method,
+                    )
+                )
         if method not in (
             "item/completed",
             "thread/tokenUsage/updated",

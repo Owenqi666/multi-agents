@@ -7,13 +7,16 @@ from dataclasses import fields
 from pathlib import PurePath
 from typing import Any, cast
 
+from multi_agent.adapters.codex_isolation import SUPPORTED_VERSIONS
 from multi_agent.core.events import thaw_json
+from multi_agent.core.planning import DependencyReceipt, UserDecision
 from multi_agent.core.review_input import (
     ExecutedCommand,
     ExecutedLog,
     ExecutedReviewInput,
     ExecutedSuite,
     IntegrationReviewInput,
+    ReviewDeclarations,
     ReviewInput,
 )
 from multi_agent.core.snapshot import FrozenSnapshot
@@ -25,6 +28,7 @@ from multi_agent.store.task_codec import decode_task_input
 from multi_agent.store.task_test_codec import _prepared
 
 from .behavior_evidence import decode_behavior_evidence
+from .planning_inputs import validate_user_declarations
 from .snapshot import _check_paths, _path, _requirements, _string
 from .task_test_evidence import (
     TaskTestCommandManifest,
@@ -72,6 +76,51 @@ def _hash(value: object) -> str:
     if not isinstance(value, str) or not _SHA.fullmatch(value):
         raise ValueError("review input contains an invalid SHA256")
     return value
+
+
+def _declarations(
+    raw: dict[str, Any], tasks: tuple[tuple[str, str | None, str], ...]
+) -> tuple[ReviewDeclarations, ...] | None:
+    if "user_declarations" not in raw:
+        return None
+    # Only tasks with declarations appear, in the frozen member order.
+    remaining = iter(tasks)
+    result = []
+    for item in _array(raw["user_declarations"]):
+        row = _object(
+            item,
+            {
+                "task_run_id",
+                "planning_run_id",
+                "plan_hash",
+                "dependencies",
+                "decisions",
+            },
+        )
+        run_id = _string(row["task_run_id"], "task run id", nonempty=True)
+        plan_id = _string(row["planning_run_id"], "planning run id", nonempty=True)
+        owner = next((t for t in remaining if t[0] == run_id), None)
+        if owner is None or (owner[1] is not None and owner[1] != plan_id):
+            raise ValueError("review declarations belong to another task or plan")
+        dependencies = tuple(
+            DependencyReceipt(**_object(d)) for d in _array(row["dependencies"])
+        )
+        decisions = tuple(UserDecision(**_object(d)) for d in _array(row["decisions"]))
+        validate_user_declarations(dependencies, decisions, owner[2])
+        if not dependencies and not decisions:
+            raise ValueError("empty task declarations must be omitted")
+        result.append(
+            ReviewDeclarations(
+                task_run_id=run_id,
+                planning_run_id=plan_id,
+                plan_hash=_hash(row["plan_hash"]),
+                dependencies=dependencies,
+                decisions=decisions,
+            )
+        )
+    if not result:
+        raise ValueError("empty review declarations must be omitted")
+    return tuple(result)
 
 
 def _log(value: object) -> ExecutedLog:
@@ -235,7 +284,7 @@ def _command(
         and code != 124
         and code == actual["reported_exit_code"]
         and isinstance(actual["environment"], dict)
-        and actual["environment"].get("cli_version") == "codex-cli 0.169.0"
+        and actual["environment"].get("cli_version") in SUPPORTED_VERSIONS
         and isinstance(actual["exit_code_provenance"], str)
         and bool(actual["exit_code_provenance"])
         and actual["request_attempted"]
@@ -338,7 +387,8 @@ def _decode_integration_review(
             or (raw.get("version") == 3 and "behavior_evidence" in raw)
             else set()
         )
-        | ({"acceptance_evidence"} if raw.get("version") == 3 else set()),
+        | ({"acceptance_evidence"} if raw.get("version") == 3 else set())
+        | ({"user_declarations"} & raw.keys()),
     )
     if type(raw["version"]) is not int or raw["version"] not in (1, 2, 3):
         raise ValueError("unknown integration review input version")
@@ -381,6 +431,13 @@ def _decode_integration_review(
         test_evidence_hash=_hash(raw["test_evidence_hash"]),
         commands=commands,
         members=members,
+        user_declarations=_declarations(
+            raw,
+            tuple(
+                (m.task_run_id, m.planning_run_id, m.task_input.card.baseline_commit)
+                for m in members
+            ),
+        ),
         test_change_paths=paths,
         version=raw["version"],
         acceptance_evidence=raw.get("acceptance_evidence"),
@@ -390,6 +447,23 @@ def _decode_integration_review(
             else None
         ),
     )
+    if result.user_declarations:
+        # A dependency repeated in the integration roster must be the exact
+        # original receipt. In-batch dependencies are represented by members.
+        selected = {m.task_input.card.id for m in members}
+        receipts = {d.task_run_id: d.dependencies for d in result.user_declarations}
+        for member in members:
+            external = set(member.task_input.card.depends_on) - selected
+            expected = tuple(
+                d for d in receipts.get(member.task_run_id, ()) if d.task_id in external
+            )
+            if (
+                expected != member.external_dependencies
+                or {d.task_id for d in expected} != external
+            ):
+                raise ValueError(
+                    "external dependencies differ from the frozen user declarations"
+                )
     if task_execution_json(result.to_dict()) != task_execution_json(raw) or (
         expected_id is not None and result.snapshot_id != expected_id
     ):
@@ -445,7 +519,11 @@ def decode_review_input(
         or raw.get("kind") != "executed_task_review"
     ):
         raise ValueError("unknown review input kind or version")
-    _object(raw, {"version", "kind", "source", "executed_suite"})
+    _object(
+        raw,
+        {"version", "kind", "source", "executed_suite"}
+        | ({"user_declarations"} & raw.keys()),
+    )
     try:
         if len(task_execution_json(raw).encode("utf-8")) > MAX_REVIEW_INPUT_BYTES:
             raise ValueError("executed review input exceeds the canonical byte budget")
@@ -502,6 +580,9 @@ def decode_review_input(
             raise ValueError("executed review must include every declared command")
         result = ExecutedReviewInput(
             source=source,
+            user_declarations=_declarations(
+                raw, ((declared.task_run_id, None, task_input.card.baseline_commit),)
+            ),
             executed_suite=ExecutedSuite(
                 task_input=task_input,
                 prepared=prepared,

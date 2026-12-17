@@ -12,11 +12,17 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from multi_agent.adapters.codex_isolation import default_codex
 from multi_agent.core import RoundState, SeatConfig, SeatState
 from multi_agent.core.events import JSONValue
+from multi_agent.core.model_policy import FLAGSHIP, model_timeout
 from multi_agent.core.review_input import ExecutedReviewInput
 from multi_agent.core.task_execution import prepared_for_task, task_execution_hash
-from multi_agent.store.task_review_store import TaskReviewStore
+from multi_agent.store.task_review_store import (
+    TaskConfirmationBlock,
+    TaskReviewExecutionError,
+    TaskReviewStore,
+)
 
 from . import runner
 from .errors import report_refusal
@@ -72,12 +78,11 @@ def add_parser(commands: Any) -> None:
                 "--seat",
                 nargs=3,
                 action="append",
-                required=True,
                 metavar=("PROVIDER", "MODEL", "EFFORT"),
             )
-            operation.add_argument("--timeout", type=float, default=180)
+            operation.add_argument("--timeout", type=float, default=model_timeout(180))
             operation.add_argument("--grace", type=float, default=2)
-            operation.add_argument("--codex-bin", default="codex")
+            operation.add_argument("--codex-bin", default=default_codex())
             operation.add_argument("--claude-bin", default="claude")
 
 
@@ -172,22 +177,46 @@ def _view(
     source = value.executed_suite.prepared.checkout.input
     errors: list[str] = []
     verified = False
+    execution_incomplete = False
+    unresolved = None
 
-    def inspect(held: ExecutorLease) -> None:
+    def inspect(
+        held: ExecutorLease,
+    ) -> tuple[TaskConfirmationBlock | None, str | None]:
         if _origin(store, value, metadata) != held.source:
             raise ValueError("held review lease differs from its original source")
         _review_directory(metadata, held)
         inspect_task_review_source(store, value, held)
+        failure = None
+        try:
+            store.require_task_review_executions(
+                assessment_round, allow_incomplete=True
+            )
+        except TaskReviewExecutionError as error:
+            # A missing receipt does not erase an opinion already submitted.
+            failure = str(error)
+        block = store.task_confirmation_block(
+            source.task_run_id,
+            source.implementation_attempt,
+            source.candidate.delivery.candidate,
+            review_round_id=assessment_round,
+            include_pending=failure is None,
+        )
+        return block, failure
 
     try:
         if lease is None:
             with _existing_lease(
                 store, source.task_run_id, source.implementation_attempt
             ) as held:
-                inspect(held)
+                unresolved, failure = inspect(held)
         else:
-            inspect(lease)
-        verified = True
+            unresolved, failure = inspect(lease)
+        if failure is None:
+            verified = True
+        else:
+            errors.append(failure)
+            execution_incomplete = True
     except _READ_ERRORS as error:
         errors.append(str(error))
     result.update(
@@ -198,10 +227,28 @@ def _view(
         assessment_round_id=assessment_round,
         source_current=verified,
         verification="verified" if verified else "unverified",
-        current_eligible=bool(verified and result["assessment"]["status"] == "ready"),
+        current_eligible=bool(
+            verified
+            and unresolved is None
+            and result["assessment"]["status"] == "ready"
+        ),
         source_errors=errors,
     )
+    if execution_incomplete:
+        result["execution_incomplete"] = True
+    if unresolved is not None:
+        result["unresolved_confirmation_review_id"] = unresolved.review_round_id
+        if unresolved.execution_incomplete:
+            result["confirmation_execution_incomplete"] = True
     return result
+
+
+def needs_fresh_task_review(review: dict[str, Any]) -> bool:
+    """A fresh round can replace missing evidence, never a submitted dispute."""
+    return review.get("confirmation_execution_incomplete") is True or (
+        review.get("execution_incomplete") is True
+        and not review.get("unresolved_confirmation_review_id")
+    )
 
 
 def view_task_review(
@@ -310,7 +357,7 @@ def _create_review(
 def _run(args: argparse.Namespace) -> tuple[dict[str, Any], bool]:
     seats = tuple(
         SeatConfig(f"reviewer-{index}", *fields)
-        for index, fields in enumerate(args.seat, 1)
+        for index, fields in enumerate(args.seat or [FLAGSHIP], 1)
     )
     automatic = _automatic_selection(
         {}, getattr(args, "automatic_rework", None), default=True
@@ -335,11 +382,11 @@ def _continue(args: argparse.Namespace) -> tuple[dict[str, Any], bool]:
     with TaskReviewStore(database.path) as store:
         value = _input(store, args.round_id)
         metadata = runner.metadata_for(store, args.round_id)
-        parent_metadata = (
-            runner.metadata_for(store, metadata["parent_round_id"])
-            if metadata["kind"] == "confirmation"
-            else metadata
-        )
+        parent_id = args.round_id
+        parent_metadata = metadata
+        if metadata["kind"] == "confirmation":
+            parent_id = metadata["parent_round_id"]
+            parent_metadata = runner.metadata_for(store, parent_id)
         _automatic_selection(parent_metadata, getattr(args, "automatic_rework", None))
         repository = _origin(store, value, metadata)
         with executor_lock(repository) as lease:
@@ -352,6 +399,9 @@ def _continue(args: argparse.Namespace) -> tuple[dict[str, Any], bool]:
                 identifier = args.round_id
                 seat_keys = None
                 try:
+                    store.require_task_review_executions(
+                        parent_id, allow_incomplete=args.review_operation == "retry"
+                    )
                     if args.review_operation == "confirm":
                         identifier = runner.new_confirmation(store, args.round_id)
                     else:

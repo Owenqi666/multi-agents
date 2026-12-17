@@ -2,11 +2,23 @@
 
 import json
 import sqlite3
-from collections.abc import Iterator
-from typing import Any, cast
+import stat
+from collections.abc import Callable, Iterator
+from dataclasses import replace
+from itertools import chain, groupby
+from pathlib import Path
+from typing import Any, Literal, cast
 
 from multi_agent.core import Disposition, transitions
-from multi_agent.core.events import thaw_json
+from multi_agent.core.acceptance_assessment import permits_extension
+from multi_agent.core.behavior_history import (
+    BehaviorReview,
+    pending_reviews,
+    remeasured,
+    unresolved_behavior,
+)
+from multi_agent.core.confirmation import confirmation_resolved
+from multi_agent.core.events import JSONPayload, thaw_json
 from multi_agent.core.integration import (
     IntegrationCandidate,
     IntegrationConflict,
@@ -29,21 +41,48 @@ from multi_agent.core.integration_verification import (
     IntegrationTestRequest,
 )
 from multi_agent.core.planning import DependencyReceipt
+from multi_agent.core.reports import BLOCKING_SEVERITIES, require_executed_seats
+from multi_agent.core.review_input import behavior_verdict
+from multi_agent.core.state import RoundState
 from multi_agent.core.task_execution import (
     task_execution_hash,
     task_execution_json,
     task_execution_value,
+    task_payload_hash,
 )
 from multi_agent.core.task_test_execution import TaskTestPolicy
 from multi_agent.core.tasks import FrozenProjectRules
 from multi_agent.core.workspaces import WorkspaceDelivery
 
+from .stage_behavior import confirmation_roots, rebase_sources, repeated_stages
 from .task_codec import _rules, decode_task_input
-from .task_review_store import TaskReviewStore
+from .task_review_store import TaskReviewStore, _review_reports
 from .task_test_store import TaskTestStore
 
 _VERIFICATION_SCHEMA = 7
 _REWORK_SCHEMA = 8
+
+
+def integration_review_directory(link: IntegrationReviewLink) -> Path:
+    """Only the original private directory can authorize a pending review."""
+    path = Path(link.directory)
+    try:
+        resolved = path.resolve(strict=True)
+        info = path.lstat()
+    except (OSError, RuntimeError) as error:
+        raise ValueError(
+            f"integration review directory is unavailable: {path}"
+        ) from error
+    if (
+        resolved != path
+        or not stat.S_ISDIR(info.st_mode)
+        or stat.S_IMODE(info.st_mode) != 0o700
+        or (info.st_dev, info.st_ino) != link.directory_identity
+    ):
+        raise ValueError(
+            f"integration review directory identity or mode changed: {path}"
+        )
+    return path
 
 
 def check_integration_test_launch_owners(store: TaskTestStore, repository: str) -> None:
@@ -150,6 +189,210 @@ def _record(row: sqlite3.Row) -> IntegrationRecord:
         row["applied_count"],
         result,
     )
+
+
+def _current_integration_test(
+    store: TaskReviewStore, integration_id: str
+) -> IntegrationTestAttempt | None:
+    row = store._connection.execute(
+        """SELECT * FROM integration_test_attempts WHERE integration_id = ?
+           ORDER BY attempt DESC LIMIT 1""",
+        (integration_id,),
+    ).fetchone()
+    return _attempt(row) if row is not None else None
+
+
+def require_current_integration_test(
+    store: TaskReviewStore, integration_id: str, attempt: int, evidence_hash: str
+) -> IntegrationTestAttempt:
+    current = _current_integration_test(store, integration_id)
+    if (
+        current is None
+        or current.number != attempt
+        or current.result is None
+        or current.result.status != "succeeded"
+        or current.result.process_stopped is not True
+        or current.evidence_hash != evidence_hash
+    ):
+        raise ValueError("integration requires the current passed test evidence")
+    return current
+
+
+def read_integration_review_evidence(
+    store: TaskReviewStore, round_id: str
+) -> tuple[str, JSONPayload]:
+    """Return the checkpoint hash and the exact review input included in it."""
+    checkpoint = store._read_task_rework_checkpoint(round_id)
+    snapshot = thaw_json(store.load_snapshot(checkpoint["review"]["input_snapshot_id"]))
+    return task_execution_hash((checkpoint, snapshot)), snapshot
+
+
+def read_integration_review_checkpoint(store: TaskReviewStore, round_id: str) -> str:
+    return read_integration_review_evidence(store, round_id)[0]
+
+
+def matches_reviewed_inputs(
+    snapshot: JSONPayload, members: object, evidence_hash: str
+) -> bool:
+    """Preserve member order and JSON types while ignoring object key order."""
+    return (
+        isinstance(snapshot, dict)
+        and snapshot.get("test_evidence_hash") == evidence_hash
+        and task_execution_json(snapshot.get("members")) == task_execution_json(members)
+    )
+
+
+class UnresolvedConfirmationError(ValueError):
+    """A confirmation on these files must be examined before another review."""
+
+    def __init__(self, confirmation_id: str, message: str) -> None:
+        self.confirmation_id = confirmation_id
+        super().__init__(message)
+
+
+class UnresolvedBehaviorError(ValueError):
+    def __init__(self, round_id: str, inherited_from: str | None = None) -> None:
+        self.round_id = round_id
+        self.inherited_from = inherited_from
+        message = f"unresolved behavior from integration review {round_id}"
+        if inherited_from:
+            message += (
+                f" on integration {inherited_from}. Keep outstanding registered "
+                "scenarios in the plan. Rerun the check on this commit and "
+                "supply the result to integration review with --behavior-evidence. "
+                "If this round already has other evidence, use a documented "
+                "amendment with --supersede-behavior-evidence citing this round."
+            )
+        super().__init__(message)
+
+
+def read_unresolved_behavior(
+    store: TaskReviewStore,
+    integration_id: str,
+    latest_round: str,
+    *,
+    lookup_plan: Callable[[str], dict[str, Any] | None] | None = None,
+) -> BehaviorReview | None:
+    """Use the caller's connection, including in acceptance and continuation writes."""
+
+    # A changed commit can contain exactly the same work. Retain only
+    # outstanding checks. A peer's results never certify this candidate.
+    def completed(identifier: str) -> bool:
+        try:
+            store._require_task_review_executions(identifier)
+        except ValueError:
+            return False
+        return True
+
+    history = _behavior_history(store, integration_id, latest_round)
+    parents = _same_tree_rebases(store, integration_id, lookup_plan is not None)
+    first = next(parents, None)
+    if first is None:
+        return unresolved_behavior(history, completed)
+    local = tuple(history)
+    pending = unresolved_behavior(local, completed)
+    if pending:
+        return pending
+    # If a fresh reproduction itself failed, the local history check above
+    # requires an explicit completed correction before it can count here.
+    observations = [r for r in local if r.verdict is not True] + [local[-1]]
+    for source, candidate in chain((first,), parents):
+        prior = tuple(_behavior_history(store, source))
+        # A registration can be extended between reviews. Revisit it
+        # only for a new decision, never to rewrite an accepted receipt.
+        if lookup_plan is not None and (registration := lookup_plan(source)):
+            missing = local[-1].missing_registrations(
+                registration["plan"],
+                prior[-1] if prior else None,
+                local,
+                completed,
+                candidate,
+            )
+            if missing:
+                raise ValueError(
+                    f"Register and measure the outstanding scenarios from "
+                    f"integration {source} on this candidate: {', '.join(missing)}"
+                )
+        if prior and not local[-1].covers_scenarios(
+            prior[-1], local, completed, candidate
+        ):
+            return replace(prior[-1], inherited_from=source, repeat_snapshot_id=None)
+        for earlier in pending_reviews(prior, completed):
+            if not any(remeasured(earlier, r, candidate) for r in observations):
+                return replace(earlier, inherited_from=source, repeat_snapshot_id=None)
+    return None
+
+
+def _same_tree_rebases(
+    store: TaskReviewStore, integration_id: str, deciding: bool = False
+) -> Iterator[tuple[str, str]]:
+    """Compare every outstanding check with the current commit only."""
+    db = store._connection
+    if db.execute("PRAGMA user_version").fetchone()[0] < _VERIFICATION_SCHEMA:
+        return
+    sources = [integration_id]
+    for row in rebase_sources(store, integration_id):
+        sources.append(row["integration_id"])
+        if row["same_tree"]:
+            yield row["integration_id"], row["candidate_commit"]
+
+    if not deciding:
+        return
+
+    def predecessors(peer: str) -> Iterator[str]:
+        for parent in rebase_sources(store, peer):
+            yield parent["integration_id"]
+
+    # Two paths can meet when a temporary file was present. Find related
+    # work first, then compare each endpoint against the requested tree.
+    for peer in repeated_stages(store, sources, predecessors):
+        same = db.execute(
+            """SELECT c.candidate_commit FROM integrations c JOIN integrations p
+                 ON p.repository = c.repository AND p.candidate_tree = c.candidate_tree
+               WHERE c.integration_id = ? AND p.integration_id = ?""",
+            (integration_id, peer),
+        ).fetchone()
+        if same:
+            yield peer, same["candidate_commit"]
+
+
+def _behavior_history(
+    store: TaskReviewStore, integration_id: str, latest_round: str | None = None
+) -> Iterator[BehaviorReview]:
+    rows = store._connection.execute(
+        """SELECT i.round_id, i.test_attempt, r.snapshot_id, s.payload
+           FROM integration_review_links i
+           LEFT JOIN round_inputs r USING (round_id)
+           LEFT JOIN snapshots s USING (snapshot_id)
+           WHERE i.integration_id = ? ORDER BY i.rowid""",
+        (integration_id,),
+    )
+
+    last = None
+    for snapshot_id, group in groupby(rows, lambda row: row["snapshot_id"]):
+        rounds = []
+        attempts = set()
+        payload = None
+        for row in group:
+            rounds.append(row["round_id"])
+            attempts.add(row["test_attempt"])
+            payload = row["payload"]
+        raw = json.loads(payload or "null")
+        if (
+            not isinstance(raw, dict)
+            or not isinstance(raw.get("behavior_evidence", {}), dict)
+            or not isinstance(raw.get("acceptance_evidence", {}), dict)
+            or raw.get("integration_id") != integration_id
+            or raw.get("kind") != "executed_integration_review"
+            or type(raw.get("test_attempt")) is not int
+            or attempts != {raw["test_attempt"]}
+            or task_payload_hash(raw) != snapshot_id
+        ):
+            raise ValueError("integration behavior history differs from its snapshot")
+        last = rounds[-1]
+        yield BehaviorReview.from_snapshot(tuple(rounds), snapshot_id, raw)
+    if latest_round is not None and last != latest_round:
+        raise ValueError("integration behavior history differs from current review")
 
 
 class IntegrationStore(TaskReviewStore):
@@ -263,24 +506,44 @@ class IntegrationStore(TaskReviewStore):
             },
         }
 
+    def _acceptance_sources(self, integration_id: str) -> Iterator[str]:
+        ancestry = self.integration_ancestry(integration_id)
+        yield from ancestry
+        # Later registrations on repetitions do not rewrite an accepted plan.
+        if self.load_integration_acceptance(integration_id) is None:
+            yield from repeated_stages(self, ancestry, self.integration_ancestry)
+
     def acceptance_required(self, integration_id: str) -> bool:
         if self._connection.execute("PRAGMA user_version").fetchone()[0] < 24:
             return False
         return any(
             self.acceptance_plan(i) is not None
-            for i in self.integration_ancestry(integration_id)
+            for i in self._acceptance_sources(integration_id)
         )
 
     def inherited_acceptance_probes(self, integration_id: str) -> list[str]:
-        """A replacement candidate must execute its ancestry's explicit regression gates."""
+        """Execute explicit regression gates on replacement or repeated work."""
         return list(
             dict.fromkeys(
                 probe
-                for ancestor in self.integration_ancestry(integration_id)[1:]
+                for ancestor in self._acceptance_sources(integration_id)
+                if ancestor != integration_id
                 if (registration := self.acceptance_plan(ancestor)) is not None
                 for probe in registration["plan"].get("required_probes", [])
             )
         )
+
+    def require_inherited_probes(
+        self, integration_id: str, plan: dict[str, Any]
+    ) -> None:
+        missing = set(self.inherited_acceptance_probes(integration_id)).difference(
+            plan.get("required_probes", [])
+        )
+        if missing:
+            raise ValueError(
+                "register the required behavioral probes from the integration lineage "
+                f"and review their results: {', '.join(sorted(missing))}"
+            )
 
     def register_acceptance_plan(
         self, integration_id: str, plan: dict[str, Any], previous: dict[str, Any] | None
@@ -291,15 +554,16 @@ class IntegrationStore(TaskReviewStore):
             self._connection.execute("BEGIN IMMEDIATE")
             self._require_unaccepted(integration_id)
             current = self.acceptance_plan(integration_id)
-            if current and current["plan"] == plan:
-                return
-            if current != previous:
-                raise ValueError("acceptance registration changed concurrently")
-            if not set(self.inherited_acceptance_probes(integration_id)) <= set(
-                plan.get("required_probes", [])
+            self.require_inherited_probes(integration_id, plan)
+            if current and task_execution_json(current["plan"]) == task_execution_json(
+                plan
             ):
+                return
+            if task_execution_json(current) != task_execution_json(previous):
+                raise ValueError("acceptance registration changed concurrently")
+            if current and not permits_extension(current["plan"], plan):
                 raise ValueError(
-                    "cannot drop a required behavioral probe from the integration lineage"
+                    "cannot replace a registered executable, expectation or obligation"
                 )
             self._connection.execute(
                 """INSERT INTO integration_acceptance_plans
@@ -319,20 +583,10 @@ class IntegrationStore(TaskReviewStore):
         ).fetchone()
         return str(row["source_id"]) if row is not None else None
 
-    def _current_integration_test(
-        self, integration_id: str
-    ) -> IntegrationTestAttempt | None:
-        row = self._connection.execute(
-            """SELECT * FROM integration_test_attempts WHERE integration_id = ?
-               ORDER BY attempt DESC LIMIT 1""",
-            (integration_id,),
-        ).fetchone()
-        return _attempt(row) if row is not None else None
-
     def current_integration_test(
         self, integration_id: str
     ) -> IntegrationTestAttempt | None:
-        return self._current_integration_test(integration_id)
+        return _current_integration_test(self, integration_id)
 
     def load_integration_test_result(
         self, integration_id: str, attempt: int
@@ -379,7 +633,7 @@ class IntegrationStore(TaskReviewStore):
                 raise ValueError(
                     "integration test does not match the fixed integration"
                 )
-            current = self._current_integration_test(record.integration_id)
+            current = _current_integration_test(self, record.integration_id)
             attempt = transitions.reserve_integration_test(current, request)
             self._connection.execute(
                 """INSERT INTO integration_test_attempts (integration_id, attempt, request_payload)
@@ -393,7 +647,7 @@ class IntegrationStore(TaskReviewStore):
     ) -> Disposition:
         with self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
-            current = self._current_integration_test(integration_id)
+            current = _current_integration_test(self, integration_id)
             if current is None:
                 raise ValueError("integration has no reserved test attempt")
             _, disposition = transitions.finish_integration_test(
@@ -421,6 +675,49 @@ class IntegrationStore(TaskReviewStore):
                 raise ValueError("integration test is no longer a matching reservation")
             return disposition
 
+    def _checked_review_payload(
+        self,
+        record: IntegrationRecord,
+        snapshot_id: str,
+        attempt: int,
+        evidence_hash: str,
+    ) -> dict[str, Any]:
+        """Recheck the immutable review and its declaration sources in this write."""
+        raw = thaw_json(self.load_snapshot(snapshot_id))
+        if (
+            not isinstance(raw, dict)
+            or task_execution_hash(raw) != snapshot_id
+            or raw.get("kind") != "executed_integration_review"
+            or raw.get("integration_id") != record.integration_id
+            or type(raw.get("test_attempt")) is not int
+            or raw["test_attempt"] != attempt
+            or not matches_reviewed_inputs(raw, record.members, evidence_hash)
+            or not isinstance(record.result, IntegrationCandidate)
+        ):
+            raise ValueError("integration review differs from the tested integration")
+        source = raw.get("source")
+        if (
+            not isinstance(source, dict)
+            or source.get("repository") != record.repository
+            or source.get("baseline") != record.target_baseline
+            or source.get("candidate") != record.result.commit
+        ):
+            raise ValueError("integration review differs from the frozen candidate")
+        expected = self._read_review_declarations(
+            tuple(
+                (m.task_run_id, m.planning_run_id, m.task_input) for m in record.members
+            )
+        )
+        if ("user_declarations" in raw) != (
+            expected is not None
+        ) or task_execution_json(raw.get("user_declarations")) != task_execution_json(
+            expected
+        ):
+            raise ValueError(
+                "integration review declarations differ from the bound plans"
+            )
+        return raw
+
     def link_integration_review(
         self,
         integration_id: str,
@@ -430,13 +727,19 @@ class IntegrationStore(TaskReviewStore):
         with self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             self._require_unaccepted(integration_id)
-            self._require_current_test(
-                integration_id, link.test_attempt, test_evidence_hash
+            require_current_integration_test(
+                self, integration_id, link.test_attempt, test_evidence_hash
             )
             if self._read_round(link.round_id).snapshot_id != link.snapshot_id:
                 raise ValueError(
                     "integration review round has a different frozen snapshot"
                 )
+            self._checked_review_payload(
+                self.load_integration(integration_id),
+                link.snapshot_id,
+                link.test_attempt,
+                test_evidence_hash,
+            )
             self._connection.execute(
                 "INSERT INTO integration_review_links VALUES (?, ?, ?, ?, ?, ?)",
                 (
@@ -473,33 +776,47 @@ class IntegrationStore(TaskReviewStore):
         value["candidate"] = IntegrationCandidate(**value["candidate"])
         return IntegrationAcceptance(**value)
 
+    def unresolved_behavior(
+        self,
+        integration_id: str,
+        round_id: str,
+        purpose: Literal["history", "decision"] = "history",
+    ) -> BehaviorReview | None:
+        # A new plan can change eligibility, but cannot prevent a user
+        # reading the previous result or supplying its missing evidence.
+        lookup = None
+        if (
+            purpose == "decision"
+            and self.load_integration_acceptance(integration_id) is None
+        ):
+            lookup = self.acceptance_plan
+        return read_unresolved_behavior(
+            self, integration_id, round_id, lookup_plan=lookup
+        )
+
+    def require_resolved_behavior(self, integration_id: str, round_id: str) -> None:
+        pending = self.unresolved_behavior(integration_id, round_id, "decision")
+        if pending is not None:
+            raise UnresolvedBehaviorError(pending.round_id, pending.inherited_from)
+
     def _require_unaccepted(self, integration_id: str) -> None:
         if self.load_integration_acceptance(integration_id) is not None:
             raise ValueError("integration already has an immutable acceptance receipt")
 
-    def _require_current_test(
-        self, integration_id: str, attempt: int, evidence_hash: str
-    ) -> None:
-        current = self._current_integration_test(integration_id)
-        if (
-            current is None
-            or current.number != attempt
-            or current.result is None
-            or current.result.status != "succeeded"
-            or current.result.process_stopped is not True
-            or current.evidence_hash != evidence_hash
-        ):
-            raise ValueError("integration requires the current passed test evidence")
-
-    def _integration_review_checkpoint(self, round_id: str) -> str:
-        checkpoint = self._read_task_rework_checkpoint(round_id)
-        snapshot = self.load_snapshot(checkpoint["review"]["input_snapshot_id"])
-        return task_execution_hash((checkpoint, thaw_json(snapshot)))
-
     def integration_review_checkpoint(self, round_id: str) -> str:
         with self._connection:
             self._connection.execute("BEGIN")
-            return self._integration_review_checkpoint(round_id)
+            return read_integration_review_checkpoint(self, round_id)
+
+    def require_current_review_authority(
+        self, record: IntegrationRecord, link: IntegrationReviewLink
+    ) -> Path:
+        """Recheck mutable prerequisites outside the pinned round, including in a write."""
+        registration = self.acceptance_plan(record.integration_id)
+        if registration is not None:
+            self.require_inherited_probes(record.integration_id, registration["plan"])
+        self.require_confirmation_decisions(record)
+        return integration_review_directory(link)
 
     def accept_integration(
         self, record: IntegrationRecord, receipt: IntegrationAcceptance
@@ -517,8 +834,8 @@ class IntegrationStore(TaskReviewStore):
                 or receipt.candidate != record.result
             ):
                 raise ValueError("acceptance does not identify the fixed integration")
-            self._require_current_test(
-                integration_id, receipt.test_attempt, receipt.test_evidence_hash
+            require_current_integration_test(
+                self, integration_id, receipt.test_attempt, receipt.test_evidence_hash
             )
             reviews = self.integration_reviews(integration_id)
             if not reviews or (
@@ -531,45 +848,49 @@ class IntegrationStore(TaskReviewStore):
                 receipt.snapshot_id,
             ):
                 raise ValueError("acceptance requires the current integration review")
+            raw = self._checked_review_payload(
+                record,
+                receipt.snapshot_id,
+                receipt.test_attempt,
+                receipt.test_evidence_hash,
+            )
+            if behavior_verdict(raw.get("behavior_evidence")) is not True:
+                raise ValueError(
+                    "acceptance requires passing behavior on the current test evidence"
+                )
+            self.require_resolved_behavior(integration_id, receipt.review_round_id)
+            state = self._executed_round(receipt.review_round_id, kind="review")
+            reports = _review_reports(state, raw)
+            # A checkpoint proves identity, not approval. Cross-confirmation cannot
+            # waive a blocker, even when another seat disagrees with it.
+            if state.snapshot_id != receipt.snapshot_id or any(
+                finding["severity"] in BLOCKING_SEVERITIES
+                for report in reports.values()
+                for finding in report["findings"]
+            ):
+                raise ValueError("acceptance requires a ready review")
             if self.acceptance_required(integration_id):
                 active = self.acceptance_plan(integration_id)
-                raw = thaw_json(self.load_snapshot(receipt.snapshot_id))
-                gate = raw.get("acceptance_evidence") if isinstance(raw, dict) else None
+                gate = raw.get("acceptance_evidence")
                 if (
                     not active
                     or not isinstance(gate, dict)
-                    or gate.get("plan") != active["plan"]
+                    or task_execution_json(gate.get("plan"))
+                    != task_execution_json(active["plan"])
+                    or gate.get("plan_sha256") != task_execution_hash(active["plan"])
                     or gate.get("passed") is not True
-                    or (
-                        isinstance(raw, dict)
-                        and "behavior_evidence" in raw
-                        and (
-                            not isinstance(raw["behavior_evidence"], dict)
-                            or raw["behavior_evidence"].get("passed") is not True
-                        )
-                    )
                 ):
                     raise ValueError(
                         "acceptance requires the current registered and verified behavioral criteria"
                     )
-                from multi_agent.adapters.report_validation import validate_report
                 from multi_agent.core.acceptance_assessment import adjudicate
-                from multi_agent.core.state import AttemptStatus
 
-                state = self._read_round(receipt.review_round_id)
                 reviewed = adjudicate(
                     gate,
-                    {
-                        s.config.key: validate_report(
-                            s.attempts[-1].result, acceptance=True
-                        )
-                        for s in state.seats
-                        if s.attempts
-                        and s.attempts[-1].status == AttemptStatus.SUCCEEDED
-                    },
+                    reports,
                     (s.config.key for s in state.seats),
-                    behavior_evidence=cast(dict[str, Any], raw).get(
-                        "behavior_evidence"
+                    behavior_evidence=cast(
+                        dict[str, Any] | None, raw.get("behavior_evidence")
                     ),
                 )
                 if not reviewed["passed"]:
@@ -577,12 +898,13 @@ class IntegrationStore(TaskReviewStore):
                         "acceptance requires independent coverage of each original criterion"
                     )
             if (
-                self._integration_review_checkpoint(receipt.review_round_id)
+                read_integration_review_checkpoint(self, receipt.review_round_id)
                 != receipt.review_checkpoint_hash
             ):
                 raise ValueError(
                     "integration review evidence changed before acceptance"
                 )
+            self.require_current_review_authority(record, reviews[-1])
             self._connection.execute(
                 "INSERT INTO integration_acceptances VALUES (?, ?, ?, ?)",
                 (
@@ -599,18 +921,24 @@ class IntegrationStore(TaskReviewStore):
             >= _REWORK_SCHEMA
         )
 
+    def integration_rework_parent(self, integration_id: str) -> str | None:
+        """The incoming repair survives a later reservation by the same member."""
+        if not self.has_integration_rework():
+            return None
+        row = self._connection.execute(
+            "SELECT source_id FROM integration_reworks WHERE child_id = ?",
+            (integration_id,),
+        ).fetchone()
+        return str(row["source_id"]) if row is not None else None
+
     def integration_ancestry(self, integration_id: str) -> tuple[str, ...]:
         ancestors = [integration_id]
         while True:
             parent = self.integration_parent(ancestors[-1])
             if parent is None:
-                row = self._connection.execute(
-                    "SELECT source_id FROM integration_reworks WHERE child_id = ?",
-                    (ancestors[-1],),
-                ).fetchone()
-                if row is None:
+                parent = self.integration_rework_parent(ancestors[-1])
+                if parent is None:
                     return tuple(ancestors)
-                parent = str(row["source_id"])
             ancestors.append(parent)
 
     def _lineage_rework(self, integration_id: str) -> sqlite3.Row | None:
@@ -623,20 +951,21 @@ class IntegrationStore(TaskReviewStore):
             ).fetchone(),
         )
 
-    def require_current_integration_revision(self, integration_id: str) -> None:
-        root = self.integration_ancestry(integration_id)[-1]
+    def superseding_integration(self, integration_id: str) -> str | None:
+        """A later unfinished repair does not undo a published revision."""
+        ancestors = self.integration_ancestry(integration_id)
         row = self._connection.execute(
             "SELECT child_id FROM integration_reworks WHERE lineage_id=? AND child_id IS NOT NULL ORDER BY rowid DESC LIMIT 1",
-            (root,),
+            (ancestors[-1],),
         ).fetchone()
-        if (
-            row is not None
-            and row["child_id"] is not None
-            and row["child_id"] not in self.integration_ancestry(integration_id)
-        ):
-            raise ValueError(
-                f"integration was superseded by revision {row['child_id']}"
-            )
+        if row is None or row["child_id"] in ancestors:
+            return None
+        return str(row["child_id"])
+
+    def require_current_integration_revision(self, integration_id: str) -> None:
+        superseded = self.superseding_integration(integration_id)
+        if superseded is not None:
+            raise ValueError(f"integration was superseded by revision {superseded}")
 
     def integration_rework(self, integration_id: str) -> dict[str, Any] | None:
         row = self._connection.execute(
@@ -716,7 +1045,6 @@ class IntegrationStore(TaskReviewStore):
     def candidate_confirmed_reviews(self, record: IntegrationRecord) -> tuple[str, ...]:
         if not isinstance(record.result, IntegrationCandidate):
             return ()
-        root = self.integration_ancestry(record.integration_id)[-1]
         rows = self._connection.execute(
             """SELECT i.integration_id, i.round_id FROM integration_review_links i
                JOIN integrations s USING (integration_id)
@@ -724,12 +1052,56 @@ class IntegrationStore(TaskReviewStore):
                WHERE s.repository = ? AND s.candidate_tree = ?
                ORDER BY i.rowid""",
             (record.repository, record.result.tree),
+        ).fetchall()
+        if not rows:
+            return ()
+        root = self.integration_ancestry(record.integration_id)[-1]
+        # Only de-duplicate lookups. Preserve every round in its original order.
+        origins = {record.integration_id: root}
+        for row in rows:
+            identifier = row["integration_id"]
+            if identifier not in origins:
+                origins[identifier] = self.integration_ancestry(identifier)[-1]
+        related = confirmation_roots(
+            self, root, set(origins.values()), self.integration_ancestry
         )
         return tuple(
             str(row["round_id"])
             for row in rows
-            if self.integration_ancestry(row["integration_id"])[-1] == root
+            if origins[row["integration_id"]] in related
         )
+
+    def _executed_round(self, identifier: str, *, kind: str) -> RoundState:
+        state = self._read_round(identifier)
+        require_executed_seats(
+            state,
+            self._read_history(identifier),
+            self.load_execution(identifier),
+            kind=kind,
+        )
+        return state
+
+    def require_confirmation_decisions(self, record: IntegrationRecord) -> None:
+        """Read on the caller's connection, including inside the acceptance transaction."""
+        for review_id in self.candidate_confirmed_reviews(record):
+            confirmation_id = self.confirmation_for(review_id)
+            assert confirmation_id is not None
+            try:
+                review = self._executed_round(review_id, kind="review")
+                confirmation = self._executed_round(
+                    confirmation_id, kind="confirmation"
+                )
+                reports = _review_reports(
+                    review, self.load_snapshot(review.snapshot_id)
+                )
+                if not confirmation_resolved(review, confirmation, reports):
+                    raise ValueError(
+                        f"integration confirmation for {review_id} still requires resolution"
+                    )
+            except ValueError as error:
+                raise UnresolvedConfirmationError(
+                    confirmation_id, str(error)
+                ) from error
 
     def _check_rework_source(
         self, record: IntegrationRecord, request: IntegrationReworkRequest
@@ -741,8 +1113,8 @@ class IntegrationStore(TaskReviewStore):
             or request.integration_id != identifier
         ):
             raise ValueError("rework does not identify the fixed integration")
-        self._require_current_test(
-            identifier, request.test_attempt, request.test_evidence_hash
+        require_current_integration_test(
+            self, identifier, request.test_attempt, request.test_evidence_hash
         )
         links = self.integration_reviews(identifier)
         if not links or (
@@ -751,8 +1123,14 @@ class IntegrationStore(TaskReviewStore):
             links[-1].snapshot_id,
         ) != (request.review_round_id, request.test_attempt, request.snapshot_id):
             raise ValueError("rework requires the current integration review")
+        self._checked_review_payload(
+            record,
+            request.snapshot_id,
+            request.test_attempt,
+            request.test_evidence_hash,
+        )
         if (
-            self._integration_review_checkpoint(request.review_round_id)
+            read_integration_review_checkpoint(self, request.review_round_id)
             != request.review_checkpoint_hash
         ):
             raise ValueError("integration review evidence changed before rework")

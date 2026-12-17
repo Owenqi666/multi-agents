@@ -1,5 +1,6 @@
 """Exercise frozen delegated policy and dependencies through the public CLIs."""
 
+import json
 import sys
 from dataclasses import replace
 
@@ -74,10 +75,12 @@ def _deadlines(task):
     ]
 
 
-def test_one_delegated_leaf_reaches_acceptance_through_normal_reviews(workflow):
+def _tested_stage(workflow, *, additional_writes=None):
     card_id, path = "T-0288", "frontend/status.js"
+    writes = {path: helpers.FIXED_BYTES.hex(), **(additional_writes or {})}
     prefix, stage, claude = _start_stage(
-        workflow, [{"id": card_id, "goal": "Ready the status", "write_scope": [path]}]
+        workflow,
+        [{"id": card_id, "goal": "Ready the status", "write_scope": list(writes)}],
     )
     stage_id = stage["stage_run_id"]
     show = (*prefix, "show", stage_id)
@@ -101,7 +104,7 @@ def test_one_delegated_leaf_reaches_acceptance_through_normal_reviews(workflow):
         "claude",
         "implementation",
         task_hash=reviewed["planning"]["draft_projection"]["card_hash"],
-        writes={path: helpers.FIXED_BYTES.hex()},
+        writes=writes,
     )
     run = helpers.run_arguments(workflow, reviewed["planning_run_id"], program)
     batch = helpers.module_cli("task", "run-batch", *run[2:])
@@ -113,7 +116,6 @@ def test_one_delegated_leaf_reaches_acceptance_through_normal_reviews(workflow):
     assert task["verification"] == "verified"
     assert helpers.successful(*show)["can_integrate"]
     integration = helpers.successful(*prefix, "integrate", stage_id)
-    candidate = integration["candidate"]["commit"]
     assert not helpers.successful(*show)["review_satisfied"]
     test_bin = workflow.base / "bin" / "codex-stage-test"
     test_bin.write_text(
@@ -128,6 +130,13 @@ def test_one_delegated_leaf_reaches_acceptance_through_normal_reviews(workflow):
         "codex": helpers.executable(workflow, "codex", "review"),
         "claude": claude,
     }
+    return prefix, stage_id, integration, tested, test_bin, reviewers
+
+
+def test_one_delegated_leaf_reaches_acceptance_through_normal_reviews(workflow):
+    prefix, stage_id, integration, tested, _, reviewers = _tested_stage(workflow)
+    show = (*prefix, "show", stage_id)
+    candidate = integration["candidate"]["commit"]
     review = helpers.successful(
         *_review_arguments(workflow, integration, reviewers, "stage-review")
     )["review"]
@@ -138,6 +147,471 @@ def test_one_delegated_leaf_reaches_acceptance_through_normal_reviews(workflow):
     )["acceptance"]
     assert accepted["candidate"]["commit"] == tested["candidate"]["commit"] == candidate
     assert accepted["test_evidence_hash"] == tested["evidence_hash"]
+
+
+@pytest.mark.parametrize(
+    "late", [False, True], ids=["repeat", "pending-on-another-branch"]
+)
+def test_reintegrating_the_stage_still_requires_its_missing_check(workflow, late):
+    prefix, stage_id, original, _, runner, reviewers = _tested_stage(workflow)
+    stage = (*prefix, "show", stage_id)
+    path = workflow.base / "observed.json"
+
+    def observe(target, label, passed):
+        path.write_text(
+            json.dumps(
+                {
+                    "candidate": target["candidate"]["commit"],
+                    "probe_sha256": "a" * 64,
+                    "checks": [
+                        {"kind": "behavior", "name": "status", "passed": passed}
+                    ],
+                    "passed": passed,
+                    "exit_code": int(not passed),
+                }
+            )
+        )
+        return helpers.successful(
+            *_review_arguments(workflow, target, reviewers, label),
+            "--no-auto-rework",
+            "--behavior-evidence",
+            path,
+            code=int(not passed),
+        )["review"]
+
+    if late:
+        helpers.git(workflow.repository, "branch", "also", original["target_baseline"])
+    else:
+        failure = observe(original, "failed", False)
+    current = helpers.successful(
+        *prefix, "integrate", stage_id, *(("--target", "also") if late else ())
+    )
+    assert current["integration_id"] != original["integration_id"]
+    assert current["members"] == original["members"]
+    assert current["candidate"]["tree"] == original["candidate"]["tree"]
+    helpers.successful(*_test_arguments(workflow, current, runner, "new-suite"))
+    ordinary = helpers.successful(
+        *_review_arguments(workflow, current, reviewers, "ordinary"),
+        "--no-auto-rework",
+        code=0 if late else 1,
+    )["review"]
+    assert ordinary["assessment"]["status"] == "ready"
+    if late:
+        assert ordinary["current_eligible"]
+        failure = observe(original, "failed", False)
+
+    blocked = helpers.successful(*stage)
+    assert blocked["tests_passed"] and not blocked["review_satisfied"]
+    review = blocked["integration"]["evidence"]["reviews"][-1]
+    assert review["unresolved_behavior_integration_id"] == original["integration_id"]
+    assert review["unresolved_behavior_round_id"] == failure["round_id"]
+    assert not review["current_eligible"] and review.get("behavior_evidence") is None
+    refused = helpers.module_cli(
+        *_arguments(workflow, "accept", current, "--review", ordinary["round_id"])
+    )
+    assert refused.returncode == 2 and failure["round_id"] in refused.stderr
+    fresh = observe(current, "remeasured", True)
+    assert fresh["current_eligible"] and helpers.successful(*stage)["review_satisfied"]
+    accepted = helpers.successful(
+        *_arguments(workflow, "accept", current, "--review", fresh["round_id"])
+    )["acceptance"]
+    assert accepted["candidate"] == current["candidate"]
+    assert accepted["review_round_id"] == fresh["round_id"]
+
+
+@pytest.mark.parametrize("timing", ["before", "reviewed", "accepted"])
+def test_repeated_stage_keeps_an_unresolved_cross_confirmation(workflow, timing):
+    from test_integration_cli import show
+    from test_integration_evidence_binding import _stage_proofs
+    from test_integration_lineage_eligibility import _assert_blocked, _receipt
+
+    prefix, stage_id, original, _, runner, reviewers = _tested_stage(workflow)
+    reviewers["claude"] = helpers.executable(workflow, "claude", "review")
+    blocker = helpers.blocking_report()
+    blocker["findings"][0]["quote"] = helpers.FIXED_BYTES.decode().strip()
+    helpers.configure(reviewers["codex"], report=blocker)
+    review = helpers.successful(
+        *_review_arguments(workflow, original, reviewers, "original", dual=True),
+        "--no-auto-rework",
+        code=1,
+    )["review"]
+    helpers.configure(reviewers["codex"], report={"summary": "Ready", "findings": []})
+    repeat = helpers.successful(*prefix, "integrate", stage_id)
+    assert repeat["integration_id"] != original["integration_id"]
+    assert repeat["candidate"]["tree"] == original["candidate"]["tree"]
+    helpers.successful(*_test_arguments(workflow, repeat, runner, "repeat-test"))
+    if timing != "before":
+        ready = helpers.successful(
+            *_review_arguments(workflow, repeat, reviewers, "early")
+        )["review"]
+        pinned = _receipt(workflow, repeat)
+    if timing == "accepted":
+        receipt = helpers.successful(
+            *_arguments(workflow, "accept", repeat, "--review", ready["round_id"])
+        )["acceptance"]
+        assert _stage_proofs(workflow, repeat) == (True, True, True)
+    _dispute(workflow, original, reviewers, review)
+    if timing == "accepted":
+        assert show(workflow, repeat)["acceptance"] == receipt
+        assert _stage_proofs(workflow, repeat) == (False, False, False)
+        return
+    if timing == "reviewed":
+        _assert_blocked(workflow, repeat, pinned)
+        assert not helpers.successful(*prefix, "show", stage_id)["review_satisfied"]
+    fresh = helpers.module_cli(*_review_arguments(workflow, repeat, reviewers, "fresh"))
+    assert fresh.returncode == 2 and review["round_id"] in fresh.stderr
+
+
+@pytest.mark.parametrize("converge", [False, True])
+def test_rebased_stage_repetitions_recheck_outstanding_work_at_acceptance(
+    workflow, converge
+):
+    from test_integration_lineage_eligibility import (
+        _assert_blocked,
+        _observe_status,
+        _receipt,
+    )
+
+    prefix, stage_id, first, _, runner, reviewers = _tested_stage(workflow)
+    other = helpers.successful(*prefix, "integrate", stage_id)
+    repo = workflow.repository
+
+    def advance(base):
+        marker = helpers.git(
+            repo, "commit-tree", base + "^{tree}", "-p", base, "-m", "Marker"
+        )
+        helpers.git(repo, "update-ref", first["target_ref"], marker, base)
+
+    def rebase(item):
+        child = helpers.successful(*_arguments(workflow, "rebase", item))
+        assert child["rebased_from"] == item["integration_id"]
+        assert child["candidate"]["tree"] == first["candidate"]["tree"]
+        return child
+
+    def fail(item):
+        review = helpers.successful(
+            *_observe_status(workflow, item, reviewers, "failed", False), code=1
+        )["review"]
+        assert not review["current_eligible"]
+
+    advance(first["target_baseline"])
+    a = rebase(first)
+    helpers.successful(*_test_arguments(workflow, a, runner, "first-test"))
+    if converge:
+        fail(a)
+        advance(a["target_baseline"])
+    b = rebase(other)
+    helpers.successful(*_test_arguments(workflow, b, runner, "second-test"))
+    approval = helpers.successful(
+        *_review_arguments(workflow, b, reviewers, "ordinary"),
+        "--no-auto-rework",
+    )["review"]
+    assert approval["current_eligible"]
+    pinned = _receipt(workflow, b)
+    if converge:
+        # This path skipped A's intermediate baseline. Repeating A on B's
+        # baseline brings the earlier unresolved measurement into scope.
+        joined = rebase(a)
+        assert joined["target_baseline"] == b["target_baseline"]
+        helpers.successful(*_test_arguments(workflow, joined, runner, "joined-test"))
+    else:
+        assert a["target_baseline"] == b["target_baseline"]
+        fail(a)
+    _assert_blocked(workflow, b, pinned)
+    fresh = helpers.successful(
+        *_observe_status(workflow, b, reviewers, "retested", True)
+    )["review"]
+    assert fresh["current_eligible"] and fresh["round_id"] != approval["round_id"]
+
+
+def _split_repair_paths(workflow):
+    from test_integration_cli import create_args
+
+    repo = workflow.repository
+    git = helpers.git
+    git(repo, "branch", "other", workflow.baseline)
+    git(repo, "commit", "--allow-empty", "-qm", "Stage baseline")
+    base = workflow.baseline = git(repo, "rev-parse", "HEAD")
+    head = git(repo, "commit-tree", base + "^{tree}", "-p", base, "-m", "Advance")
+    banner = "frontend/banner.js"
+    prefix, sid, original, _, binary, reviewers = _tested_stage(
+        workflow, additional_writes={banner: b'export const banner = "draft";\n'.hex()}
+    )
+    other = helpers.successful(
+        *create_args(workflow, *original["members"])[:-1], "other"
+    )
+    helpers.configure(
+        workflow.base / "bin/claude-workflow-implementation",
+        writes={banner: b'export const banner = "READY";\n'.hex()},
+    )
+
+    def rebase(item, commit=head):
+        git(repo, "update-ref", item["target_ref"], commit, item["target_baseline"])
+        return helpers.successful(*_arguments(workflow, "rebase", item))
+
+    def repair(item, name):
+        helpers.successful(*_test_arguments(workflow, item, binary, name + "-test"))
+        blocker = helpers.blocking_report()
+        blocker["findings"][0].update(
+            path=banner, quote='export const banner = "draft";'
+        )
+        helpers.configure(reviewers["codex"], report=blocker)
+        review = helpers.successful(
+            *_review_arguments(workflow, item, reviewers, name),
+            "--no-auto-rework",
+            code=1,
+        )["review"]
+        return helpers.successful(
+            *_arguments(workflow, "rework", item, "--review", review["round_id"]),
+            "--defer-verification",
+        )["revision"]
+
+    # At the stage baseline these had different trees. Their first exact
+    # match is on the new baseline, after opposite orders of operations.
+    first = rebase(repair(other, "early"), base)
+    assert (
+        helpers.successful(*prefix, "show", sid)["integration"]["integration_id"]
+        == first["integration_id"]
+    )
+    assert original["candidate"]["tree"] != first["candidate"]["tree"]
+    return original, first, rebase, repair, binary, reviewers
+
+
+def test_repair_and_rebase_order_cannot_hide_a_repeated_stage(workflow):
+    from test_integration_lineage_eligibility import _observe_status
+
+    from multi_agent.store.integration_store import IntegrationStore
+    from multi_agent.store.stage_behavior import stage_peers
+
+    original, first, rebase, repair, binary, reviewers = _split_repair_paths(workflow)
+    left = rebase(first)
+    right = repair(rebase(original), "late")
+    assert left["members"] == right["members"]
+    assert left["candidate"]["tree"] == right["candidate"]["tree"]
+    helpers.successful(*_test_arguments(workflow, left, binary, "left-test"))
+    helpers.configure(reviewers["codex"], report={"summary": "Ready", "findings": []})
+    prior = helpers.successful(
+        *_observe_status(workflow, left, reviewers, "failure", False), code=1
+    )["review"]
+    fresh = helpers.successful(
+        *_review_arguments(workflow, right, reviewers, "ordinary"), code=1
+    )["review"]
+    assert not fresh["current_eligible"]
+    assert fresh["unresolved_behavior_round_id"] == prior["round_id"]
+    with IntegrationStore.open_readonly(workflow.database) as store:
+        for a, b in ((left, right), (right, left)):
+            assert a["integration_id"] in stage_peers(store, b["integration_id"])
+
+
+def _dispute(workflow, original, reviewers, review):
+    helpers.configure(
+        reviewers["claude"],
+        report={
+            "summary": "Disputed",
+            "confirmations": [
+                {
+                    "target_seat": "seat-1",
+                    "finding_id": "status-blocker",
+                    "decision": "disagree",
+                    "reason": "The submitted value matches the card.",
+                }
+            ],
+        },
+    )
+    confirmed = helpers.successful(
+        *_arguments(workflow, "confirm", original, "--review", review["round_id"]),
+        code=1,
+    )
+    assert (
+        "blocking_confirmation_unresolved"
+        in confirmed["review"]["assessment"]["reasons"]
+    )
+
+
+def test_new_dependency_rechecks_a_match_after_acceptance(workflow):
+    from pathlib import Path
+
+    from test_integration_cli import show
+    from test_integration_evidence_binding import _stage_proofs
+
+    original, first, rebase, repair, binary, reviewers = _split_repair_paths(workflow)
+    tested = helpers.successful(
+        *_test_arguments(workflow, first, binary, "before-match")
+    )["test"]
+    helpers.configure(reviewers["codex"], report={"summary": "Ready", "findings": []})
+    approved = helpers.successful(
+        *_review_arguments(workflow, first, reviewers, "early-approval")
+    )["review"]
+    receipt = helpers.successful(
+        *_arguments(workflow, "accept", first, "--review", approved["round_id"])
+    )["acceptance"]
+    assert _stage_proofs(workflow, first) == (True, True, True)
+
+    def handoff():
+        from test_web_workspace import _request, _serve
+
+        with _serve(workflow.repository, workflow.base, {}) as service:
+            status, result = _request(
+                service, "GET", f"/api/integrations/{first['integration_id']}/delivery"
+            )
+        assert status == 200 and result["receipt"] == receipt
+        return result["markdown"]
+
+    def without_test_log(pending):
+        from test_web_workspace import _request, _serve
+
+        manifest = Path(tested["result"]["commands"][0]["manifest_path"])
+        moved = manifest.with_name("unavailable")
+        manifest.rename(moved)
+        try:
+            cli = show(workflow, first)
+            with _serve(workflow.repository, workflow.base, {}) as service:
+                status, resource = _request(
+                    service,
+                    "GET",
+                    f"/api/resources/integration/{first['integration_id']}",
+                )
+            assert status == 200
+            for view in (cli, resource["data"]):
+                assert view["test_evidence_verification"] == "unverified"
+                assert view["acceptance"] == receipt and not view["current_eligible"]
+                assert view.get("unresolved_confirmation_round_id") == pending
+        finally:
+            moved.rename(manifest)
+        assert show(workflow, first).get("unresolved_confirmation_round_id") == pending
+
+    assert "通过的审核轮" in handoff()
+    without_test_log(None)
+    right = repair(rebase(original), "late")
+    reviewers["claude"] = helpers.executable(workflow, "claude", "review")
+    report = helpers.blocking_report()
+    report["findings"][0]["quote"] = helpers.FIXED_BYTES.decode().strip()
+    helpers.configure(reviewers["codex"], report=report)
+    review = helpers.successful(
+        *_review_arguments(workflow, right, reviewers, "later", dual=True),
+        "--no-auto-rework",
+        code=1,
+    )["review"]
+    _dispute(workflow, right, reviewers, review)
+    # Same tree, but these two histories have never shared the same
+    # baseline and files at the same time. The original remains usable.
+    assert first["candidate"]["tree"] == right["candidate"]["tree"]
+    assert _stage_proofs(workflow, first) == (True, True, True)
+
+    left = rebase(first)
+    assert left["target_baseline"] == right["target_baseline"]
+    assert left["candidate"]["tree"] == right["candidate"]["tree"]
+    accepted = show(workflow, first)
+    assert accepted["acceptance"] == receipt
+    assert _stage_proofs(workflow, first) == (False, False, False)
+    child = show(workflow, right)["reviews"][-1]["confirmation_round_id"]
+    assert child and accepted["unresolved_confirmation_round_id"] == child
+    warning = handoff()
+    assert child in warning and "交叉确认" in warning
+    assert "通过的审核轮" not in warning and "后续阶段" in warning
+    assert receipt["review_round_id"] in warning
+    without_test_log(child)
+
+
+def test_repeated_stage_rechecks_the_original_files_after_a_temporary_change(workflow):
+    from test_integration_lineage_eligibility import _observe_status
+
+    prefix, stage_id, first, _, runner, reviewers = _tested_stage(workflow)
+    other = helpers.successful(*prefix, "integrate", stage_id)
+    repo = workflow.repository
+
+    def rebuild(item):
+        return helpers.successful(*_arguments(workflow, "rebase", item))
+
+    def advance():
+        helpers.git(repo, "update-ref", first["target_ref"], "HEAD")
+
+    helpers.git(repo, "commit", "--allow-empty", "-qm", "Advance the target")
+    advance()
+    earlier = rebuild(first)
+    helpers.successful(*_test_arguments(workflow, earlier, runner, "first-test"))
+    failed = helpers.successful(
+        *_observe_status(workflow, earlier, reviewers, "failed", False), code=1
+    )["review"]
+
+    # The two paths meet only on a different tree.
+    (repo / "note").write_text("Temporary note.\n")
+    helpers.git(repo, "add", "note")
+    helpers.git(repo, "commit", "-qm", "Add note")
+    advance()
+    left, right = rebuild(earlier), rebuild(other)
+    assert left["target_baseline"] == right["target_baseline"]
+    assert (
+        left["candidate"]["tree"]
+        == right["candidate"]["tree"]
+        != earlier["candidate"]["tree"]
+    )
+    helpers.git(repo, "revert", "--no-edit", "HEAD")
+    advance()
+    restored = rebuild(right)
+    assert restored["candidate"]["tree"] == earlier["candidate"]["tree"]
+    helpers.successful(*_test_arguments(workflow, restored, runner, "restored-test"))
+    review = helpers.successful(
+        *_review_arguments(workflow, restored, reviewers, "ordinary"),
+        "--no-auto-rework",
+        code=1,
+    )["review"]
+    assert review["unresolved_behavior_integration_id"] == earlier["integration_id"]
+    assert review["unresolved_behavior_round_id"] == failed["round_id"]
+
+
+def test_rebasing_a_repeated_stage_keeps_explicit_probe_requirements(workflow):
+    from test_integration_cli import create_args, show
+    from test_integration_lineage_eligibility import (
+        _assert_blocked,
+        _receipt,
+        _register,
+    )
+
+    from multi_agent.store.integration_store import IntegrationStore
+
+    prefix, stage_id, source, _, runner, reviewers = _tested_stage(workflow)
+    repo = workflow.repository
+    helpers.git(repo, "branch", "also", source["target_baseline"])
+    repeated = helpers.successful(*prefix, "integrate", stage_id, "--target", "also")
+    (repo / "note").write_text("A new file on the target.\n")
+    helpers.git(repo, "add", "note")
+    helpers.git(repo, "commit", "-qm", "Advance the target")
+    advanced = helpers.git(repo, "rev-parse", "HEAD")
+    helpers.git(
+        repo, "update-ref", repeated["target_ref"], advanced, source["target_baseline"]
+    )
+    child = helpers.successful(*_arguments(workflow, "rebase", repeated))
+    assert child["candidate"]["tree"] != source["candidate"]["tree"]
+    helpers.successful(*_test_arguments(workflow, child, runner, "rebuilt"))
+    approval = helpers.successful(
+        *_review_arguments(workflow, child, reviewers, "prior"),
+        "--no-auto-rework",
+    )["review"]
+    assert approval["current_eligible"]
+    pinned = _receipt(workflow, child)
+
+    _register(workflow, source, {"scenarios": [], "rows": []})
+    prior = show(workflow, child)["reviews"][-1]
+    assert not prior["current_eligible"]
+    assert any("register-acceptance" in note for note in prior["source_errors"])
+
+    probe = "e" * 64
+    _register(
+        workflow, source, {"scenarios": [], "rows": [], "required_probes": [probe]}
+    )
+    _assert_blocked(workflow, child, pinned)
+    latest = show(workflow, child)["reviews"][-1]
+    assert any(probe in message for message in latest["source_errors"])
+
+    # Same tasks on another baseline, without an explicit rebase from the stage.
+    separate = helpers.successful(*create_args(workflow, *source["members"]))
+    assert separate["target_baseline"] == child["target_baseline"]
+    assert separate["candidate"]["tree"] == child["candidate"]["tree"]
+    with IntegrationStore.open_readonly(workflow.database) as store:
+        assert not store.acceptance_required(separate["integration_id"])
+        assert store.inherited_acceptance_probes(repeated["integration_id"]) == [probe]
+        assert store.inherited_acceptance_probes(child["integration_id"]) == [probe]
 
 
 @pytest.mark.parametrize("topology", ["three-tier", "two-tier"])

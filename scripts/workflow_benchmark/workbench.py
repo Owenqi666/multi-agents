@@ -12,14 +12,13 @@ from pathlib import Path
 
 from cohort import git, save
 
+from multi_agent.core.model_policy import FLAGSHIP
+from multi_agent.core.review_input import behavior_verdict
+from multi_agent.core.task_execution import task_execution_json
+
 if __name__ == "__main__":
     sys.modules["workbench"] = sys.modules[__name__]
 
-FABLE = ["claude", "claude-fable-5-2", "high"]
-SOL = ["codex", "gpt-6.2-sol", "high"]
-OPUS = ["claude", "claude-opus-5-5", "high"]
-SONNET = ["claude-code", "claude-sonnet-5-5", "high"]
-TERRA = ["codex", "gpt-6.1-terra", "high"]
 CLARIFICATION = "请依据原题和可见仓库自行判断"
 SCRATCH_STAGE = "[stage-scratch]"
 STAGE_INSTRUCTION = (
@@ -196,7 +195,7 @@ def empty_split_with_budget(stage):
     return (
         draft["status"] == "succeeded"
         and draft["result"] == {"cards": []}
-        and planning["budget"][SOL[0]]["remaining"] > 0
+        and planning["budget"]["draft"]["remaining"] > 0
     )
 
 
@@ -226,8 +225,8 @@ def rejected_card_with_budget(leaf):
     return (
         review["status"] == "succeeded"
         and review["result"]["decision"] == "needs_revision"
-        and planning["budget"][SOL[0]]["remaining"] > 0
-        and planning["budget"][OPUS[0]]["remaining"] > 0
+        and planning["budget"]["draft"]["remaining"] > 0
+        and planning["budget"]["review"]["remaining"] > 0
     )
 
 
@@ -268,7 +267,7 @@ class Workbench:
         self.repo = Path(job["repo"]).resolve(strict=True)
         self.db = ["--database", self.data / "reviews.sqlite3"]
         self.registry = [*self.db, "--repository", self.repo]
-        self.bins = ["--codex-bin", job["codex_bin"], "--claude-bin", job["claude_bin"]]
+        self.bins = ["--codex-bin", job["codex_bin"]]
         self.stages = []
         self.calls = []
         self.call_offset = (
@@ -285,6 +284,7 @@ class Workbench:
         )
         self.env = os.environ.copy()
         for key in (
+            "MULTI_AGENT_PROFILE",
             "PYTHONPATH",
             "PYTHONHOME",
             "OPENAI_API_KEY",
@@ -390,16 +390,16 @@ class Workbench:
             "consult",
             *inputs,
             "--advisor",
-            *FABLE,
+            *FLAGSHIP,
             *self.bins,
             *self.limits(),
         )
-        require(advice["status"] == "succeeded", "Fable advice unavailable")
+        require(advice["status"] == "succeeded", "Planning advice unavailable")
         draft = advice["draft"]
         confirmed = self.root / "confirmed.txt"
         text = (
             self.job["problem_statement"]
-            + "\n\n[Fable planning advice]\n"
+            + "\n\n[Planning advice]\n"
             + json.dumps(draft, ensure_ascii=False, indent=2)
             + "\n\n[Scope rule]\nThe original problem statement controls in case of conflict.\n"
             + STAGE_INSTRUCTION
@@ -425,11 +425,11 @@ class Workbench:
             "plan",
             goal["goal_id"],
             "--planner",
-            *FABLE,
+            *FLAGSHIP,
             *self.bins,
             *self.limits(),
         )
-        require(plan["status"] == "succeeded", "Fable plan unavailable")
+        require(plan["status"] == "succeeded", "Project plan unavailable")
         stages = ordered(plan["document"]["stages"], "stage_id")
         self.plan = {"plan_id": plan["plan_id"], "expected_stages": stages}
         candidate = base
@@ -544,11 +544,12 @@ class Workbench:
                     "review-scratch",
                     entry["stage_run_id"],
                     "--seat",
-                    *TERRA,
+                    *FLAGSHIP,
                 )
                 require(
-                    stored == entry["scratch_acceptance"]
-                    and stored["verified"]
+                    task_execution_json(stored)
+                    == task_execution_json(entry["scratch_acceptance"])
+                    and stored["verified"] is True
                     and stored["baseline"] == previous
                     and entry["baseline"] == previous,
                     "scratch acceptance changed",
@@ -562,6 +563,8 @@ class Workbench:
         return previous
 
     def read_code_acceptance(self, entry, baseline):
+        from workbench_behavior import observation_packet
+
         stored = self.cli(
             "read-acceptance",
             "integration",
@@ -576,45 +579,56 @@ class Workbench:
         accepted = stored["acceptance"]
         require(
             accepted
-            and accepted == entry["acceptance"]
+            and task_execution_json(accepted)
+            == task_execution_json(entry["acceptance"])
             and stored["verification"] == "verified"
             and entry["baseline"] == baseline == accepted["target_baseline"],
             "final acceptance ledger mismatch",
+        )
+        reviewed = next(
+            (
+                r
+                for r in stored.get("reviews", ())
+                if r.get("round_id")
+                and r["round_id"] == accepted.get("review_round_id")
+            ),
+            {},
+        )
+        require(
+            reviewed.get("verification") == "verified"
+            and behavior_verdict(reviewed.get("behavior_evidence")) is True,
+            "final acceptance lacks a verified review and consistent behavior evidence",
         )
         receipts = entry.get("behavior_checks", []) + [
             item["after"]
             for item in entry.get("current_repairs", [])
             if "after" in item
         ]
+        candidate = accepted["candidate"]["commit"]
+        matched = None
         if receipts:
-            reviewed = next(
-                (
-                    r
-                    for r in stored["reviews"]
-                    if r["round_id"] == accepted["review_round_id"]
-                ),
-                {},
+            signed = reviewed.get("behavior_evidence")
+            require(
+                isinstance(signed, dict) and signed.get("candidate") == candidate,
+                "final review lacks a candidate-bound behavior observation",
             )
             for observation in reversed(receipts):
                 if (
-                    observation["candidate"] != accepted["candidate"]["commit"]
-                    or not observation["passed"]
+                    observation["candidate"] != candidate
+                    or observation["passed"] is not True
                 ):
                     continue
-                body = Path(observation["path"]).read_bytes()
-                require(
-                    hashlib.sha256(body).hexdigest() == observation["sha256"],
-                    "frozen behavior observation changed",
-                )
-                if reviewed.get("behavior_evidence") == json.loads(body):
-                    entry["reviewed_behavior"] = observation
+                packet = observation_packet(observation)
+                if task_execution_json(signed) == task_execution_json(packet):
+                    matched = observation
                     break
             else:
                 raise ValueError(
                     "final review did not retain a passing candidate-bound behavior observation"
                 )
-        candidate = accepted["candidate"]["commit"]
         self.verify_ancestor(baseline, candidate)
+        if matched is not None:
+            entry["reviewed_behavior"] = matched
         return candidate
 
     def stage(self, plan_id, entry):
@@ -629,7 +643,7 @@ class Workbench:
             "--mode",
             "delegate",
             "--topology",
-            "three-tier",
+            "two-tier",
             *(["--stage-scratch"] if entry.get("scratch") else []),
             *(
                 ["--continue-member", entry["continued_source"]]
@@ -637,9 +651,9 @@ class Workbench:
                 else []
             ),
             "--splitter",
-            *SOL,
+            *FLAGSHIP,
             "--card-review",
-            *OPUS,
+            *FLAGSHIP,
             "--baseline",
             baseline,
             *self.bins,
@@ -743,7 +757,7 @@ class Workbench:
                 run,
                 card,
                 "--implementation",
-                *SONNET,
+                *FLAGSHIP,
                 *(
                     ["--review-only"]
                     if entry.get("scratch") or restricted is not None or continued
@@ -795,7 +809,7 @@ class Workbench:
                     run,
                     card,
                     "--implementation",
-                    *SONNET,
+                    *FLAGSHIP,
                     "--implementation-template",
                     "auto",
                     *args,
@@ -851,7 +865,7 @@ class Workbench:
                     run,
                     card,
                     "--implementation",
-                    *SONNET,
+                    *FLAGSHIP,
                     "--scratch-contract",
                     path,
                 )
@@ -867,9 +881,10 @@ class Workbench:
                     and delivery["card_id"] == card
                     and delivery["baseline"] == baseline
                     and not leaf["candidate"]
-                    and [reviewer[k] for k in ("provider", "model", "effort")] == OPUS
+                    and [reviewer[k] for k in ("provider", "model", "effort")]
+                    == list(FLAGSHIP)
                     and [executor[k] for k in ("provider", "model", "effort")]
-                    == ["claude", *SONNET[1:]],
+                    == list(FLAGSHIP),
                     f"scratch leaf {card} did not deliver its exact reviewed artifact",
                 )
                 entry["leaves"].append(
@@ -892,19 +907,21 @@ class Workbench:
             dispatch = attempts[0]["request"]
             choice = dispatch["decision"]["choice"]
             require(
-                [choice["provider"], choice["model"], choice["effort"]] == SONNET,
+                [choice["provider"], choice["model"], choice["effort"]]
+                == list(FLAGSHIP),
                 "unregistered implementation seat",
             )
             reviewer = leaf["planning"]["attempts"]["review"][-1]["request"]["request"]
             require(
-                [reviewer["provider"], reviewer["model"], reviewer["effort"]] == OPUS,
+                [reviewer["provider"], reviewer["model"], reviewer["effort"]]
+                == list(FLAGSHIP),
                 "unregistered card review seat",
             )
             selection = dispatch["template_selection"]
             require(
                 selection["request"] == "auto"
                 and selection["source_kind"] == "delegated"
-                and selection["planner_model"] == SOL[1],
+                and selection["planner_model"] == FLAGSHIP[1],
                 "leaf handoff was not selected automatically",
             )
             leaf_base = leaf["candidate"]
@@ -927,10 +944,10 @@ class Workbench:
                 "review-scratch",
                 run,
                 "--seat",
-                *TERRA,
+                *FLAGSHIP,
             )
             require(
-                accepted["verified"]
+                accepted["verified"] is True
                 and accepted["baseline"] == baseline
                 and accepted["stage_run_id"] == run
                 and accepted["plan_id"] == plan_id,
@@ -978,7 +995,7 @@ class Workbench:
             prepare_stage_acceptance,
         )
         from workbench_behavior import (
-            bind_accepted_probe,
+            accept_stage,
             cumulative_probe,
             frozen_probe,
         )
@@ -1000,7 +1017,7 @@ class Workbench:
             "--directory",
             self.data / f"review-{run}",
             "--seat",
-            *TERRA,
+            *FLAGSHIP,
             "--test-attempt",
             str(test["attempt"]),
             "--require-acceptance-evidence",
@@ -1034,26 +1051,18 @@ class Workbench:
             [s["provider"], s["requested_model"], s["requested_effort"]]
             for s in review["seats"]
         ]
-        require(seats == [TERRA], "unregistered integration review seat")
-        accepted = self.cli(
-            "accept",
-            "integration",
-            "accept",
+        require(seats == [list(FLAGSHIP)], "unregistered integration review seat")
+        accept_stage(
+            self,
+            entry,
             iid,
-            *self.registry,
-            "--review",
-            review["round_id"],
-        )["acceptance"]
-        require(
-            accepted["target_baseline"] == baseline
-            and accepted["candidate"]["commit"] == candidate
-            and accepted["review_round_id"] == review["round_id"]
-            and accepted["test_evidence_hash"] == test["evidence_hash"],
-            "accepted coordinates differ",
+            candidate,
+            test,
+            review,
+            combined,
+            observation,
+            label="accept",
         )
-        entry.update(integration_id=iid, acceptance=accepted)
-        if observation:
-            bind_accepted_probe(entry, combined, observation, reviewed=review)
         return candidate
 
 

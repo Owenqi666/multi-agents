@@ -15,8 +15,12 @@ from test_integration_verification_cli import (
     _review_arguments,
     _test_arguments,
 )
+from test_web_project_flow import _get
+from test_web_workspace import _serve
 
+from multi_agent.cli.project_integration import view_delegated_integration
 from multi_agent.core.review_input import repair_finding_hash
+from multi_agent.store.integration_store import IntegrationStore
 
 workflow = cli.workflow
 
@@ -69,6 +73,7 @@ def status_probe(directory):
 def test_second_repair_stays_on_original_member_and_keeps_old_receipts(
     workflow, monkeypatch
 ):
+    workflow.database = workflow.base / "reviews.sqlite3"
     test_bin = fixtures._structural_suite(workflow)
     members, writer, task_hash = fixtures._parallel_members(workflow)
     parent = cli.successful(*create_args(workflow, *members))
@@ -116,10 +121,12 @@ def test_second_repair_stays_on_original_member_and_keeps_old_receipts(
     from workbench_recovery import review_evidence
 
     actor = firstwork["rework"]["request"]["requested_actor"]["decision"]["choice"]
+    # Reopen the historical synthetic actor without changing the production default.
     monkeypatch.setattr(
-        repair, "SONNET", [actor[k] for k in ("provider", "model", "effort")]
+        repair,
+        "REGISTERED_EXECUTOR",
+        tuple(actor[k] for k in ("provider", "model", "effort")),
     )
-    monkeypatch.setattr(repair, "TERRA", ["codex", "model-1", "high"])
 
     probe = status_probe(workflow.base)
     test = firstwork["retest"]["test"]
@@ -143,6 +150,7 @@ def test_second_repair_stays_on_original_member_and_keeps_old_receipts(
             "behavior_probe": probe,
         }
     )
+    bench.env["MULTI_AGENT_PROFILE"] = "legacy-v1"
     bench.data = workflow.base
     bench.db = ["--database", workflow.database]
     bench.registry = [*bench.db, "--repository", bench.repo]
@@ -196,6 +204,51 @@ def test_second_repair_stays_on_original_member_and_keeps_old_receipts(
     refusal = cli.successful(*args[:-1], control_only["path"], code=1)["rework"]
     assert "finding-bound" in refusal["reason"]
     assert cli.records(wire) == prior_calls
+
+    # The component has a genuine counterexample and independent control, but
+    # neither one was observed by the parent receipt.
+    embedded = {
+        **stage_packet,
+        "probe_sha256": "d" * 64,
+        "finding_source_sha256": binding,
+        "repair_obligations": {
+            "findings": {finding["id"]: ["exported-status"]},
+            "controls": ["sibling-content"],
+        },
+    }
+    hidden = workflow.base / "unowned-rows.json"
+    hidden.write_text(
+        json.dumps(
+            {
+                **stage_packet,
+                "checks": [{**stage_packet["checks"][0], "name": "unrelated"}],
+                "component_evidence": [embedded],
+            }
+        )
+    )
+    refusal = cli.successful(*args[:-1], hidden, code=1)["rework"]
+    assert refusal["status"] == "user_decision"
+    assert "absent from its parent" in refusal["reason"]
+    assert cli.records(wire) == prior_calls
+
+    # A correctly bound control still needs the command output it claims.
+    stale = workflow.base / "other-suite.json"
+    target, control = stage_packet["checks"]
+    stale.write_text(
+        json.dumps(
+            {
+                **embedded,
+                "checks": [
+                    target,
+                    {**control, "observation": {"command_stdout_sha256": "0" * 64}},
+                ],
+            }
+        )
+    )
+    refusal = cli.successful(*args[:-1], stale, code=1)["rework"]
+    assert cli.records(wire) == prior_calls
+    assert refusal["status"] == "user_decision"
+    assert "current test commands" in refusal["reason"]
     original = show(workflow, middle)
     assert original["rework"]["rework_id"] == firstwork["rework"]["rework_id"]
     archived = next(
@@ -283,3 +336,38 @@ def test_second_repair_stays_on_original_member_and_keeps_old_receipts(
     assert observed["host_behavior_observation"] == supplied
     assert observed["repair_checks"] == supplied["checks"]
     assert bench.read_code_acceptance(entry, entry["baseline"]) == result
+
+    # The middle revision has both an incoming and an outgoing repair. The
+    # stage embeds the newest revision and the timeline fetches its parent.
+    root_id = parent["integration_id"]
+    middle_id = middle["integration_id"]
+    final_id = carry["revision"]["integration_id"]
+    with IntegrationStore.open_readonly(workflow.database) as store:
+        assert store.integration_ancestry(final_id) == (final_id, middle_id, root_id)
+        record = store.load_integration(root_id)
+    coordinates = tuple(
+        (item.task_run_id, item.attempt, item.delivery.candidate)
+        for item in record.members
+    )
+    stage = view_delegated_integration(
+        workflow.database, Path(record.repository), record.target_baseline, coordinates
+    )
+    assert stage is not None and stage["integration_id"] == final_id
+    assert stage["candidate"] == result
+    receipt = stage["evidence"]["acceptance"]
+    assert receipt["review_round_id"] == entry["acceptance"]["review_round_id"]
+    with _serve(workflow.repository, workflow.base, {}) as api:
+        url = f"resources/integration/{middle_id}?history=1"
+        history = _get(api, url)["data"]
+        delta = _get(api, f"diffs/integration/{middle_id}?against=parent")
+    assert history["rework"]["source_id"] == middle_id
+    assert history["rework"]["child_id"] == final_id
+    assert history["rework"]["request"]["review_round_id"] == second["round_id"]
+    assert history["superseded_by"] == final_id and not history["current_eligible"]
+    assert delta["parent_candidate"] == cand, delta
+    assert delta["candidate"] == m
+    assert '-export const status = "draft";' in delta["diff"]
+    assert '+export const status = "waiting";' in delta["diff"]
+    assert "frontend/other.js" not in delta["diff"]
+    assert history["rework_parent_id"] == root_id
+    assert stage["evidence"]["rework_parent_id"] == middle_id

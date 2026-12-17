@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from multi_agent.core.events import Error
+from multi_agent.core.model_policy import MODEL_TIMEOUT
 from multi_agent.core.workspaces import WorkspaceRecord
 
 from .base import Permission, SessionConfig, SessionHandle
@@ -35,7 +36,7 @@ class ImplementationRuntimeAdapter(RuntimeAdapter):
         *,
         workspace: WorkspaceRecord,
         executable: str | None = None,
-        timeout: float = 180,
+        timeout: float = MODEL_TIMEOUT,
         deadline_at: float | None = None,
         grace: float = 2,
         log_dir: Path,

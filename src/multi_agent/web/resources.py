@@ -13,8 +13,8 @@ from pathlib import Path
 from typing import Any, cast
 
 from multi_agent.adapters.runtime_decode import CodexReroute, codex_reroutes
+from multi_agent.cli.integration_cli import _add_verification
 from multi_agent.cli.integration_cli import _view as integration_view
-from multi_agent.cli.integration_verification import verification_view
 from multi_agent.cli.planning_evidence import frozen_implementation_planner
 from multi_agent.cli.project_owner import owner_view
 from multi_agent.cli.project_stage import list_stage_views, stage_view
@@ -292,7 +292,12 @@ def _implementation_limits(store: ProjectStore, identifier: str) -> dict[str, An
 
 
 def _resource_data(
-    workspace: Workspace, kind: str, identifier: str, query: _Query
+    workspace: Workspace,
+    kind: str,
+    identifier: str,
+    query: _Query,
+    *,
+    owner_progress_only: bool = False,
 ) -> dict[str, Any]:
     options = _resource_options(kind, query)
     history = "history" in options
@@ -347,15 +352,7 @@ def _resource_data(
         if kind == "integration":
             record = store.load_integration(identifier)
             result = integration_view(record, "show")
-            if store.has_integration_verification():
-                result.update(
-                    verification_view(
-                        store,
-                        record,
-                        target_current=result["target_is_current"],
-                        history=history,
-                    )
-                )
+            _add_verification(store, record, result, history=history)
             return result
         if kind == "review":
             view = view_round(store, identifier, history=history)
@@ -391,7 +388,12 @@ def _resource_data(
             case "goal":
                 goal = projects.show_goal(identifier)
                 if "owner" in options and workspace.archive is None:
-                    goal["owner"] = owner_view(projects, identifier, workspace.data_dir)
+                    goal["owner"] = owner_view(
+                        projects,
+                        identifier,
+                        workspace.data_dir,
+                        progress_only=owner_progress_only,
+                    )
                 return goal
             case "project-plan":
                 return projects.show_plan(identifier)
@@ -483,10 +485,14 @@ def _parent_candidate(
 
     parent_id = value.get("rebased_from")
     if parent_id is None:
-        rework = value.get("rework")
-        if rework is None or rework["child_id"] != identifier:
+        parent_id = value.get("rework_parent_id")
+        if "rework_parent_id" not in value:
+            # Older views only have the shared repair record.
+            rework = value.get("rework")
+            if rework is not None and rework["child_id"] == identifier:
+                parent_id = rework["source_id"]
+        if parent_id is None:
             return None
-        parent_id = rework["source_id"]
     database = workspace.database
     with IntegrationStore.open_readonly(database) as store:
         parent = store.load_integration(parent_id)
@@ -1006,9 +1012,16 @@ def lock_busy_resource(kind: str, identifier: str, query: _Query) -> dict[str, A
 
 
 def read_resource(
-    workspace: Workspace, kind: str, identifier: str, query: _Query
+    workspace: Workspace,
+    kind: str,
+    identifier: str,
+    query: _Query,
+    *,
+    owner_progress_only: bool = False,
 ) -> dict[str, Any]:
-    data = _resource_data(workspace, kind, identifier, query)
+    data = _resource_data(
+        workspace, kind, identifier, query, owner_progress_only=owner_progress_only
+    )
     options = (
         {
             field: [str(data[field])]

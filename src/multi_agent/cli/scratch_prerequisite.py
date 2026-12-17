@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +13,7 @@ from multi_agent.core.planning import planning_hash, planning_json
 from multi_agent.store.planning_store import PlanningStore
 from multi_agent.store.project_store import ProjectStore
 
-from .scratch_files import read_artifact
+from .scratch_files import check_scope, read_artifact
 
 
 def digest(raw: bytes) -> str:
@@ -107,16 +108,84 @@ def accept_scratch(args: argparse.Namespace, target: ProjectStore) -> dict[str, 
     return {"kind": "scratch_stage_acceptance", "sha256": planning_hash(proof), **proof}
 
 
-def accepted_stage(store: PlanningStore, stage_run_id: str) -> dict[str, Any] | None:
+def _accepted_bundle(
+    store: PlanningStore, stage_run_id: str
+) -> tuple[dict[str, Any], dict[str, str]] | None:
+    """Check the producer and the stored bytes before a child claims its stage.
+
+    A revised plan can inherit an unchanged producer. Compare against that
+    producer's plan, not the consumer's, without reopening the original files.
+    """
     if not store._connection.execute(
         "SELECT 1 FROM sqlite_master WHERE name='scratch_stage_acceptances'"
     ).fetchone():
         return None
     row = store._connection.execute(
-        "SELECT proof FROM scratch_stage_acceptances WHERE stage_run_id=?",
+        """SELECT a.proof, a.files, s.stage_id, s.plan_id, s.execution_baseline,
+                  s.scratch_identity
+           FROM scratch_stage_acceptances a
+           LEFT JOIN project_stage_runs s USING(stage_run_id)
+           WHERE a.stage_run_id=?""",
         (stage_run_id,),
     ).fetchone()
-    return json.loads(row["proof"]) if row is not None else None
+    if row is None:
+        return None
+    proof, items = json.loads(row["proof"]), json.loads(row["files"])
+    if (
+        row["scratch_identity"] is None
+        or not isinstance(proof, dict)
+        or proof.get("stage_run_id") != stage_run_id
+        or proof.get("stage_id") != row["stage_id"]
+        or proof.get("plan_id") != row["plan_id"]
+        or proof.get("baseline") != row["execution_baseline"]
+    ):
+        raise ValueError("scratch acceptance differs from the producing stage")
+    hashes = ["approval_sha256"]
+    if "review_input_sha256" in proof:
+        hashes.append("review_input_sha256")
+    else:
+        hashes.extend(("revision_sha256", "original_manifest_sha256"))
+    for key in hashes:
+        value = proof.get(key)
+        if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+            raise ValueError(f"scratch acceptance has invalid {key}")
+    if not isinstance(items, dict) or not all(
+        isinstance(v, str) for v in items.values()
+    ):
+        raise ValueError("invalid scratch prerequisite files")
+    check_scope(tuple(items))
+    descriptions = {}
+    for name, body in items.items():
+        raw = body.encode("utf-8")
+        descriptions[name] = {"bytes": len(raw), "sha256": digest(raw)}
+    if planning_json(proof.get("files")) != planning_json(descriptions):
+        raise ValueError("scratch prerequisite bytes differ")
+    return proof, items
+
+
+def accepted_stage(store: PlanningStore, stage_run_id: str) -> dict[str, Any] | None:
+    bundle = _accepted_bundle(store, stage_run_id)
+    return bundle[0] if bundle else None
+
+
+def scratch_acceptance_view(
+    store: PlanningStore, database: Path, stage_run_id: str
+) -> dict[str, Any]:
+    """Expose only the frozen receipt, never its text or a Git approval."""
+    try:
+        proof = accepted_stage(store, stage_run_id)
+        if proof is not None:
+            return {"scratch_acceptance_sha256": planning_hash(proof)}
+    except ValueError:
+        return {
+            "scratch_acceptance_sha256": None,
+            "scratch_acceptance_problem": "invalid_record",
+        }
+    result: dict[str, Any] = {"scratch_acceptance_sha256": None}
+    if (database.parent / ("scratch-review-" + stage_run_id)).exists():
+        # A reservation alone cannot distinguish a rejection from an interrupted run.
+        result["scratch_acceptance_problem"] = "review_started"
+    return result
 
 
 def _bundles(store: PlanningStore, planning_run_id: str) -> dict[str, str]:
@@ -151,23 +220,20 @@ def _bundles(store: PlanningStore, planning_run_id: str) -> dict[str, str]:
                 stack.append(dep["stage_run_id"])
                 continue
             origin = dep["stage_run_id"]
-            data = store._connection.execute(
-                "SELECT proof,files FROM scratch_stage_acceptances WHERE stage_run_id=?",
-                (origin,),
-            ).fetchone()
-            if data is None:
+            bundle = _accepted_bundle(store, origin)
+            if bundle is None:
                 raise ValueError("accepted scratch prerequisite is missing")
-            proof, items = json.loads(data["proof"]), json.loads(data["files"])
-            if planning_hash(proof) != dep["scratch"] or set(items) != set(
-                proof["files"]
+            proof, items = bundle
+            if (
+                planning_hash(proof) != dep["scratch"]
+                or dep["stage_id"] != proof["stage_id"]
+                or dep.get("plan_id", proof["plan_id"]) != proof["plan_id"]
+                or dep.get("scratch_baseline", proof["baseline"]) != proof["baseline"]
             ):
                 raise ValueError(
                     "scratch dependency acceptance differs from frozen stage"
                 )
             for name, body in items.items():
-                raw = body.encode("utf-8")
-                if proof["files"][name] != {"bytes": len(raw), "sha256": digest(raw)}:
-                    raise ValueError("scratch prerequisite bytes differ")
                 files[f"stage-inputs/{origin}/{name}"] = body
     return dict(sorted(files.items()))
 

@@ -53,38 +53,6 @@ def proposal(source):
     }
 
 
-def offline_selector(workflow, invalid):
-    """Use the actual adapter/validation path; replace only the external Claude program."""
-    provider = workflow.base / "bin" / "claude-selection-fixture"
-    state = provider.with_suffix(".json")
-    state.write_text(
-        json.dumps(
-            {
-                "first": proposal(invalid + ACTION),
-                "next": proposal(ACTION),
-                "transport": str(workflow.base / "bin/claude-transport.py"),
-                "capture": str(workflow.base / "selector-inputs.jsonl"),
-            }
-        )
-    )
-    provider.write_text(
-        f"#!{sys.executable}\n"
-        + """import json, os, runpy, sys
-from pathlib import Path
-settings = json.loads(Path(sys.argv[0]).with_suffix('.json').read_bytes())
-if sys.argv[1:2] == ['-p']:
-    visible = json.loads(Path('planning-input.json').read_bytes())
-    with Path(settings['capture']).open('a') as stream:
-        stream.write(json.dumps(visible) + '\\n')
-    role = 'next' if 'supplement' in visible else 'first'
-    os.environ['FAKE_RUNTIME_REPORT'] = json.dumps(settings[role])
-runpy.run_path(settings['transport'], run_name='__main__')
-"""
-    )
-    provider.chmod(0o755)
-    return str(provider)
-
-
 @pytest.mark.parametrize(
     ("invalid", "interrupted"),
     [
@@ -99,7 +67,14 @@ def test_original_validation_reaches_one_same_candidate_supplement(
     real_turn = project_planner._run_project_turn
     bench, plan_id, entry, _ = setup_case(workflow, monkeypatch, "first")
     monkeypatch.setattr(project_planner, "_run_project_turn", real_turn)
-    bench.job["claude_bin"] = offline_selector(workflow, invalid)
+    cli.configure(
+        Path(bench.job["codex_bin"]),
+        selector_capture=str(workflow.base / "selector-inputs.jsonl"),
+        selector_replies={
+            "first": proposal(invalid + ACTION),
+            "supplement": proposal(ACTION),
+        },
+    )
     original_deadline = bench.deadline
     import workbench_supplement as supplement
 

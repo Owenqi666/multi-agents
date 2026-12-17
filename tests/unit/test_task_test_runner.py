@@ -74,6 +74,7 @@ def feature(tmp_path, monkeypatch):
     )
     auth.chmod(0o600)
     monkeypatch.setenv("HOME", str(host_home))
+    monkeypatch.setenv("MULTI_AGENT_PROFILE", "legacy-v1")
     monkeypatch.setenv("CODEX_HOME", str(auth_home))
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     python = str(Path(sys.executable).resolve())

@@ -26,7 +26,13 @@ class PlanningExecutionPolicy:
     grace: float
 
     def for_provider(self, provider: str) -> PlanningProviderPolicy:
-        return next(item for item in self.providers if item.provider == provider)
+        for item in self.providers:
+            if item.provider == provider:
+                return item
+        raise ValueError(f"no frozen execution policy for {provider}")
+
+    def executables(self) -> dict[str, str]:
+        return {item.provider: item.executable for item in self.providers}
 
 
 @dataclass(frozen=True, slots=True)

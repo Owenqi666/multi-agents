@@ -236,14 +236,16 @@ class ReviewStore:
         with self._connection:
             self._connection.execute("BEGIN")
             self._round_row(round_id)
-            rows = self._connection.execute(
+            return self._read_history(round_id)
+
+    def _read_history(self, round_id: str) -> tuple[tuple[Envelope, Disposition], ...]:
+        return tuple(
+            (decode_envelope(row["envelope"]), Disposition(row["disposition"]))
+            for row in self._connection.execute(
                 "SELECT envelope, disposition FROM history WHERE round_id = ? ORDER BY sequence",
                 (round_id,),
-            ).fetchall()
-            return tuple(
-                (decode_envelope(row["envelope"]), Disposition(row["disposition"]))
-                for row in rows
             )
+        )
 
     def save_snapshot(self, snapshot_id: str, payload: JSONValue) -> None:
         """Insert once; repeated identical input is idempotent."""

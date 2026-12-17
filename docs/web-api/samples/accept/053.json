@@ -2387,6 +2387,7 @@
           "accepted_at": "2000-01-01T00:01:22.000000+00:00"
         },
         "rework": null,
+        "rework_parent_id": null,
         "superseded_by": null
       },
       "source_error": null

@@ -21,6 +21,12 @@ from uuid import uuid4
 
 from multi_agent.cli import snapshot
 from multi_agent.cli.errors import CLIRefusal
+from multi_agent.cli.task_inputs import (
+    RULES_PATH,
+    MissingProjectRules,
+    freeze_project_rules,
+)
+from multi_agent.core.dispatch import ImplementationChoice, OwnerScope
 from multi_agent.core.events import FailureCategory
 from multi_agent.core.integration import IntegrationCandidate
 from multi_agent.core.integration_rework import IntegrationRepairDelta
@@ -114,8 +120,8 @@ def _check_lease(lease: ExecutorLease) -> None:
         raise ValueError("executor lock identity changed")
 
 
-def _acquire_executor(fd: int) -> None:
-    deadline = monotonic() + _WRITER_WAIT_SECONDS
+def _acquire_executor(fd: int, wait_seconds: float) -> None:
+    deadline = monotonic() + wait_seconds
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -152,7 +158,9 @@ def existing_executor_lease(
 
 
 @contextmanager
-def executor_lock(repository: Path) -> Iterator[ExecutorLease]:
+def executor_lock(
+    repository: Path, *, wait_seconds: float = _WRITER_WAIT_SECONDS
+) -> Iterator[ExecutorLease]:
     """Get the shared repository's exclusive writer lock within a short bound."""
     lease: ExecutorLease | None = None
     fd: int | None = None
@@ -167,7 +175,7 @@ def executor_lock(repository: Path) -> Iterator[ExecutorLease]:
             )
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise ValueError("executor lock must be a regular file")
-            _acquire_executor(fd)
+            _acquire_executor(fd, wait_seconds)
             lease = ExecutorLease(source, common, fd)
             _check_lease(lease)
         except (OSError, UnicodeError) as error:
@@ -257,10 +265,16 @@ def _symlinks(files: tuple[WorkspaceFile, ...]) -> None:
                 raise ValueError(f"symlink traverses a regular file: {item.path!r}")
 
 
-def _baseline_files(repo: Path, revision: str) -> tuple[WorkspaceFile, ...]:
-    records = _git(repo, "ls-tree", "-r", "-z", "-l", "--full-tree", revision)
+def _baseline_files(
+    repo: Path, revision: str, *, blob_records: list[bytes] | None = None
+) -> tuple[WorkspaceFile, ...]:
+    """Reuse raw ls-tree -l blob records only from the same revision's tree."""
+    if blob_records is None:
+        blob_records = _git(
+            repo, "ls-tree", "-r", "-z", "-l", "--full-tree", revision
+        ).split(b"\0")
     entries: list[tuple[str, str, str, int]] = []
-    for record in records.split(b"\0"):
+    for record in blob_records:
         if not record:
             continue
         metadata, raw_path = record.split(b"\t", 1)
@@ -269,6 +283,9 @@ def _baseline_files(repo: Path, revision: str) -> tuple[WorkspaceFile, ...]:
             raise ValueError(
                 "workspaces do not support gitlinks or special Git entries"
             )
+        if not length.isdecimal():
+            path = raw_path.decode("utf-8", errors="replace")
+            raise ValueError(f"cannot read baseline Git blob {oid} for {path!r}")
         size = int(length)
         if size > snapshot.MAX_FILE_BYTES:
             raise ValueError("baseline file exceeds the byte limit")
@@ -643,12 +660,57 @@ def _candidate_ref(lease: ExecutorLease, record: WorkspaceRecord) -> str:
     return f"refs/multi-agent/candidates/{record.owner_token}"
 
 
+def is_protected_path(path: str, protected: tuple[str, ...]) -> bool:
+    """Apply the host control-file rule only to actual repository paths."""
+    return normalize_path(path) == RULES_PATH or any(
+        path_matches(path, pattern) for pattern in protected
+    )
+
+
+def load_owner_scope(
+    repository: Path,
+    baseline: str,
+    choice: ImplementationChoice | None,
+    frozen: FrozenProjectRules | None = None,
+) -> OwnerScope:
+    """Legacy calls without an actor can only use paths with no actor restriction."""
+    if frozen is None:
+        try:
+            frozen = freeze_project_rules(repository, baseline)
+        except MissingProjectRules:
+            pass
+    elif frozen.repository != str(repository) or frozen.baseline_commit != baseline:
+        raise ValueError("owner policy differs from its workspace baseline/repository")
+    return OwnerScope(frozen, choice)
+
+
+def check_delivery_paths(
+    changed: tuple[str, ...],
+    write_scope: tuple[str, ...] | None,
+    protected: tuple[str, ...],
+    owner_scope: OwnerScope | None = None,
+) -> None:
+    rejected = tuple(
+        path
+        for path in changed
+        if (
+            write_scope is not None
+            and not any(path_matches(path, p) for p in write_scope)
+        )
+        or is_protected_path(path, protected)
+        or (owner_scope is not None and not owner_scope.permits_implementation(path))
+    )
+    if rejected:
+        raise DeliveryRejected(rejected)
+
+
 def _delivery_paths(
     repository: Path,
     comparison: str,
     inspection: WorkspaceInspection,
     write_scope: tuple[str, ...] | None,
     protected: tuple[str, ...],
+    owner_scope: OwnerScope | None = None,
 ) -> tuple[str, ...]:
     baseline = {f.path: f for f in _baseline_files(repository, comparison)}
     current = {f.path: f for f in inspection.files}
@@ -659,17 +721,7 @@ def _delivery_paths(
             if baseline.get(path) != current.get(path)
         )
     )
-    rejected = tuple(
-        path
-        for path in changed
-        if (
-            write_scope is not None
-            and not any(path_matches(path, p) for p in write_scope)
-        )
-        or any(path_matches(path, p) for p in protected)
-    )
-    if rejected:
-        raise DeliveryRejected(rejected)
+    check_delivery_paths(changed, write_scope, protected, owner_scope)
     return changed
 
 
@@ -695,14 +747,14 @@ def freeze_delivery(
 
 
 @_boundary
-def snapshot_owner_test_tree(
+def owner_test_files(
     lease: ExecutorLease,
     record: WorkspaceRecord,
-    frozen_rules: FrozenProjectRules | None,
+    scope: OwnerScope,
     *,
     extra_protected: tuple[str, ...] = (),
-) -> IntegrationCandidate:
-    """Freeze the live owner edits for isolated tests, without publishing a delivery."""
+) -> tuple[WorkspaceFile, ...]:
+    """Check pending edits before either a live command or a test snapshot."""
     from multi_agent.adapters.public_test_bridge import REQUEST, RESPONSE, SELECTION
 
     inspected = inspect_workspace(lease, record)
@@ -711,14 +763,31 @@ def snapshot_owner_test_tree(
         for f in inspected.files
         if "/" in f.path or not f.path.startswith((REQUEST, RESPONSE, SELECTION))
     )
-    protected = (
-        ".multi-agent/**",
-        *(frozen_rules.rules.protected_paths if frozen_rules else ()),
-        *extra_protected,
-    )
     _delivery_paths(
-        lease.repository, record.task_baseline, _inspection(files), None, protected
+        lease.repository,
+        record.task_baseline,
+        _inspection(files),
+        None,
+        scope.protected_paths + extra_protected,
+        scope,
     )
+    return files
+
+
+@_boundary
+def snapshot_owner_test_tree(
+    lease: ExecutorLease,
+    record: WorkspaceRecord,
+    frozen_rules: FrozenProjectRules | None,
+    *,
+    extra_protected: tuple[str, ...] = (),
+    choice: ImplementationChoice | None = None,
+) -> IntegrationCandidate:
+    """Freeze the live owner edits for isolated tests, without publishing a delivery."""
+    scope = load_owner_scope(
+        lease.repository, record.task_baseline, choice, frozen_rules
+    )
+    files = owner_test_files(lease, record, scope, extra_protected=extra_protected)
     tree = _write_tree(lease.repository, files)
     if (
         tree
@@ -749,10 +818,24 @@ def freeze_owner_delivery(
     record: WorkspaceRecord,
     owner: str,
     protected: tuple[str, ...],
+    *,
+    choice: ImplementationChoice | None = None,
+    adopted_checkpoint: str | None = None,
+    before_publish: Callable[[WorkspaceDelivery], None] | None = None,
 ) -> WorkspaceDelivery:
-    """Publish the whole project's cumulative change after enforcing its original protected paths."""
+    """Publish the whole project's cumulative change under its original path policy."""
     _owned(lease, record)
-    return _publish_delivery(lease, record, owner, None, protected)
+    scope = load_owner_scope(lease.repository, record.task_baseline, choice)
+    return _publish_delivery(
+        lease,
+        record,
+        owner,
+        None,
+        tuple(dict.fromkeys((*scope.protected_paths, *protected))),
+        owner_scope=scope,
+        adopted_checkpoint=adopted_checkpoint,
+        before_publish=before_publish,
+    )
 
 
 def _publish_delivery(
@@ -761,24 +844,43 @@ def _publish_delivery(
     label: str,
     scope: tuple[str, ...] | None,
     protected: tuple[str, ...],
+    *,
+    owner_scope: OwnerScope | None = None,
+    adopted_checkpoint: str | None = None,
+    before_publish: Callable[[WorkspaceDelivery], None] | None = None,
 ) -> WorkspaceDelivery:
     inspection = inspect_workspace(lease, record)
     changed = _delivery_paths(
-        lease.repository, record.task_baseline, inspection, scope, protected
+        lease.repository,
+        record.task_baseline,
+        inspection,
+        scope,
+        protected,
+        owner_scope,
     )
-    if scope is None and not changed:
-        raise ValueError(
-            "whole-task delivery has no change relative to the project baseline"
-        )
     ref = _candidate_ref(lease, record)
     tree = _write_tree(lease.repository, inspection.files)
-    if (
+    reuse_start = (
         scope is None
         and tree
         == _git(lease.repository, "rev-parse", record.start_commit + "^{tree}")
         .decode()
         .strip()
+    )
+    # A helper can deliberately restore the original files. Only pin that
+    # exact input for another turn. Final deliveries must still change files.
+    if (
+        scope is None
+        and not changed
+        and not (
+            reuse_start
+            and adopted_checkpoint == record.start_commit != record.task_baseline
+        )
     ):
+        raise ValueError(
+            "whole-task delivery has no change relative to the project baseline"
+        )
+    if reuse_start:
         candidate = record.start_commit
     else:
         candidate = (
@@ -794,6 +896,11 @@ def _publish_delivery(
             .decode("ascii")
             .strip()
         )
+    delivery = WorkspaceDelivery(
+        record.task_baseline, candidate, changed, inspection.digest, ref, tree
+    )
+    if before_publish is not None:
+        before_publish(delivery)
     _owned(lease, record)
     _git(
         lease.repository,
@@ -803,9 +910,7 @@ def _publish_delivery(
         candidate,
         "0" * len(candidate),
     )
-    return WorkspaceDelivery(
-        record.task_baseline, candidate, changed, inspection.digest, ref, tree
-    )
+    return delivery
 
 
 @_boundary

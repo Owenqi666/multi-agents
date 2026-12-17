@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { expect, test } from '@playwright/test';
 import type { ProjectPlan, Resource, Stage, Workspace } from '../src/api/types';
 import { claim, directStage, goalToPlan, integrationReview } from './flow';
-import { act, NetworkLog, OfflineEnv, pick } from './support';
+import { act, ASTRA, NetworkLog, OfflineEnv, expectRole } from './support';
 
 test('领取阶段：独立前置阶段经过测试和审核后，可指定真实合并基线', async ({ page }) => {
   const env = await OfflineEnv.start('claim');
@@ -41,40 +41,25 @@ test('领取阶段：独立前置阶段经过测试和审核后，可指定真�
     await expect(reportClaim).toBeDisabled();
     const summaryRow = page.locator('.stage-list > li').filter({ has: page.locator('code', { hasText: /^summary$/ }) });
     await summaryRow.getByRole('radio', { name: /分派：/ }).click();
-    const lead = summaryRow.getByLabel('阶段负责人：模型');
-    const reviewer = summaryRow.getByLabel('卡片复核：模型');
-    await expect(summaryRow.getByRole('radio', { name: /^三层/ })).toBeChecked();
-    await expect(lead).toHaveValue('gpt-6.2-sol');
-    await expect(reviewer).toHaveValue('claude-opus-5-5');
-    await pick(summaryRow, '阶段负责人', 'claude-opus-5-5', 'low');
-    await expect(reviewer).toHaveValue('gpt-6.2-sol');
-    await expect(reviewer.locator('option[value="claude-opus-5-5"]')).toHaveCount(0);
-    await summaryRow.getByRole('radio', { name: /^两层/ }).click();
-    await expect(lead.locator('option')).toHaveText([/Astra/, /Fable/]);
-    await pick(summaryRow, '阶段负责人', 'gpt-6.2-astra', 'low');
-    await expect(reviewer).toHaveValue('claude-opus-5-5');
-    await pick(summaryRow, '阶段负责人', 'claude-fable-5-2', 'low');
-    await expect(reviewer).toHaveValue('gpt-6.2-sol');
-    await expect(reviewer.locator('option[value="claude-fable-5-2"]')).toHaveCount(0);
-    await pick(summaryRow, '卡片复核', 'gpt-6.2-sol', 'low');
+    await expectRole(summaryRow, '阶段负责人');
+    await expectRole(summaryRow, '卡片复核');
+    await expect(summaryRow.getByRole('radio', { name: /^三层/ })).toHaveCount(0);
     const start = page.waitForRequest((r) => r.method() === 'POST' && new URL(r.url()).pathname === '/api/jobs');
     await act(page, '领取这个阶段', summaryRow);
     expect((await start).postDataJSON().args).toMatchObject({
-      mode: 'delegate', topology: 'two-tier', splitter: { provider: 'claude', model: 'claude-fable-5-2', effort: 'low' },
-      card_review: { provider: 'codex', model: 'gpt-6.2-sol', effort: 'low' },
+      mode: 'delegate', topology: 'two-tier', splitter: ASTRA, card_review: ASTRA,
     });
     await expect(page).toHaveURL(/\/stages\//);
     await expect(page.getByText('两层分派', { exact: true })).toBeVisible();
     const lanes = page.locator('.stage-weave svg.track').first();
-    await expect(lanes).toContainText('中层实施');
+    await expect(lanes).toContainText('Astra');
     await expect(lanes).not.toContainText('Terra');
     const summaryUrl = page.url();
     const leafRows = page.locator('.leaf');
     await expect(leafRows).toHaveCount(2);
-    const leafModels = ['gpt-6.2-sol', 'claude-opus-5-5'] as const;
-    for (const [index, leaf] of (await leafRows.all()).entries()) {
-      await expect(leaf.getByLabel('执行者：模型').locator('option')).toHaveText([/Sol/, /Opus/]);
-      await pick(leaf, '执行者', leafModels[index]!, 'low');
+    for (const leaf of await leafRows.all()) {
+      await expectRole(leaf, '执行者');
+      await expectRole(leaf, '子卡复核');
       await act(page, '领取子卡', leaf);
     }
     await page.getByLabel('批量实施默认交接模板').selectOption('v1');
@@ -86,7 +71,7 @@ test('领取阶段：独立前置阶段经过测试和审核后，可指定真�
     const batchArgs = (await batch).postDataJSON().args;
     expect(batchArgs.implementation_template).toBe('v1');
     expect(batchArgs.implementation_templates).toEqual({ [batchArgs.planning_run_ids[0]]: 'auto' });
-    await expect(leafRows.nth(0)).toContainText('这条路线基于一张卡的对照结果暂定');
+    await expect(leafRows.nth(0)).toContainText('Astra 默认使用 v2 短交接');
     await expect(leafRows.nth(1)).toContainText('手动指定');
     await act(page, '合并子卡');
     await expect(page).toHaveURL(/\/integrations\//);
@@ -112,22 +97,22 @@ test('领取阶段：独立前置阶段经过测试和审核后，可指定真�
     expect(b.mode).toBe('delegate');
     if (b.mode === 'delegate') {
       expect(b.topology).toBe('two-tier');
-      expect(b.planning.attempts.draft[0]?.request.request.model).toBe('claude-fable-5-2');
-      expect(b.planning.attempts.draft[0]?.runtime?.reported_model).toBe('actual-claude');
+      expect(b.planning.attempts.draft[0]?.request.request.model).toBe(ASTRA.model);
+      expect(b.planning.attempts.draft[0]?.runtime?.reported_model).toBeNull();
       expect(b.leaves.map((leaf) => leaf.implementation?.attempts[0]?.request.prompt_template_version)).toEqual([
         'implementation-handoff-v2', 'implementation-managed-v1',
       ]);
       for (const [index, leaf] of b.leaves.entries()) {
         const attempt = leaf.implementation?.attempts[0];
-        expect(leaf.planning?.draft_projection?.executor).toMatchObject({ provider: index === 0 ? 'codex' : 'claude-code', model: leafModels[index] });
-        expect(attempt?.request.decision.choice.model).toBe(leafModels[index]);
+        expect(leaf.planning?.draft_projection?.executor).toMatchObject(ASTRA);
+        expect(attempt?.request.decision.choice).toEqual(ASTRA);
         expect(attempt?.request.template_selection).toMatchObject({
-          source_kind: 'delegated', planner_model: 'claude-fable-5-2', request: index === 0 ? 'auto' : 'v1',
-          reason: index === 0 ? 'auto_single_card_v2' : 'explicit',
+          source_kind: 'delegated', planner_model: ASTRA.model, request: index === 0 ? 'auto' : 'v1',
+          reason: index === 0 ? 'auto_astra_v2' : 'explicit',
         });
-        if (index === 1) expect(attempt?.runtime?.reported_model).toBe('actual-claude');
+        if (index === 1) expect(attempt?.runtime?.reported_model).toBeNull();
         expect(leaf.implementation?.attempts[0]?.events).toEqual(expect.arrayContaining([
-          expect.objectContaining({ policy: expect.objectContaining({ timeout: 300, grace: 2 }) }),
+          expect.objectContaining({ policy: expect.objectContaining({ timeout: 1200, grace: 2 }) }),
         ]));
       }
     }

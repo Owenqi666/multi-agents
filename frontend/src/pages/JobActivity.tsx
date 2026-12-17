@@ -210,7 +210,7 @@ export function JobActivityView({ job, activity }: { job: Job; activity: Activit
   }
   const ended = !isUnfinished(job);
   const shown = events.slice(-SHOWN_EVENTS).reverse();
-  const needsAttention = ['interrupted', 'refused', 'unmet', 'failed', 'errored'].includes(jobEnding(job));
+  const needsAttention = ['interrupted', 'refused', 'unmet', 'failed', 'errored', 'open'].includes(jobEnding(job));
   return (
     <>
       {error ? <p className="stale-note problem">{tx('刷新作业活动失败，下面是 {0} 读到的：{1}', timeText(activity.readAt), errorText(error))}</p> : null}

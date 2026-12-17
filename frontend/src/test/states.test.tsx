@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { setTransport } from '../api/client';
 import { jobs } from '../api/jobs';
 import type { Job, ReviewRound, Workspace } from '../api/types';
-import { candidatesFor, effortsFor, ModelPicker, requestFrom } from '../components/ModelPicker';
+import { RoleModel, requestFrom, type RoleId } from '../components/RoleModel';
 import { collabHistory, collabStage, delegateStage, directStage, jobs as jobSamples } from '../fixtures/specimen';
 import { RoundSummary } from '../pages/bits';
 import { JobPage } from '../pages/JobPages';
@@ -60,7 +60,10 @@ describe('作业期间的读取', () => {
     }));
     await jobs.init();
     render(<StagePage id="s1" />);
-    expect(await screen.findByText('作业运行中，结束后可读')).toBeTruthy();
+    expect(await screen.findByText('上次读取时仓库正忙')).toBeTruthy();
+    expect(screen.getByText('请稍后重新读取阶段。')).toBeTruthy();
+    expect(screen.queryByText(/作业运行中|自动读取/)).toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: '重新读取' }).disabled).toBe(false);
   });
 });
 
@@ -153,52 +156,32 @@ describe('阶段：直接和分派，有和没有返工', () => {
   });
 });
 
-describe('模型选择器', () => {
-  it('renders only the levels reported by a narrower runtime catalog', () => {
-    render(<ModelPicker ws={workspace} role="review" label="审核"
-      value={{ model: 'gpt-6.2-sol', effort: 'high' }} onChange={() => undefined} />);
-    const select = screen.getByRole('combobox', { name: '审核：档位' }) as HTMLSelectElement;
-    expect(Array.from(select.options, (option) => option.value)).toEqual(['low', 'high']);
-  });
+describe('工作流模型', () => {
+  const request = { provider: 'codex', model: 'gpt-6.3-astra', effort: 'ultra' };
+  const candidate = { provider: request.provider, model: request.model, family: 'Astra', efforts: ['high', 'ultra', 'persistent'] };
+  const roles: RoleId[] = ['advisor', 'planner', 'stage_lead', 'stage_splitter', 'top_level_splitter', 'leaf_executor', 'middle_executor', 'implementation', 'review', 'fallback'];
 
-  it.each([
-    { reported: [], offered: [] },
-    { reported: ['future-level'], offered: [] },
-    { reported: ['future-level', 'medium'], offered: ['medium'] },
-    { reported: null, offered: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
-  ])('distinguishes reported efforts $reported from a missing catalog', ({ reported, offered }) => {
+  it.each(roles)('assigns only the exact Astra Ultra request to %s', (role) => {
     const ws = structuredClone(workspace);
-    const [sol] = candidatesFor(ws, 'review', ['Sol']);
-    sol!.efforts = reported;
-    const choice = { model: sol!.model, effort: 'medium' };
-    render(<ModelPicker ws={ws} role="review" label="审核" value={choice} onChange={() => undefined} />);
-    const select = screen.getByRole('combobox', { name: '审核：档位' }) as HTMLSelectElement;
-    expect(Array.from(select.options, (option) => option.value).filter(Boolean)).toEqual(offered);
-    expect(select.disabled).toBe(offered.length === 0);
-    expect(requestFrom(ws, 'review', choice)).toEqual(
-      offered.includes('medium') ? { provider: 'codex', ...choice } : null,
-    );
-    expect(requestFrom(ws, 'review', { ...choice, effort: 'future-level' })).toBeNull();
+    ws.presets.roles = [{ id: role, label: role, families: [], candidates: [...workspace.presets.roles[0]!.candidates, candidate] }];
+    expect(requestFrom(ws, role)).toEqual(request);
+    render(<RoleModel request={requestFrom(ws, role)} label={role} />);
+    expect(screen.getByRole('group', { name: role }).textContent).toContain('gpt-6.3-astra · ultra');
+    expect(screen.queryByRole('combobox')).toBeNull();
   });
 
-  it('offers only the agreed families even when the catalog lists Luna and Haiku', () => {
-    const families = candidatesFor(workspace, 'review').map((c) => c.family);
-    expect(families).toEqual(['Sol', 'Opus']);
+  it.each([null, [], ['low', 'high'], ['persistent']])('rejects an unconfirmed or missing effort %j', (efforts) => {
+    const ws = structuredClone(workspace);
+    ws.presets.roles[0]!.candidates = [{ ...candidate, efforts }];
+    expect(requestFrom(ws, 'review')).toBeNull();
   });
 
-  it('keeps low when the chosen model supports it', () => {
-    const opus = candidatesFor(workspace, 'review').find((c) => c.family === 'Opus');
-    expect(effortsFor(opus)).toContain('low');
-  });
-
-  it('recovers historical three-tier leaf choices from the old implementation catalog', () => {
-    expect(candidatesFor(workspace, 'leaf_executor').map((c) => c.family)).toEqual(['Terra', 'Sonnet']);
-    expect(requestFrom(workspace, 'leaf_executor', { model: 'claude-sonnet-5-5', effort: 'low' })?.provider).toBe('claude-code');
-    expect(candidatesFor(workspace, 'middle_executor')).toEqual([]);
-  });
-
-  it('keeps the card reviewer off Sol’s model', () => {
-    expect(candidatesFor(workspace, 'review', undefined, 'gpt-6.2-sol').map((c) => c.model)).not.toContain('gpt-6.2-sol');
+  it('rejects stale, mismatched or missing catalogs without substituting a different role', () => {
+    const ws = structuredClone(workspace);
+    ws.presets.roles[0]!.candidates.push({ ...candidate, model: 'gpt-6.2-astra' }, { ...candidate, provider: 'claude' });
+    expect(requestFrom(ws, 'review')).toBeNull();
+    expect(requestFrom(ws, 'leaf_executor')).toBeNull();
+    expect(requestFrom(null, 'implementation')).toBeNull();
   });
 });
 

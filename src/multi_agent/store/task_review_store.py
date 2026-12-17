@@ -1,12 +1,14 @@
 """Bind an executed review to current task and test facts in one transaction."""
 
 from collections.abc import Mapping
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
+from multi_agent.core.confirmation import submitted_confirmations_agree
 from multi_agent.core.dispatch import resolve_dispatch
 from multi_agent.core.events import JSONValue, freeze_json, thaw_json
+from multi_agent.core.reports import require_executed_seats
 from multi_agent.core.review_input import ExecutedCommand, ExecutedReviewInput
-from multi_agent.core.state import Disposition, RoundState
+from multi_agent.core.state import Disposition, RoundState, RoundStatus, round_status
 from multi_agent.core.task_events import (
     TaskEnvelope,
     TaskExecutionPrepared,
@@ -26,7 +28,7 @@ from multi_agent.core.task_test_events import (
 from multi_agent.core.task_test_execution import prepared_for_test
 from multi_agent.core.task_test_state import TaskTestAttempt, TaskTestCommandState
 
-from .codec import decode_envelope, decode_result, encode_result
+from .codec import decode_result, encode_result
 from .database import _canonical
 from .task_codec import decode_task_input
 from .task_test_store import TaskTestHistory, TaskTestStore
@@ -34,6 +36,21 @@ from .task_test_store import TaskTestHistory, TaskTestStore
 
 def _same(left: object, right: object) -> bool:
     return task_execution_hash(left) == task_execution_hash(right)
+
+
+def _review_reports(
+    state: RoundState, snapshot: JSONValue
+) -> dict[str, dict[str, Any]]:
+    from multi_agent.adapters.report_validation import validate_report
+
+    if not isinstance(snapshot, Mapping):
+        raise TypeError("expected a frozen review")
+    return {
+        seat.config.key: validate_report(
+            seat.attempts[-1].result, acceptance="acceptance_evidence" in snapshot
+        )
+        for seat in state.seats
+    }
 
 
 def _command_binding(
@@ -116,8 +133,68 @@ def _command_binding(
         raise ValueError("review manifest differs from actual command reports or exit")
 
 
+class TaskReviewExecutionError(ValueError):
+    """A successful report cannot be reused or retried without its execution."""
+
+
+class TaskConfirmationBlock(NamedTuple):
+    review_round_id: str
+    execution_incomplete: bool = False
+
+
 class TaskReviewStore(TaskTestStore):
     """Reuse immutable round tables; source inspection remains a CLI boundary."""
+
+    def task_review_attempts_current(self, value: ExecutedReviewInput) -> bool:
+        """Filter job actions on one read snapshot. The CLI still inspects the source.
+
+        An earlier round on the same test may still have a retryable seat.
+        """
+        suite = value.executed_suite
+        source = suite.prepared.checkout.input
+        with self._connection:
+            self._connection.execute("BEGIN")
+            try:
+                task = self._read_task(source.task_run_id)
+                stage = self._required_stage(
+                    source.task_run_id, source.implementation_attempt
+                )
+            except KeyError:
+                return False
+            attempt = task.current_attempt
+            test = self._read_test(stage).current_attempt
+            return (
+                attempt is not None
+                and attempt.number == source.implementation_attempt
+                and task.candidate_ready
+                and _same(task.current_candidate, source.candidate)
+                and test is not None
+                and test.number == suite.test_attempt
+                and _same(test.input, source)
+            )
+
+    def task_review_candidates(self, task_run_id: str) -> tuple[str, ...]:
+        """Skip unrelated seats and snapshots before reopening the selected rounds.
+
+        Use the same snapshot as load_round. Leave missing bindings on the
+        normal read path so an invalid review cannot silently disappear.
+        """
+        rows = self._connection.execute(
+            """SELECT i.round_id
+               FROM round_inputs i
+               LEFT JOIN rounds r USING(round_id)
+               LEFT JOIN snapshots s ON s.snapshot_id = r.snapshot_id
+               WHERE s.snapshot_id IS NULL OR (
+                   json_extract(s.payload, '$.kind') = 'executed_task_review'
+                   AND coalesce(
+                       json_extract(s.payload, '$.executed_suite.prepared.checkout.input.task_run_id'),
+                       :task
+                   ) = :task
+               )
+               ORDER BY i.rowid""",
+            {"task": task_run_id},
+        )
+        return tuple(row["round_id"] for row in rows)
 
     def planning_run_for_task(self, task_run_id: str) -> str:
         planning_run_id = self.find_planning_run_for_task(task_run_id)
@@ -140,6 +217,124 @@ class TaskReviewStore(TaskTestStore):
                 raise ValueError("task and planning binding differ")
             return planning_run_id
 
+    def require_task_review_executions(
+        self, review_round_id: str, *, allow_incomplete: bool = False
+    ) -> None:
+        """Check the parent and its confirmation on a single read snapshot."""
+        with self._connection:
+            self._connection.execute("BEGIN")
+            self._require_task_review_executions(
+                review_round_id, allow_incomplete=allow_incomplete
+            )
+
+    def _require_task_review_executions(
+        self, review_round_id: str, *, allow_incomplete: bool = False
+    ) -> None:
+        child = self.confirmation_for(review_round_id)
+        for kind, identifier in (("review", review_round_id), ("confirmation", child)):
+            if identifier is None:
+                continue
+            try:
+                require_executed_seats(
+                    self._read_round(identifier),
+                    self._read_history(identifier),
+                    self.load_execution(identifier),
+                    kind=kind,
+                    # A confirmation must always retain a complete parent.
+                    successful_only=allow_incomplete
+                    and identifier == (child or review_round_id),
+                )
+            except ValueError as error:
+                raise TaskReviewExecutionError(
+                    f"Task {kind} {identifier} lacks qualified execution evidence. "
+                    "Check for outstanding disputes before starting a fresh task-review run on the current test attempt."
+                ) from error
+
+    def unresolved_task_confirmation(
+        self,
+        task_run_id: str,
+        implementation_attempt: int,
+        candidate: str,
+        *,
+        review_round_id: str | None = None,
+    ) -> str | None:
+        """Return the original blocking review ID for rework and existing callers."""
+        block = self.task_confirmation_block(
+            task_run_id,
+            implementation_attempt,
+            candidate,
+            review_round_id=review_round_id,
+        )
+        return block.review_round_id if block else None
+
+    def task_confirmation_block(
+        self,
+        task_run_id: str,
+        implementation_attempt: int,
+        candidate: str,
+        *,
+        review_round_id: str | None,
+        include_pending: bool = True,
+    ) -> TaskConfirmationBlock | None:
+        """Find the original review even after a retest or a later clean opinion.
+
+        A cross-confirmation concerns the delivered code. Each review still
+        owns its own reports, test evidence and eligibility checks. Read on
+        the caller's connection so the rework reservation can recheck in place.
+        """
+        # An opinion predating an unfinished confirmation cannot answer it.
+        # Order by the immutable requests, never the arrival of a seat result.
+        # A new independent review can replace a failed attempt with no
+        # objection. Submitted disputes survive both new reviews and retests.
+        rows = self._connection.execute(
+            """SELECT r.round_id, c.round_id,
+                      c.rowid > coalesce(selected.rowid, 0)
+                      AND t.current_test_attempt = json_extract(s.payload, '$.executed_suite.test_attempt')
+               FROM round_inputs c JOIN round_inputs r ON r.round_id = c.parent_round_id
+               JOIN snapshots s ON s.snapshot_id = r.snapshot_id
+               LEFT JOIN round_inputs selected ON selected.round_id = ?
+               LEFT JOIN task_test_stages t ON t.task_run_id = ? AND t.implementation_attempt = ?
+               WHERE json_extract(s.payload, '$.kind') = 'executed_task_review'
+                 AND json_extract(s.payload, '$.executed_suite.prepared.checkout.input.task_run_id') = ?
+                 AND json_extract(s.payload, '$.executed_suite.prepared.checkout.input.implementation_attempt') = ?
+                 AND json_extract(s.payload, '$.source.candidate') = ?
+               ORDER BY c.rowid""",
+            (
+                review_round_id,
+                task_run_id,
+                implementation_attempt,
+                task_run_id,
+                implementation_attempt,
+                candidate,
+            ),
+        )
+        pending = None
+        for parent_id, child_id, requested_later in rows:
+            review = self._read_round(parent_id)
+            child = self._read_round(child_id)
+            if round_status(review) != RoundStatus.READY_FOR_ASSESSMENT:
+                return TaskConfirmationBlock(str(parent_id))
+            if not submitted_confirmations_agree(
+                review,
+                child,
+                _review_reports(review, self.load_snapshot(review.snapshot_id)),
+            ):
+                return TaskConfirmationBlock(str(parent_id))
+            if not requested_later or not include_pending:
+                continue
+            # Seat results can precede their receipts. Only the successful
+            # seats need evidence while a retry of the others is possible.
+            try:
+                self._require_task_review_executions(parent_id, allow_incomplete=True)
+            except TaskReviewExecutionError:
+                pending = TaskConfirmationBlock(
+                    str(parent_id), execution_incomplete=True
+                )
+            else:
+                if round_status(child) != RoundStatus.READY_FOR_ASSESSMENT:
+                    pending = TaskConfirmationBlock(str(parent_id))
+        return pending
+
     def _read_rework_round(self, round_id: str) -> dict[str, Any]:
         state = self._read_round(round_id)
         row = self._connection.execute(
@@ -148,13 +343,6 @@ class TaskReviewStore(TaskTestStore):
         ).fetchone()
         if row is None:
             raise KeyError(round_id)
-        history = tuple(
-            (decode_envelope(item["envelope"]), Disposition(item["disposition"]))
-            for item in self._connection.execute(
-                "SELECT envelope, disposition FROM history WHERE round_id = ? ORDER BY sequence",
-                (round_id,),
-            ).fetchall()
-        )
         return {
             "round_id": round_id,
             "state": task_execution_value(state),
@@ -162,7 +350,7 @@ class TaskReviewStore(TaskTestStore):
             "parent_round_id": row["parent_round_id"],
             "metadata": thaw_json(decode_result(row["metadata"])),
             "execution": thaw_json(self.load_execution(round_id)),
-            "history": task_execution_value(history),
+            "history": task_execution_value(self._read_history(round_id)),
         }
 
     def _read_task_rework_checkpoint(self, review_round_id: str) -> dict[str, Any]:
@@ -188,6 +376,16 @@ class TaskReviewStore(TaskTestStore):
         checkpoint = self._read_task_rework_checkpoint(source.review_round_id)
         if task_execution_hash(checkpoint) != source.review_checkpoint_hash:
             raise ValueError("review or confirmation changed before task rework")
+        self._require_task_review_executions(source.review_round_id)
+        if self.unresolved_task_confirmation(
+            source.task_run_id,
+            source.implementation_attempt,
+            source.candidate_commit,
+            review_round_id=source.review_round_id,
+        ):
+            raise ValueError(
+                "task confirmation still requires resolution before rework"
+            )
         review, confirmation = checkpoint["review"], checkpoint["confirmation"]
         if (
             review["state"]["snapshot_id"] != source.review_snapshot_id
@@ -216,6 +414,10 @@ class TaskReviewStore(TaskTestStore):
         declared = suite["prepared"]["checkout"]["input"]
         if (
             not _same(suite["task_input"], original)
+            or not _same(
+                payload.get("user_declarations"),
+                self._read_review_declarations(((source.task_run_id, None, original),)),
+            )
             or declared["task_run_id"] != source.task_run_id
             or declared["implementation_attempt"] != source.implementation_attempt
             or declared["task_input_hash"] != source.task_input_hash
@@ -354,6 +556,10 @@ class TaskReviewStore(TaskTestStore):
             original = decode_task_input(
                 self._task_row(source.task_run_id)["input_payload"]
             )
+            if value.user_declarations != self._read_review_declarations(
+                ((source.task_run_id, None, original),)
+            ):
+                raise ValueError("review declarations differ from the bound task")
             if not _same(suite.task_input, original):
                 raise ValueError("review task input differs from its immutable source")
             expected_source = (

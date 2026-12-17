@@ -1536,7 +1536,11 @@ def test_planning_runner_obeys_actual_codex_catalog(setup, monkeypatch, unsuppor
                 for event in current.events
                 if isinstance(event, PlanningEnvironmentObserved)
             )
-            assert observed.environment["models"] == ("model-1", "model-2")
+            assert observed.environment["models"] == (
+                "model-1",
+                "gpt-6.3-astra",
+                "model-2",
+            )
             assert observed.environment["model_efforts"]["model-1"] == ("high", "low")
             methods = [
                 row["message"]["method"]

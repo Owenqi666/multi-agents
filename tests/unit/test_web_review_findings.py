@@ -1,5 +1,6 @@
 """Round-bound user annotations and read-only rework inspection."""
 
+import json
 from dataclasses import asdict, replace
 
 import pytest
@@ -141,6 +142,51 @@ def test_decisions_and_linked_plans_are_bound_to_the_reviewed_evidence(
         assert findings(archive, "round") == updated
         with pytest.raises(ValueError, match="read-only"):
             record_decision(archive, "round", decision)
+
+
+def test_rework_eligibility_requires_counterexamples_when_evidence_is_present(workflow):
+    workspace = Workspace.open(workflow.repository, workflow.base)
+    workflow.database = workspace.database
+    test_bin = _structural_suite(workflow)
+    members, _, _ = _parallel_members(workflow)
+    parent = helpers.successful(*create_args(workflow, *members))
+    integration = parent["integration_id"]
+    candidate = parent["candidate"]["commit"]
+    helpers.successful(*_test_arguments(workflow, parent, test_bin, "checks"))
+    reviewers = _reviewers(workflow, candidate)
+    evidence = workflow.base / "behavior.json"
+    evidence.write_text(
+        json.dumps(
+            {
+                "candidate": candidate,
+                "probe_sha256": "a" * 64,
+                "exit_code": 0,
+                "passed": True,
+                "checks": [{"kind": "behavior", "name": "sibling", "passed": True}],
+            }
+        )
+    )
+    review = helpers.successful(
+        *_review_arguments(workflow, parent, reviewers, "review", dual=True),
+        "--no-auto-rework",
+        "--behavior-evidence",
+        evidence,
+        code=1,
+    )["review"]
+    assert review["verification"] == "verified"
+    assert review["assessment"]["status"] == "needs_rework"
+    decision = rework_eligibility(workspace, integration)
+    assert (
+        decision["findings"][0]["owners"][0]["task_run_id"] == members[0]["task_run_id"]
+    )
+    result = helpers.successful(
+        *_arguments(workflow, "rework", parent, "--review", review["round_id"]), code=1
+    )["rework"]
+    assert result["status"] == "user_decision"
+    assert "measured public counterexample" in result["reason"]
+    assert not decision["eligible"] and decision["owner"] is None
+    assert decision["reason"] == result["reason"]
+    assert rework_eligibility(workspace, integration) == decision
 
 
 def test_rework_eligibility_matches_manual_rework(workflow):

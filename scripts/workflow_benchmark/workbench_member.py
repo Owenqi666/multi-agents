@@ -7,8 +7,7 @@ from pathlib import Path
 
 from cohort import git, save
 from workbench import (
-    SONNET,
-    TERRA,
+    FLAGSHIP,
     StageFailure,
     check_test_infrastructure,
     checked_test,
@@ -17,12 +16,17 @@ from workbench import (
 )
 from workbench_behavior import (
     _leaf_probes,
-    bind_accepted_probe,
+    accept_stage,
     combined_gate,
     cumulative_probe,
     frozen_probe,
+    observation_packet,
+    record_packet,
     run_behavior,
 )
+
+# A frozen implementation actor and a new independent review have separate identities.
+REGISTERED_EXECUTOR = FLAGSHIP
 
 
 def previously_handled(history, failure, signature):
@@ -38,14 +42,17 @@ def previously_handled(history, failure, signature):
     )
 
 
-def reproduces_findings(observed, facts):
+def _reproduced_packet(observed, facts):
     if observed["passed"] is not False:
-        return False
+        return None
     from multi_agent.core.review_input import has_measured_counterexample
 
-    return has_measured_counterexample(
-        json.loads(Path(observed["path"]).read_bytes()), facts
-    )
+    packet = observation_packet(observed)
+    return packet if has_measured_counterexample(packet, facts) else None
+
+
+def reproduces_findings(observed, facts):
+    return _reproduced_packet(observed, facts) is not None
 
 
 def _legacy_authored(probe):
@@ -101,7 +108,8 @@ def repair_current(bench, plan_id, entry, failure, current, member, facts):
         )
         choice = request["requested_actor"]["decision"]["choice"]
         require(
-            [choice[k] for k in ("provider", "model", "effort")] == SONNET,
+            tuple(choice[k] for k in ("provider", "model", "effort"))
+            == REGISTERED_EXECUTOR,
             "original member actor differs from registered executor",
         )
     elif archived:
@@ -152,17 +160,18 @@ def repair_current(bench, plan_id, entry, failure, current, member, facts):
         if repair_probe
         else None
     )
-    if before is None or not reproduces_findings(before, facts):
+    raw = _reproduced_packet(before, facts) if before is not None else None
+    if raw is None:
         targeted, before = measure_targeted_repair(bench, entry, failure, member, facts)
+        raw = _reproduced_packet(before, facts)
         require(
-            reproduces_findings(before, facts),
+            raw is not None,
             f"public probe did not reproduce the current finding with passing controls; see {before['path']}",
         )
         probe = combined_gate(
             entry["stage_id"], list(_leaf_probes(probe)) if probe else [], targeted
         )
     # Extra rounds consume the original arm clock. Repeating the same evidence gets no new implementation.
-    raw = json.loads(Path(before["path"]).read_bytes())
     witness = [(f["path"], f["title"], f["quote"]) for f in facts]
     signature = hashlib.sha256(
         json.dumps(
@@ -196,10 +205,17 @@ def repair_current(bench, plan_id, entry, failure, current, member, facts):
         "card": card,
         "findings": facts,
     }
+    # Both CLI paths reopen their input. Preserve the measured packet used by the
+    # signature separately from the observer's mutable output.
+    frozen = Path(before["path"]).with_name("rework-" + before["sha256"] + ".json")
+    digest = record_packet(
+        frozen, raw, reuse=True, error="current repair evidence changed"
+    )
+    note["rework_evidence"] = {"path": str(frozen), "sha256": digest}
     history.append(note)
     entry["required_behavior_probe"] = probe
     if archived:
-        return portable(bench, plan_id, entry, note, member, raw)
+        return portable(bench, plan_id, entry, note, member)
     args = [
         "integration",
         "rework",
@@ -209,7 +225,7 @@ def repair_current(bench, plan_id, entry, failure, current, member, facts):
         note["round_id"],
         "--defer-verification",
         "--behavior-evidence",
-        before["path"],
+        note["rework_evidence"]["path"],
     ]
     if previous:
         args.append("--continue-current")
@@ -268,7 +284,7 @@ def repair_current(bench, plan_id, entry, failure, current, member, facts):
         "--directory",
         bench.data / (f"review-{entry['stage_run_id']}-current-{len(history)}"),
         "--seat",
-        *TERRA,
+        *FLAGSHIP,
         "--test-attempt",
         str(test["attempt"]),
         "--no-auto-rework",
@@ -309,31 +325,24 @@ def repair_current(bench, plan_id, entry, failure, current, member, facts):
             [s["provider"], s["requested_model"], s["requested_effort"]]
             for s in review["seats"]
         ]
-        == [TERRA],
+        == [list(FLAGSHIP)],
         "current-owner repair lacks a passing behavior check and eligible independent review",
     )
-    accepted = bench.cli(
-        "accept-current",
-        "integration",
-        "accept",
+    accept_stage(
+        bench,
+        entry,
         iid,
-        *bench.registry,
-        "--review",
-        review["round_id"],
-    )["acceptance"]
-    require(
-        accepted["target_baseline"] == entry["baseline"]
-        and accepted["candidate"]["commit"] == candidate
-        and accepted["test_evidence_hash"] == test["evidence_hash"]
-        and accepted["review_round_id"] == review["round_id"],
-        "current-owner acceptance differs from the tested and reviewed child",
+        candidate,
+        test,
+        review,
+        combined,
+        after,
+        label="accept-current",
     )
-    entry.update(integration_id=iid, acceptance=accepted)
-    bind_accepted_probe(entry, combined, after, reviewed=review)
     return plan_id, candidate
 
 
-def portable(bench, plan_id, entry, note, member, observation):
+def portable(bench, plan_id, entry, note, member):
     plan = bench.cli("read-continuation-plan", "project", "show", plan_id)
     require(
         Path(plan["goal"]["repository"]).resolve() == bench.repo
@@ -348,7 +357,7 @@ def portable(bench, plan_id, entry, note, member, observation):
         "integration_id": note["integration_id"],
         "round_id": note["round_id"],
         "task_run_id": member["task_run_id"],
-        "behavior_evidence": note["before"]["path"],
+        "behavior_evidence": note["rework_evidence"]["path"],
     }
     source_path = bench.root / ("continue-source-" + note["integration_id"] + ".json")
     save(source_path, source)

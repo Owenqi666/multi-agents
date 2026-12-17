@@ -181,7 +181,7 @@ export function Specimen() {
             <h3>{tx('模型证据')}</h3>
             <ul className="badge-list wide">
               <li><span className="evidence"><Glyph holder={{ tone: 'opus' }} size={12} />Claude Opus 5.5<span className="evidence-effort">high</span></span><code>{tx('报告值')}</code></li>
-              <li><span className="evidence"><Glyph holder={{ tone: 'astra' }} size={12} /><Unconfirmed what={tx('模型')} /><Requested>gpt-6.2-astra · xhigh</Requested></span><code>{tx('没有报告')}</code></li>
+              <li><span className="evidence"><Glyph holder={{ tone: 'astra' }} size={12} /><Unconfirmed what={tx('模型')} /><Requested>gpt-6.3-astra · ultra</Requested></span><code>{tx('没有报告')}</code></li>
               <li><span className="evidence"><Glyph holder={{ tone: 'sol' }} size={12} />echo-not-evidence<span className="evidence-effort">{tx('档位')} <Unconfirmed what={tx('档位')} /></span></span><code>{tx('原样显示')}</code></li>
             </ul>
             <h3>{tx('核验和审核')}</h3>
@@ -243,7 +243,7 @@ export function Specimen() {
         </>}>
           <div className="empty-grid">
             <EmptyState title={tx('还没有项目')} body={tx('写下想做成的事。顾问会先读它，帮你写成可以确认的目标。')} action={<button type="button" className="btn primary">{tx('提出目标')}</button>} />
-            <EmptyState title={tx('还没有 Codex 的模型')} body={tx('Sol、Terra、Astra 要等第一次环境检查成功后才出现在选择器里。')} action={<button type="button" className="btn">{tx('检查 Codex 环境')}</button>} />
+            <EmptyState title={tx('还没有 Codex 的模型')} body={tx('工作流需要 Codex 支持 GPT-6.3 Astra 的 ultra 档位。')} action={<button type="button" className="btn">{tx('检查 Codex 环境')}</button>} />
           </div>
           <div className="button-rows">
             <div className="button-row"><button type="button" className="btn primary">{tx('领取阶段')}</button><button type="button" className="btn">{tx('补跑审核')}</button><span className="btn-note">{tx('可点')}</span></div>

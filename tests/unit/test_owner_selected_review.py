@@ -199,6 +199,7 @@ def test_replacing_a_selection_keeps_the_original_observation(
     }
 
     def turn(role, args, cwd, folder, prompt, schema, workspace=None):
+        assert args.codex_bin == transport, folder.name
         ctx = json.loads(prompt.rsplit("\n", 1)[-1])
         sha = ctx["candidate"]
         if workspace:
@@ -272,14 +273,34 @@ def test_replacing_a_selection_keeps_the_original_observation(
 
     monkeypatch.setattr(project_owner, "_turn", turn)
 
+    transport = str(live._owner_transport(tmp_path))
+
     def run():
         return owners.sh(
-            project, capsys, gid, "run", "--implementation", "codex", "original", "high"
+            project,
+            capsys,
+            gid,
+            "run",
+            "--implementation",
+            "codex",
+            "original",
+            "high",
+            "--codex-bin",
+            transport,
         )
 
     def review():
         return owners.sh(
-            project, capsys, gid, "review", "--seat", "codex", "reviewer", "high"
+            project,
+            capsys,
+            gid,
+            "review",
+            "--seat",
+            "codex",
+            "reviewer",
+            "high",
+            "--codex-bin",
+            transport,
         )
 
     sha = run()["candidate"]
@@ -296,7 +317,7 @@ def test_replacing_a_selection_keeps_the_original_observation(
             "reviewer",
             "high",
             "--codex-bin",
-            str(live._owner_transport(tmp_path)),
+            transport,
             "--timeout",
             "60",
         )
